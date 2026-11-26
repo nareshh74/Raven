@@ -1450,6 +1450,13 @@ class VideoToolConfig(MediaToolConfig):
     provider: str = ""  # empty (or "openrouter") is the OpenRouter default
 
 
+class SpeechToolConfig(MediaToolConfig):
+    """The speech tool's section; ``provider`` works as on :class:`ImageToolConfig`,
+    for ``"custom"`` (an OpenAI-compatible ``/audio/speech``)."""
+
+    provider: str = ""  # empty (or "openrouter") is the OpenRouter default
+
+
 class MediaGenConfig(Base):
     """Multimodal generation tools configuration.
 
@@ -1461,12 +1468,12 @@ class MediaGenConfig(Base):
     """
 
     image: ImageToolConfig = Field(default_factory=ImageToolConfig)
-    speech: MediaToolConfig = Field(default_factory=MediaToolConfig)
+    speech: SpeechToolConfig = Field(default_factory=SpeechToolConfig)
     video: VideoToolConfig = Field(default_factory=VideoToolConfig)
     proxy: str | None = None  # HTTP/SOCKS proxy for media API calls
     output_subdir: str = "generated"  # where generated files are written under workspace
 
-    @field_validator("image", "video", mode="before")
+    @field_validator("image", "speech", "video", mode="before")
     @classmethod
     def _plain_section_takes_its_kind(cls, value: Any, info: ValidationInfo) -> Any:
         """A plain ``MediaToolConfig`` is still an image or video section, one naming

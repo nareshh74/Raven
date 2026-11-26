@@ -1513,6 +1513,10 @@ class SpeechGenerateTool(_OpenRouterMediaTool):
         model: str | None = None,
         **kwargs: Any,
     ) -> str:
+        from raven.config.schema import media_provider
+
+        if media_provider(self._config) == "custom":
+            return await self._execute_custom(text, voice, format, model)
         if not self.api_key:
             return self._no_key_error()
 
@@ -1564,6 +1568,29 @@ class SpeechGenerateTool(_OpenRouterMediaTool):
         if note:
             result["note"] = note
         return json.dumps(result, ensure_ascii=False)
+
+    async def _execute_custom(self, text: str, voice: str, format: str, model: str | None) -> str:
+        """An OpenAI-compatible ``POST {api_base}/audio/speech``; the body is the audio."""
+        if not self.api_key:
+            return self._no_key_error()
+        model_id = wire_model(self._model(model), client_provider="custom")
+        body = {"model": model_id, "input": text, "voice": voice, "response_format": format}
+        try:
+            async with httpx.AsyncClient(proxy=self._proxy, timeout=180.0) as client:
+                r = await client.post(f"{self.api_base}/audio/speech", headers=self._headers(json_body=True), json=body)
+                r.raise_for_status()
+                data = r.content
+        except httpx.HTTPStatusError as e:
+            return self._format_http_error(e)
+        except Exception as e:
+            logger.error("text_to_speech error: {}", e)
+            return json.dumps({"error": type(e).__name__, "detail": str(e)}, ensure_ascii=False)
+        if not data:
+            return json.dumps({"error": "no audio returned", "model": model_id}, ensure_ascii=False)
+        path = self._output_path(format)
+        path.write_bytes(data)
+        logger.info("text_to_speech: via {} on custom -> {}", model_id, path)
+        return json.dumps({"success": True, "model": model_id, "path": str(path), "format": format}, ensure_ascii=False)
 
     async def _stream_audio_pcm(self, payload: dict[str, Any]) -> tuple[bytes, str]:
         """Stream a chat-completions audio response → (pcm16 bytes, transcript).
@@ -1773,11 +1800,11 @@ class VideoGenerateTool(_OpenRouterMediaTool):
             if not self.api_key:
                 return self._no_key_error()
             return await self._execute_minimax(runs_on, prompt, model, params, first_frame_image)
-        if runs_on and runs_on != "openrouter":
+        if runs_on and runs_on not in ("openrouter", "custom"):
             return json.dumps(
                 {
                     "error": "video_generate has no request path for this provider",
-                    "detail": f"the video section names {runs_on}; the video tool runs on OpenRouter or MiniMax",
+                    "detail": f"the video section names {runs_on}; the video tool runs on OpenRouter, MiniMax or custom",
                 },
                 ensure_ascii=False,
             )
@@ -1790,6 +1817,8 @@ class VideoGenerateTool(_OpenRouterMediaTool):
             return self._no_key_error()
 
         model_id = self._model(model)
+        if runs_on == "custom":
+            model_id = wire_model(model_id, client_provider=runs_on)
         body: dict[str, Any] = {"model": model_id, "prompt": prompt}
         if params:
             body.update(params)
