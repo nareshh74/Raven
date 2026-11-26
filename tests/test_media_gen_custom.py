@@ -56,7 +56,7 @@ def test_video_section_borrows_custom_connection() -> None:
 @pytest.mark.parametrize("kind", ["speech", "video"])
 def test_provider_validator_accepts_custom_and_empty_only_serving(kind) -> None:
     chk = _chk_media_provider(kind)
-    assert chk("custom") == "custom" and chk("") == ""
+    assert chk("custom") == "custom" and chk("") == "" and chk("openrouter") == "openrouter"
     with pytest.raises(ConfigValidationError):
         chk("anthropic")
     assert f"tools.media.{kind}.provider" in _SETTINGS_SIMPLE_KEYS
@@ -88,18 +88,59 @@ async def test_speech_custom_without_key_is_refused(monkeypatch, tmp_path) -> No
     assert "no API key" in out["error"] and seen == []
 
 
-async def test_video_custom_submits_and_polls_on_custom_base(monkeypatch, tmp_path) -> None:
+async def test_video_custom_posts_generations_and_downloads_same_host_with_auth(monkeypatch, tmp_path) -> None:
     def handler(r: httpx.Request) -> httpx.Response:
         if r.method == "POST":
-            return httpx.Response(200, json={"id": "j1"})
-        if r.url.path.endswith("/videos/j1"):
-            return httpx.Response(200, json={"status": "completed", "unsigned_urls": ["data:video/mp4;base64,AAAA"]})
-        return httpx.Response(404)
+            return httpx.Response(200, json={"created": 1, "data": [{"url": "/api/v1/media/abc", "format": "mp4"}]})
+        return httpx.Response(200, content=b"VID")
 
     seen = _serve(monkeypatch, handler)
-    tool = VideoGenerateTool(_borrowed("video"), workspace=tmp_path)
-    monkeypatch.setattr(tool, "_POLL_INTERVAL_S", 0)
-    out = json.loads(await tool.execute(prompt="cat"))
-    assert seen[0].url == httpx.URL(f"{BASE}/videos") and seen[0].headers["authorization"] == "Bearer ck"
-    assert json.loads(seen[0].content)["model"] == "m1"
-    assert out.get("success"), out
+    cfg = _borrowed("video")
+    cfg.model = "veo-free/veo"
+    out = json.loads(await VideoGenerateTool(cfg, workspace=tmp_path).execute(prompt="cat"))
+    post, get = seen
+    assert str(post.url) == f"{BASE}/videos/generations" and post.headers["authorization"] == "Bearer ck"
+    assert json.loads(post.content) == {"model": "veo-free/veo", "prompt": "cat"}
+    assert str(get.url) == "http://gw.local:9000/api/v1/media/abc" and get.headers["authorization"] == "Bearer ck"
+    assert out["success"] and open(out["path"], "rb").read() == b"VID"
+
+
+async def test_video_custom_foreign_url_gets_no_auth(monkeypatch, tmp_path) -> None:
+    def handler(r: httpx.Request) -> httpx.Response:
+        if r.method == "POST":
+            return httpx.Response(200, json={"data": [{"url": "https://1.2.3.4/v.mp4"}]})
+        return httpx.Response(200, content=b"V")
+
+    seen = _serve(monkeypatch, handler)
+    await VideoGenerateTool(_borrowed("video"), workspace=tmp_path).execute(prompt="x")
+    assert "authorization" not in seen[1].headers
+
+
+async def test_video_custom_b64_response(monkeypatch, tmp_path) -> None:
+    _serve(monkeypatch, lambda r: httpx.Response(200, json={"data": [{"b64_json": "VklE", "format": "mp4"}]}))
+    out = json.loads(await VideoGenerateTool(_borrowed("video"), workspace=tmp_path).execute(prompt="x"))
+    assert open(out["path"], "rb").read() == b"VID"
+
+
+async def test_video_custom_without_key_is_refused(monkeypatch, tmp_path) -> None:
+    seen = _serve(monkeypatch, lambda r: httpx.Response(200, json={}))
+    cfg = SimpleNamespace(provider="custom", api_base="", api_key="", model="m", extra_headers={})
+    out = json.loads(await VideoGenerateTool(cfg, workspace=tmp_path).execute(prompt="x"))
+    assert "no API key" in out["error"] and seen == []
+
+
+async def test_speech_custom_sends_extra_headers_and_keeps_prefix(monkeypatch, tmp_path) -> None:
+    seen = _serve(monkeypatch, lambda r: httpx.Response(200, content=b"A"))
+    cfg = SimpleNamespace(
+        provider="custom", api_base=BASE, api_key="ck", model="gemini/gemini-3.1-flash-tts-preview",
+        extra_headers={"X-Tenant": "t"},
+    )
+    await SpeechGenerateTool(cfg, workspace=tmp_path).execute(text="x", format="wav")
+    assert seen[0].headers["x-tenant"] == "t"
+    assert json.loads(seen[0].content)["model"] == "gemini/gemini-3.1-flash-tts-preview"
+
+
+async def test_speech_custom_rejects_unknown_format(monkeypatch, tmp_path) -> None:
+    seen = _serve(monkeypatch, lambda r: httpx.Response(200, content=b"A"))
+    out = json.loads(await SpeechGenerateTool(_borrowed("speech"), workspace=tmp_path).execute(text="x", format="ogg"))
+    assert "format" in out["error"] and seen == []

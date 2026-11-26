@@ -80,6 +80,7 @@ def test_the_settings_whitelist_is_exactly_this_set() -> None:
         "tools.media.image.provider",
         # The video tool's, on the same terms, checked against the providers whose
         # video API the tool can call.
+        "tools.media.speech.provider",
         "tools.media.video.provider",
         "channels.sendProgress",
         "channels.sendToolHints",

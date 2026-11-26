@@ -116,17 +116,16 @@ def test_media_set_preserves_siblings_and_shared_settings(cfg: Path):
 
 
 def test_the_image_and_video_sections_take_a_provider(cfg: Path):
-    """A write puts the section back whole through its class: the image and video
-    sections keep the provider they run on, and speech refuses one like any unknown
-    field."""
+    """A write puts the section back whole through its class: the three media
+    sections keep the provider they run on; ``music`` is no section at all."""
     media = {"image": {"model": "gpt-image-2", "provider": "openai"}, "video": {"model": "MiniMax-H3"}}
     cfg.write_text(json.dumps({"tools": {"media": media}}), encoding="utf-8")
     ut.set_media("image", {"quality": "low"}, config_path=cfg)
     ut.set_media("video", {"provider": "minimax"}, config_path=cfg)
     written = _raw(cfg)["tools"]["media"]
     assert (written["image"]["provider"], written["video"]["provider"]) == ("openai", "minimax")
-    with pytest.raises(KeyError):
-        ut.set_media("speech", {"provider": "openai"}, config_path=cfg)
+    ut.set_media("speech", {"provider": "custom"}, config_path=cfg)
+    assert _raw(cfg)["tools"]["media"]["speech"]["provider"] == "custom"
 
 
 def test_media_rejects_an_unknown_tool(cfg: Path):

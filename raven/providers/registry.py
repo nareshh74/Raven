@@ -353,6 +353,7 @@ PROVIDERS: tuple[ProviderSpec, ...] = (
         detect_by_key_prefix="sk-or-",
         detect_by_base_keyword="openrouter",
         default_api_base="https://openrouter.ai/api/v1",
+        speech_api=True,
         strip_model_prefix=False,
         model_overrides=(),
         supports_prompt_caching=True,

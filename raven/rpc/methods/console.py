@@ -1241,13 +1241,6 @@ def _chk_routed_selection(kind: str):
     return chk
 
 
-def _chk_media_selection(value: Any) -> dict:
-    """Speech names no provider: its request shapes are OpenRouter's own."""
-    if not isinstance(value, dict) or set(value) != {"model", "quality"}:
-        raise ConfigValidationError("media selection must contain exactly model and quality")
-    return {k: _SETTINGS_SIMPLE_KEYS[f"tools.media.image.{k}"](v) for k, v in value.items()}
-
-
 def _chk_media_provider(kind: str):
     """The provider the ``kind`` tool runs on, or empty for OpenRouter.
 

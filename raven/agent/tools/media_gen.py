@@ -59,6 +59,7 @@ import uuid
 import wave
 from collections.abc import Awaitable, Callable
 from pathlib import Path
+from urllib.parse import urljoin
 from typing import TYPE_CHECKING, Any
 
 import httpx
@@ -519,6 +520,7 @@ def _unfetchable_answer(what: str, model_id: str, url: str, detail: str) -> str:
 
 # The providers whose media requests take MiniMax's own shapes: its global and
 # China API-key sections, the two the registry marks for the media tools.
+_SPEECH_FORMATS = ("wav", "mp3", "opus", "flac")
 _MINIMAX_PROVIDERS = frozenset({"minimax", "minimax_cn_api"})
 _MINIMAX_IMAGE_MODEL = "image-01"
 _MINIMAX_H3_IMAGE_MODELS = frozenset({"MiniMax-H3-Image", "MiniMax-H3-Image-Highspeed"})
@@ -1573,6 +1575,8 @@ class SpeechGenerateTool(_OpenRouterMediaTool):
         """An OpenAI-compatible ``POST {api_base}/audio/speech``; the body is the audio."""
         if not self.api_key:
             return self._no_key_error()
+        if format not in _SPEECH_FORMATS:
+            return json.dumps({"error": f"format must be one of {', '.join(_SPEECH_FORMATS)}"}, ensure_ascii=False)
         model_id = wire_model(self._model(model), client_provider="custom")
         body = {"model": model_id, "input": text, "voice": voice, "response_format": format}
         try:
@@ -1818,7 +1822,7 @@ class VideoGenerateTool(_OpenRouterMediaTool):
 
         model_id = self._model(model)
         if runs_on == "custom":
-            model_id = wire_model(model_id, client_provider=runs_on)
+            return await self._execute_custom(prompt, wire_model(model_id, client_provider=runs_on), params)
         body: dict[str, Any] = {"model": model_id, "prompt": prompt}
         if params:
             body.update(params)
@@ -1872,6 +1876,41 @@ class VideoGenerateTool(_OpenRouterMediaTool):
         path = self._output_path("mp4")
         path.write_bytes(data)
         logger.info("video_generate: {} bytes via {} -> {}", len(data), model_id, path)
+        return json.dumps({"success": True, "model": model_id, "path": str(path)}, ensure_ascii=False)
+
+    async def _execute_custom(self, prompt: str, model_id: str, params: dict[str, Any] | None) -> str:
+        """An OmniRoute-style ``POST {api_base}/videos/generations``: synchronous,
+        answering ``{"data": [{"url" | "b64_json", "format"}]}``. The model keeps its
+        ``provider/model`` spelling, which the gateway routes on."""
+        body: dict[str, Any] = {"model": model_id, "prompt": prompt, **(params or {})}
+        headers = self._headers(json_body=True)
+        try:
+            async with httpx.AsyncClient(proxy=self._proxy, timeout=self._POLL_TIMEOUT_S) as client:
+                r = await client.post(f"{self.api_base}/videos/generations", headers=headers, json=body)
+                r.raise_for_status()
+                item = next(iter(r.json().get("data") or []), None) or {}
+                if item.get("b64_json"):
+                    data = base64.b64decode(item["b64_json"])
+                elif item.get("url"):
+                    url = item["url"]
+                    if url.startswith("data:"):
+                        data = base64.b64decode(url.split(",", 1)[1])
+                    else:
+                        # A relative URL is on the gateway itself (its /media store).
+                        url = urljoin(self.api_base + "/", url)
+                        dl = await client.get(url, headers=self._api_headers_for(url, headers), timeout=180.0)
+                        dl.raise_for_status()
+                        data = dl.content
+                else:
+                    return json.dumps({"error": "completed but no video found", "raw": r.json()}, ensure_ascii=False)
+        except httpx.HTTPStatusError as e:
+            return self._format_http_error(e)
+        except Exception as e:
+            logger.error("video_generate error: {}", e)
+            return json.dumps({"error": type(e).__name__, "detail": str(e)}, ensure_ascii=False)
+        path = self._output_path(item.get("format") or "mp4")
+        path.write_bytes(data)
+        logger.info("video_generate: {} bytes via {} on custom -> {}", len(data), model_id, path)
         return json.dumps({"success": True, "model": model_id, "path": str(path)}, ensure_ascii=False)
 
     async def _execute_minimax(

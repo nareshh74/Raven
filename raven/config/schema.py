@@ -1463,8 +1463,8 @@ class MediaGenConfig(Base):
     OpenRouter is the default backend: image + speech via chat-completions output
     modalities, and video via the async ``/videos`` endpoint (Kling). The image
     tool also runs on a provider serving OpenAI's Images API or on MiniMax, named
-    by ``image.provider``, and the video tool on MiniMax, named by
-    ``video.provider``; speech keeps to OpenRouter's request shapes.
+    by ``image.provider``, the video tool on MiniMax, and the speech tool on an
+    OpenAI-compatible ``/audio/speech``; ``custom`` serves all three.
     """
 
     image: ImageToolConfig = Field(default_factory=ImageToolConfig)
