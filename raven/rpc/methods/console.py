@@ -1355,8 +1355,7 @@ _SETTINGS_SIMPLE_KEYS: dict[str, Any] = {
     # The page keeps 1-200; unbounded (null or 0) is a config-file setting.
     "agents.defaults.maxToolIterations": _chk_int("agents.defaults.maxToolIterations", 1, 200),
     "agents.defaults.contextWindowTokens": _chk_int_or_null("agents.defaults.contextWindowTokens", 1024, 100_000_000),
-    # The three media tools share one config shape; speech's has no provider,
-    # because only the image and video tools run elsewhere.
+    # The three media tools share one config shape, each naming an optional provider.
     "tools.media.speech": _chk_routed_selection("speech"),
     "tools.media.video": _chk_routed_selection("video"),
     "sessions.autoArchiveAfterDays": _chk_int_or_null("sessions.autoArchiveAfterDays", 1, 3650),

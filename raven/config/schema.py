@@ -1430,15 +1430,14 @@ class MediaToolConfig(Base):
 
 
 class ImageToolConfig(MediaToolConfig):
-    """The image tool's section, one of the two media sections that can name a provider.
+    """The image tool's section, one of the three media sections that can name a provider.
 
     ``provider`` names another configured provider to run on instead, whose
     address, key and headers replace this section's -- see
     :func:`borrow_media_credentials`. The image and video tools have request
     paths for such a provider (OpenAI's Images API, MiniMax's image and video
-    APIs); speech keeps to OpenRouter's request shapes, so its section has no
-    such field, and a ``provider`` written there is ignored like any key its
-    class does not declare.
+    APIs); the speech section names one too, but only ``custom`` has a request
+    path besides OpenRouter's.
     """
 
     provider: str = ""  # empty (or "openrouter") is the OpenRouter default
