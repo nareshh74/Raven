@@ -70,6 +70,7 @@ def build_engine(
             max_iterations=config.agents.defaults.max_tool_iterations,
             empty_recovery=limits_from_defaults(config.agents.defaults),
             interactive=True,
+            acp_mcp_prewarm_timeout_seconds=config.acp.mcp_prewarm_timeout_seconds if channel == "acp" else 0.0,
         ),
         host=HostWiring(
             notify=notify,

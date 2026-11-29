@@ -81,6 +81,7 @@ class TurnPolicy:
     empty_recovery: Any = None
     interactive: bool = True
     now_fn: Any = None
+    acp_mcp_prewarm_timeout_seconds: float = 0.0
 
 
 @dataclass

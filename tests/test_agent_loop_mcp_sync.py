@@ -19,10 +19,14 @@ from unittest.mock import patch
 import pytest
 
 from raven.agent.loop.main import AgentLoop
-from raven.config.schema import MCPServerConfig
+from raven.config.schema import AcpConfig, MCPServerConfig
 from raven.contracts.tool import Tool
 from raven.mcp.naming import MCPToolRef
 from raven.providers.base import LLMProvider
+from raven.spine.events import Usage
+from raven.spine.message import ChatType, Source
+from raven.spine.runner import TurnOutcome
+from raven.spine.turn import Origin, TurnRequest
 from tests._notice_log import NoticeLog
 from tests._wiring import wire
 
@@ -403,6 +407,63 @@ async def test_a_turn_does_not_wait_for_a_server_that_is_waiting_on_a_person(wor
     # It finished on its own afterwards, so its tools are there for the next turn.
     assert loop.tools.has("mcp_parks_late")
     assert loop._mcp_connected is True
+
+
+@pytest.mark.parametrize('case', ['disabled', 'ready', 'timeout', 'resumed', 'failed'])
+async def test_first_acp_turn_bounds_mcp_prewarm(workspace, monkeypatch, case) -> None:
+    settings = {} if case == 'disabled' else {'mcpPrewarmTimeoutSeconds': 0.05 if case == 'timeout' else 2.0}
+    config = AcpConfig.model_validate(settings)
+    loop = _loop(
+        workspace,
+        {'svc': MCPServerConfig(url='https://svc.test/mcp')},
+        acp_mcp_prewarm_timeout_seconds=config.mcp_prewarm_timeout_seconds,
+    )
+    if case == 'resumed':
+        loop.sessions.get_or_create('acp:first').add_message('user', 'Earlier turn')
+    request = TurnRequest(Origin.USER, Source('acp', 'first', 'user', ChatType.DM), 'Research')
+    started = asyncio.Event()
+    release = asyncio.Event()
+    tools_seen = set()
+    fake_connect = _fake_connect(['search'])
+
+    async def connect(*args, **kwargs):
+        started.set()
+        await release.wait()
+        return await fake_connect(*args, **kwargs)
+
+    async def fail_prewarm(*args, **kwargs):
+        started.set()
+        await release.wait()
+        raise RuntimeError('MCP startup failed')
+
+    async def capture_tools(*args, **kwargs):
+        tools_seen.update(tool['function']['name'] for tool in loop.tools.get_definitions())
+        return TurnOutcome(Usage(0, 0, 0), explicit_reply=False)
+
+    monkeypatch.setattr(loop, '_run_turn', capture_tools)
+    monkeypatch.setattr(_PATCH, connect)
+    if case == 'failed':
+        monkeypatch.setattr(loop, 'apply_mcp_config', fail_prewarm)
+    loop.prewarm_mcp()
+    prewarm = loop._mcp_prewarm_task
+    await asyncio.wait_for(started.wait(), timeout=2)
+    clock = asyncio.get_running_loop().time
+    turn_started = clock()
+    turn = asyncio.create_task(loop.run_turn(request, None, None))
+    try:
+        if case in {'ready', 'failed'}:
+            await asyncio.sleep(0)
+            assert not turn.done()
+            release.set()
+        await asyncio.wait_for(turn, timeout=1)
+        if case == 'timeout':
+            assert clock() - turn_started >= config.mcp_prewarm_timeout_seconds
+        assert ('mcp_svc_search' in tools_seen) is (case == 'ready')
+        assert prewarm.done() is (case in {'ready', 'failed'})
+    finally:
+        release.set()
+        await asyncio.wait_for(prewarm, timeout=2)
+        await loop.close_mcp()
 
 
 async def test_the_awaited_caller_still_waits_for_the_whole_sync(workspace) -> None:

@@ -391,8 +391,8 @@ class McpGlueMixin:
           all -- plus the reconnect after ``close_mcp`` and the retry after an
           assembly-time prewarm that failed.
 
-        Fire and forget on purpose: a turn must not inherit this wait, which once
-        held a message for 10m35s. The turn is assembled from whatever is up, and
+        Fire and forget by default: waiting here once held a message for 10m35s.
+        The turn is assembled from whatever is up when it freezes its tools, and
         ``_mcp_tool_notices`` is what tells the model why a configured server's
         tools are absent. Call order matters at assembly: the MCP event sink must
         be bound first, or the authorization URL an OAuth server parks on is
@@ -439,6 +439,12 @@ class McpGlueMixin:
         # Held rather than dropped: a bare create_task is collectable while it
         # is the only reference to a running task.
         self._mcp_prewarm_task = asyncio.create_task(_prewarm())
+
+    async def _wait_for_mcp_prewarm(self, timeout: float) -> None:
+        """Give an in-flight prewarm a deadline without cancelling it."""
+        task = self._mcp_prewarm_task
+        if task is not None and not task.done():
+            await asyncio.wait((task,), timeout=timeout)
 
     async def _connect_mcp(self) -> None:
         """Connect to configured MCP servers, awaited (one-time).
