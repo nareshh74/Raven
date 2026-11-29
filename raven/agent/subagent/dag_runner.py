@@ -3936,6 +3936,13 @@ async def _attempt_node(
     returned here (see ``semconv.dag_node``).
     """
     origin = _reported_from_here(origin)
+    from raven.agent.autopilot import AutopilotPolicy, current_guard
+    from raven.config.live import default_live
+
+    guard = current_guard()
+    autopilot_policy = (
+        guard.policy if guard is not None else AutopilotPolicy.for_session({}, default_live())
+    ).for_subagent()
     started_at_ms = _now_ms()
     did = None
     node_started_at[node.id] = started_at_ms
@@ -4171,6 +4178,11 @@ async def _attempt_node(
                             # reads the deliverable off the words the planner
                             # wrote, not off whatever an upstream output inlined.
                             **optional_keyword(agent_backend, "authored_task", node.prompt_template),
+                            **optional_keyword(
+                                agent_backend,
+                                "autopilot_policy",
+                                autopilot_policy,
+                            ),
                             # The invoking turn's binding, when the tool resolved one:
                             # a pooled ACP worker otherwise keeps whatever model it
                             # was first launched with. Only when set, because a node

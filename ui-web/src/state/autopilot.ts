@@ -1,4 +1,4 @@
-/* Conversation autonomy: a persisted session choice applied from the next turn. */
+/* Conversation autopilot: a persisted session choice applied from the next turn. */
 
 import { t } from '../i18n/t'
 import { gateway } from '../rpc/gateway'
@@ -7,31 +7,31 @@ import { show as toast } from './toast'
 
 import type { SessionRuntime } from './session/runtime'
 
-export type AutonomyMode = 'manual' | 'balanced' | 'auto'
-export const MODES: readonly AutonomyMode[] = ['manual', 'balanced', 'auto']
-const KEY = 'agents.defaults.autonomyMode'
+export type AutopilotMode = 'manual' | 'balanced' | 'auto'
+export const MODES: readonly AutopilotMode[] = ['manual', 'balanced', 'auto']
+const KEY = 'agents.defaults.autopilotMode'
 
-interface AutonomyState {
+interface AutopilotState {
   readonly loaded: boolean
-  readonly session: AutonomyMode | null
+  readonly session: AutopilotMode | null
   readonly saving: boolean
   readonly error: string | null
 }
 
-const empty: AutonomyState = { loaded: false, session: null, saving: false, error: null }
-let states = new WeakMap<SessionRuntime, AutonomyState>()
+const empty: AutopilotState = { loaded: false, session: null, saving: false, error: null }
+let states = new WeakMap<SessionRuntime, AutopilotState>()
 let pending = new WeakMap<SessionRuntime, Promise<void>>()
 let reads = new WeakMap<SessionRuntime, number>()
 let staged = new WeakSet<SessionRuntime>()
 const listeners = new Set<() => void>()
 
-export const get = (): AutonomyState => state(viewRuntime())
-const state = (rt: SessionRuntime): AutonomyState => states.get(rt) ?? empty
+export const get = (): AutopilotState => state(viewRuntime())
+const state = (rt: SessionRuntime): AutopilotState => states.get(rt) ?? empty
 export function subscribe(fn: () => void): () => void {
   listeners.add(fn)
   return () => listeners.delete(fn)
 }
-function set(rt: SessionRuntime, patch: Partial<AutonomyState>): void {
+function set(rt: SessionRuntime, patch: Partial<AutopilotState>): void {
   states.set(rt, { ...state(rt), ...patch })
   for (const fn of listeners) fn()
 }
@@ -46,7 +46,7 @@ export async function load(rt: SessionRuntime = viewRuntime()): Promise<void> {
     })
     const mode = reply.config[KEY]
     if (mode !== 'manual' && mode !== 'balanced' && mode !== 'auto') {
-      throw new Error(t('gui.autonomy.unavailable'))
+      throw new Error(t('gui.autopilot.unavailable'))
     }
     if (reads.get(rt) !== ticket) return
     // A draft's local pick has no server record until promotion.
@@ -57,7 +57,7 @@ export async function load(rt: SessionRuntime = viewRuntime()): Promise<void> {
   }
 }
 
-export async function pickSession(mode: AutonomyMode): Promise<void> {
+export async function pickSession(mode: AutopilotMode): Promise<void> {
   const rt = viewRuntime()
   if (state(rt).saving) return
   reads.set(rt, (reads.get(rt) ?? 0) + 1)
@@ -73,7 +73,7 @@ export async function pickSession(mode: AutonomyMode): Promise<void> {
   }).catch((error: unknown) => {
     const detail = error instanceof Error ? error.message : String(error)
     set(rt, { error: detail })
-    toast(t('gui.autonomy.failed', { detail }))
+    toast(t('gui.autopilot.failed', { detail }))
     throw error
   }).finally(() => {
     pending.delete(rt)
@@ -84,9 +84,9 @@ export async function pickSession(mode: AutonomyMode): Promise<void> {
   await saving.catch(() => {})
 }
 
-async function write(sessionId: string, mode: AutonomyMode): Promise<void> {
+async function write(sessionId: string, mode: AutopilotMode): Promise<void> {
   const reply = await gateway().call('config.set', { key: KEY, value: mode, scope: 'session', session_id: sessionId })
-  if (!reply.applied) throw new Error(t('gui.autonomy.refused'))
+  if (!reply.applied) throw new Error(t('gui.autopilot.refused'))
 }
 
 export const ready = (rt: SessionRuntime): Promise<void> | undefined =>
@@ -103,7 +103,7 @@ export function applyDraft(rt: SessionRuntime, sessionId: string): Promise<void>
     staged.delete(rt)
     const detail = error instanceof Error ? error.message : String(error)
     set(rt, { loaded: false, session: null, saving: false, error: detail })
-    toast(t('gui.autonomy.failed', { detail }))
+    toast(t('gui.autopilot.failed', { detail }))
     await load(rt)
   }).finally(() => {
     pending.delete(rt)

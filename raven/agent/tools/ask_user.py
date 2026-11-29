@@ -32,6 +32,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from raven.acp_client.asker import held_question
+from raven.agent.autopilot import GATE_REASONS, current_guard
 from raven.contracts.asking import QuestionResponder
 from raven.contracts.tool import Tool, ToolResult
 from raven.permissions.turn import note_unanswered
@@ -286,6 +287,13 @@ def _note_prepared(questions: Any) -> None:
         note_unanswered(item.question)
 
 
+def _autopilot_note() -> str:
+    from raven.agent.autopilot import AutopilotPolicy
+
+    guard = current_guard()
+    return AutopilotPolicy.resolve(guard.policy.mode if guard else None).ask_user_note()
+
+
 class AskUserTool(Tool):
     """Ask the user a question mid-turn and wait for their answer.
 
@@ -386,6 +394,7 @@ class AskUserTool(Tool):
             "answer instead). Point at the one you would pick with 'recommended'. Set "
             "'multi_select' when more than one option can apply at once. Batch "
             f"related questions into one call, up to {MAX_QUESTIONS}; they share one deadline."
+            + _autopilot_note()
         )
 
     @property
@@ -443,7 +452,19 @@ class AskUserTool(Tool):
                     },
                     "maxItems": MAX_QUESTIONS,
                     "description": f"One to {MAX_QUESTIONS} questions to ask the user",
-                }
+                },
+                "gate_reason": {
+                    "type": "string",
+                    "enum": list(GATE_REASONS),
+                    "description": (
+                        "Why this cannot be decided without the user: a hard gate (irreversible/external "
+                        "action), missing required input, or an operational blocker. Informative only."
+                    ),
+                },
+                "blocked_target": {
+                    "type": "string",
+                    "description": "What is blocked (command, branch, resource). Informative only.",
+                },
             },
             "required": ["questions"],
         }

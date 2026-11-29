@@ -219,7 +219,7 @@ SECTIONS: tuple[Section, ...] = (
                 "session's next turn",
             ),
             Setting(
-                "agents.defaults.autonomyMode",
+                "agents.defaults.autopilotMode",
                 "How far the agent goes before asking you: manual confirms first, balanced asks only for irreversible or external actions, auto runs end to end",
                 "enum",
                 _E.NEXT_TURN,

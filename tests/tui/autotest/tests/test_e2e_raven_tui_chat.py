@@ -1,7 +1,7 @@
 """E2E ⭐ ACCEPTANCE: `raven tui` alt-screen chat pipeline liveness.
 
 If this passes, the harness can drive a full Ink alt-screen TUI through
-RPC + streaming + slash routing + Ctrl+C autonomy — i.e., Claude Code can
+RPC + streaming + slash routing + Ctrl+C autopilot — i.e., Claude Code can
 independently reproduce any TUI bug from `Bash()`.
 
 This asserts the chat PIPELINE is alive (a prompt is accepted, a turn runs
@@ -22,7 +22,7 @@ Requires:
 - Built `ui-tui/dist/entry.js` (npm install + npm run build in ui-tui/)
 - An accessible default model configured (else the run skips, not fails)
 
-Ink Ctrl+C autonomy yields exit 0, NOT 130. expect_exit(0) is correct.
+Ink Ctrl+C autopilot yields exit 0, NOT 130. expect_exit(0) is correct.
 """
 
 from __future__ import annotations

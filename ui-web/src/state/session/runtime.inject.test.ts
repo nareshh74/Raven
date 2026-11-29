@@ -23,7 +23,7 @@ interface Row { id: string; title?: string }
 
 async function harness({
   reject = null as { code?: number; message?: string } | null, draft = false, current = 's1',
-  create = false, failSends = 0, failAutonomy = null as 'refused' | 'offline' | null,
+  create = false, failSends = 0, failAutopilot = null as 'refused' | 'offline' | null,
 } = {}) {
   const log: unknown[][] = []
   const notes: Array<Record<string, unknown> | undefined> = []
@@ -113,12 +113,12 @@ async function harness({
   let turnSends = 0
   await fakeGateway((method: string, params: unknown) => {
     asked.push([method, params])
-    if (method === 'config.set' && failAutonomy) {
-      if (failAutonomy === 'offline') throw new Error('offline')
+    if (method === 'config.set' && failAutopilot) {
+      if (failAutopilot === 'offline') throw new Error('offline')
       return { applied: false, previous: null }
     }
     if (method === 'config.set') return { applied: true, previous: null }
-    if (method === 'config.get') return { config: { 'agents.defaults.autonomyMode': 'balanced' } }
+    if (method === 'config.get') return { config: { 'agents.defaults.autopilotMode': 'balanced' } }
     if (method === 'turn.subscribe') return { subscription_id: 'sub-s1', running: false }
     if (method === 'turn.send') {
       turnSends += 1
@@ -141,7 +141,7 @@ async function harness({
   registry.adopt(draft ? null : 's1')
   return {
     runtime,
-    autonomy: await import('../autonomy'),
+    autopilot: await import('../autopilot'),
     registry,
     log,
     notes,
@@ -157,30 +157,30 @@ async function harness({
 
 afterEach(() => { turn._resetForTests() })
 
-describe('session autonomy sends', () => {
-  it.each(['refused', 'offline'] as const)('subscribes and reconciles when a staged autonomy write is %s', async (failAutonomy) => {
-    const h = await harness({ draft: true, create: true, failAutonomy })
-    await h.autonomy.pickSession('manual')
+describe('session autopilot sends', () => {
+  it.each(['refused', 'offline'] as const)('subscribes and reconciles when a staged autopilot write is %s', async (failAutopilot) => {
+    const h = await harness({ draft: true, create: true, failAutopilot })
+    await h.autopilot.pickSession('manual')
     await expect(h.runtime.promote()).resolves.toBe('s1')
     expect(h.registry.viewRuntime().subscriptionId).toBe('sub-s1')
     expect(h.did('sessionDraw')).not.toHaveLength(0)
     expect(h.did('toast')).not.toHaveLength(0)
-    expect(h.autonomy.get().session).toBe('balanced')
-    expect(h.autonomy.ready(h.registry.viewRuntime())).toBeUndefined()
+    expect(h.autopilot.get().session).toBe('balanced')
+    expect(h.autopilot.ready(h.registry.viewRuntime())).toBeUndefined()
   })
 
   it('keeps the session choice across sends without a prompt override', async () => {
     const h = await harness()
-    await h.autonomy.load()
-    await h.autonomy.pickSession('manual')
+    await h.autopilot.load()
+    await h.autopilot.pickSession('manual')
     h.runtime.send('first manual turn')
     await h.tick()
     turn.dispatch({ type: 'idle' })
     h.runtime.send('second manual turn')
     await h.tick()
     expect(h.sends().map((send) => send.content)).toEqual(['first manual turn', 'second manual turn'])
-    expect(h.sends().every((send) => !('autonomy_mode' in send))).toBe(true)
-    expect(h.autonomy.get().session).toBe('manual')
+    expect(h.sends().every((send) => !('autopilot_mode' in send))).toBe(true)
+    expect(h.autopilot.get().session).toBe('manual')
   })
 })
 

@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Any
 from loguru import logger
 
 from raven.agent import turn_clock
+from raven.agent.autopilot import AutopilotPolicy
 from raven.agent.subagent import activity
 from raven.agent.subagent import charter as charter_mod
 from raven.agent.subagent.attachments import with_attachment_note
@@ -142,6 +143,16 @@ def _file_change_counts(file_change: Any, diff: str | None) -> tuple[int, int]:
         delete = sum(1 for line in lines if line.startswith("-") and not line.startswith("---"))
         return add, delete
     return activity.count_line_changes(file_change.before, file_change.after)
+
+
+def _autopilot_subagent_rule() -> str:
+    """Snapshot of the dispatching turn's policy: the child inherits it as a ceiling (autopilot.py)."""
+    from raven.agent.autopilot import current_guard
+
+    guard = current_guard()
+    if guard is None or not guard.policy.auto:
+        return ""
+    return "\n\n" + guard.policy.for_subagent().subagent_rule()
 
 
 def build_subagent_prompt(
@@ -339,8 +350,12 @@ class RavenLoopBackend:
         on_messages: Callable[[list[dict[str, Any]]], None] | None = None,
         on_delta: Callable[[str], Awaitable[None]] | None = None,
         media: Sequence[Media] = (),
+        autopilot_policy: AutopilotPolicy | None = None,
     ) -> str:
-        token = IN_SUBAGENT_RUN.set(True)
+        from raven.agent import autopilot as _ap
+
+        parent = _ap.current_guard()
+        parent_policy = autopilot_policy or (parent.policy if parent is not None else AutopilotPolicy())
         grant = self.resolve_mcp_grant(mcps)
         # The in-process half of what ``_meta`` carries over ACP. A forked
         # worker reads its charter off the wire and opens the scope in its own
@@ -369,8 +384,10 @@ class RavenLoopBackend:
                 return "report_requested"
 
             control.report_now = request_report
+        token = IN_SUBAGENT_RUN.set(True)
         try:
             with (
+                _ap.turn_guard_scope(parent_policy.mode, ceiling=parent_policy.ceiling or parent_policy.mode),
                 annotate_mcp_failure(grant),
                 charter_mod.charter_scope(charter),
                 turn_clock.execution_scope(run_session, report.execution_id if report else None),
@@ -477,6 +494,7 @@ class RavenLoopBackend:
         # Imported here, not at module scope: ``raven.agent.harness`` reaches
         # this module through ``raven.agent.subagent``'s own package import, so
         # naming it at the top closes a cycle that only shows at first import.
+        from raven.agent import autopilot as _ap
         from raven.agent.harness import DefaultAction
         from raven.agent.tools.skill_gates import SkillEnforcementGate, SkillReadTracker
         from raven.memory_engine import LocalSkillCatalog
@@ -609,7 +627,8 @@ class RavenLoopBackend:
                     "role": "system",
                     "content": build_subagent_prompt(
                         self.agent_home, workspace, tools.tool_names, self.skills_allow, catalog=skill_catalog
-                    ),
+                    )
+                    + _autopilot_subagent_rule(),
                 }
             ]
         )
@@ -847,7 +866,18 @@ class RavenLoopBackend:
                         else None
                     )
                     before_files = await asyncio.to_thread(take_snapshot, exec_root) if exec_root is not None else None
-                    result = await tools.execute(tool_call.name, tool_call.arguments, run_meta=tool_call.run_meta)
+                    if (
+                        tool_call.name == "ask_user"
+                        and (_g := _ap.current_guard()) is not None
+                        and _g.policy.auto
+                    ):
+                        result = (
+                            "BLOCKED: missing_required_input | ask_user. "
+                            "Autopilot (auto): subagents do not ask the user. Pick the safest reversible "
+                            "default, or stop and end your report with `BLOCKED: <reason> | <target>`."
+                        )
+                    else:
+                        result = await tools.execute(tool_call.name, tool_call.arguments, run_meta=tool_call.run_meta)
                     # What this call already accounted for by name, so the listing
                     # below does not report the same change a second time.
                     accounted: list[str] = []

@@ -8685,36 +8685,36 @@
       "en": "Prevent system and display sleep while Raven has at least one active task.",
       "zh": "当 Raven 有至少一个运行中的任务时，防止系统和屏幕进入休眠。"
     },
-    "gui.autonomy.title": {
-      "en": "Autonomy",
+    "gui.autopilot.title": {
+      "en": "Autopilot",
       "zh": "自主程度"
     },
-    "gui.autonomy.manual": {
+    "gui.autopilot.manual": {
       "en": "Manual",
       "zh": "手动"
     },
-    "gui.autonomy.balanced": {
+    "gui.autopilot.balanced": {
       "en": "Balanced",
       "zh": "均衡"
     },
-    "gui.autonomy.auto": {
+    "gui.autopilot.auto": {
       "en": "Auto",
       "zh": "自动"
     },
-    "gui.autonomy.scope": {
-      "en": "Autonomy sets how far the agent goes before asking. Saved for this session; changes apply from the next turn. Tool permissions remain unchanged.",
+    "gui.autopilot.scope": {
+      "en": "Autopilot sets how far the agent goes before asking. Saved for this session; changes apply from the next turn. Tool permissions remain unchanged.",
       "zh": "自主程度决定智能体在询问前可以自行推进到哪一步。选择保存到当前会话，从下一轮开始生效。工具权限保持不变。"
     },
-    "gui.autonomy.failed": {
-      "en": "Could not update autonomy: {detail}",
+    "gui.autopilot.failed": {
+      "en": "Could not update autopilot: {detail}",
       "zh": "无法更新自主程度：{detail}"
     },
-    "gui.autonomy.unavailable": {
-      "en": "This gateway did not report an autonomy mode.",
+    "gui.autopilot.unavailable": {
+      "en": "This gateway did not report an autopilot mode.",
       "zh": "此网关未返回自主模式。"
     },
-    "gui.autonomy.refused": {
-      "en": "The gateway refused the session autonomy change.",
+    "gui.autopilot.refused": {
+      "en": "The gateway refused the session autopilot change.",
       "zh": "网关拒绝了当前会话的自主程度更改。"
     },
     "gui.settings.about.version": {
