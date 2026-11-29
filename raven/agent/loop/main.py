@@ -386,10 +386,20 @@ class AgentLoop(TurnPathMixin, WiringMixin, McpGlueMixin, OrganGlueMixin):
             judge_provider_for=self._permission_judge_provider,
             allow_ask=True,
         )
+        from raven.agent.tools.skill_gates import SkillEnforcementGate, SkillReadTracker
+
+        self._skill_read_tracker = SkillReadTracker(
+            session_key_provider=lambda: self.tools.current_session_key() if hasattr(self, "tools") else None,
+        )
+        skill_gate = SkillEnforcementGate(
+            self._skill_read_tracker,
+            skill_registry_provider=lambda: getattr(getattr(self.context, "skills", None), "registry", None),
+        )
         # ``verifier_provider`` is late-bound because the harness is assembled
         # after this line: the registry exists before the roles that read it.
         self.tools = ToolRegistry(
             tool_gates=plugin_tool_gates or (),
+            builtin_gates=(skill_gate,),
             permission_gate=permission_gate,
             verifier_provider=lambda: self.harness.action,
         )

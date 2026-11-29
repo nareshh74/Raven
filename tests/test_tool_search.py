@@ -215,8 +215,9 @@ def test_default_search_result_limit_is_ten() -> None:
 
 def test_default_always_visible_covers_core_and_interaction_primitives() -> None:
     # File/search/exec primitives plus the interaction/orchestration primitives
-    # (message / ask_user / spawn) the agent must reach on any turn. Guards
-    # against silently dropping one (which would strand it behind tool_search).
+    # (message / ask_user / spawn) and read_skill the agent must reach on any
+    # turn. Guards against silently dropping one (which would strand it behind
+    # tool_search).
     assert set(DEFAULT_ALWAYS_VISIBLE) >= {
         "read_file",
         "write_file",
@@ -228,17 +229,18 @@ def test_default_always_visible_covers_core_and_interaction_primitives() -> None
         "message",
         "ask_user",
         "spawn",
+        "read_skill",
     }
 
 
 def test_optional_orchestration_and_skill_fetch_stay_searchable() -> None:
-    """A minute-scale sub-agent fan-out and a skill-body fetch are deliberate
+    """A minute-scale sub-agent fan-out and script materialization are deliberate
     acts, not per-turn primitives: they are reached through tool_search so the
     resident tool list does not grow with every optional capability. A deploy
     that wants either resident adds it via tools.tool_search.always_visible."""
     always = set(DEFAULT_ALWAYS_VISIBLE)
     assert "run_subagent_dag" not in always
-    assert "read_skill" not in always
+    assert "read_skill" in always
     assert "use_skill" not in always
 
 
