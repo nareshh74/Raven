@@ -31,12 +31,27 @@ allowlist of keys). ``_save_turn`` pops it, so it never reaches the session.
 RUNTIME_CONTEXT_FIELD = "runtime_context"
 """The same lines as the session entry stores them, beside the user's words."""
 
+SKILL_CONTEXT_KEY = "_skill_context"
+"""Set on the user message when harness skill context/restored blocks are appended."""
+
+SKILL_CONTEXT_FIELD = "skill_context"
+"""Persisted harness skill context/restored blocks replayed on subsequent turns for KV-cache invariance."""
+
 
 def with_runtime_context(lines: str, content: Any) -> Any:
     """``content`` opened with ``lines``, in the shape the content already has."""
     if isinstance(content, list):
         return [{"type": "text", "text": lines}, *content]
     return f"{lines}\n\n{content}"
+
+
+def with_skill_context(block: str, content: Any) -> Any:
+    """Append persisted harness skill context ``block`` to ``content``, keeping its shape."""
+    if not block:
+        return content
+    if isinstance(content, list):
+        return [*content, {"type": "text", "text": block}]
+    return f"{content}\n\n{block}" if content else block
 
 
 def carries_runtime_context(content: Any, lines: str) -> bool:
@@ -78,10 +93,15 @@ def replayed_content(
         can_see_images=can_see_images,
         tool_images_ok=tool_images_ok,
     )
-    lines = message.get(RUNTIME_CONTEXT_FIELD)
-    if message.get("role") != "user" or not isinstance(lines, str) or not lines:
+    if message.get("role") != "user":
         return content
-    return with_runtime_context(lines, content)
+    lines = message.get(RUNTIME_CONTEXT_FIELD)
+    if isinstance(lines, str) and lines:
+        content = with_runtime_context(lines, content)
+    skill_ctx = message.get(SKILL_CONTEXT_FIELD)
+    if isinstance(skill_ctx, str) and skill_ctx:
+        content = with_skill_context(skill_ctx, content)
+    return content
 
 
 MCP_NOTICE_HEADER = "MCP plugin changes since the last note (an earlier note stands until one here replaces it):"

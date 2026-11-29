@@ -167,6 +167,12 @@ class OrganGlueMixin:
             told_tools=[name for kind, name in told if kind == "tool"],
             told_servers=[name for kind, name in told if kind == "mcp"],
         )
+        # Invalidate per-session SkillRouter if /clear minted a new log_id.
+        router_cache = getattr(self, "_session_skill_routers", None)
+        if isinstance(router_cache, dict) and session_key in router_cache:
+            cached_log_id, _ = router_cache[session_key]
+            if cached_log_id != log_id:
+                router_cache.pop(session_key, None)
 
     def _wire_output_ceiling(self, model: str | None = None, *, pinned: int | None = None) -> int:
         """The output ceiling a request for ``model`` will actually carry, asking for ``pinned`` if given.
@@ -296,8 +302,231 @@ class OrganGlueMixin:
         meta_parts = assembled.metadata.get("window_parts") if assembled.metadata else None
         self._last_window_parts = dict(meta_parts) if meta_parts else {}
         messages = assembled.messages
+        log_id = revision.log_id if revision is not None else None
+        active_full_ids = (
+            frozenset(assembled.metadata.get("active_full_skill_ids", ()))
+            if assembled.metadata
+            else None
+        )
+        if assembled.metadata.get(HISTORY_COMPACTED_META):
+            self._apply_compaction_skill_survival(
+                session_key, messages, log_id=log_id, active_full_ids=active_full_ids
+            )
+        self._apply_turn_skill_routing(
+            session_key, current_message, messages, log_id=log_id, active_full_ids=active_full_ids
+        )
         self._inject_recovery_block(session_key, messages)
         return messages
+
+    def _get_session_skill_router(
+        self,
+        session_key: str,
+        *,
+        log_id: str | None = None,
+        active_full_ids: frozenset[str] | None = None,
+    ) -> Any:
+        """Return the immutable per-session SkillRouter, invalidated on ``log_id`` change."""
+        if not getattr(self, "_turn_skill_router_enabled", True):
+            return None
+        cache = getattr(self, "_session_skill_routers", None)
+        if cache is None:
+            cache = {}
+            self._session_skill_routers = cache
+        cached = cache.get(session_key)
+        if cached is not None:
+            cached_log_id, cached_router = cached
+            if log_id is None or cached_log_id == log_id:
+                return cached_router
+        skills_catalog = getattr(getattr(self, "context", None), "skills", None)
+        registry = getattr(skills_catalog, "registry", None)
+        if registry is None:
+            return None
+        from raven.agent.skills.router import SkillRouter, build_session_snapshot
+
+        metas = registry.list_all()
+        if active_full_ids is not None:
+            system_full_ids = set(active_full_ids)
+        elif hasattr(skills_catalog, "load_always_block_with_ids") and hasattr(skills_catalog, "get_always_skills"):
+            cfg = getattr(skills_catalog, "_config", None)
+            always_max = getattr(cfg, "always_max", 5) or 5
+            _, rendered_ids = skills_catalog.load_always_block_with_ids(
+                skills_catalog.get_always_skills(), max_inject=always_max
+            )
+            system_full_ids = set(rendered_ids)
+        else:
+            system_full_ids = {
+                m.id
+                for m in (skills_catalog.get_always_skills() if hasattr(skills_catalog, "get_always_skills") else ())
+                if getattr(m, "inject", "full") != "description"
+            }
+        blocked = getattr(skills_catalog, "blocklist", ()) or ()
+        specialist_id = getattr(getattr(self, "memory_config", None), "agent_id", None)
+        snapshot = build_session_snapshot(
+            metas,
+            session_key=session_key,
+            specialist_id=specialist_id,
+            system_full_ids=system_full_ids,
+            blocked_names=blocked,
+        )
+        router = SkillRouter(snapshot)
+        cache[session_key] = (log_id, router)
+        return router
+
+    @staticmethod
+    def _append_to_user_message_tail(messages: list[dict[str, Any]], block: str) -> None:
+        """Append ``block`` to the tail of the current user message and stamp ``SKILL_CONTEXT_KEY`` for persistence."""
+        if not block or not messages:
+            return
+        last = messages[-1]
+        if last.get("role") != "user":
+            return
+        from raven.context_engine.runtime_context import SKILL_CONTEXT_KEY
+        from raven.context_engine.scratch import TURN_SCRATCH_KEY, cut_turn_scratch, append_turn_scratch
+
+        # If a turn_scratch block is already at the tail, insert the persisted skill
+        # context BEFORE the scratch so that when _save_turn strips scratch, the
+        # persisted message replays byte-identically on Turn N+1.
+        scratch = last.get(TURN_SCRATCH_KEY)
+        content = last.get("content")
+        if scratch:
+            base = cut_turn_scratch(content, scratch)
+            if base is None:
+                base = ""
+            if isinstance(base, str):
+                updated = f"{base}\n\n{block}" if base else block
+            elif isinstance(base, list):
+                updated = [*base, {"type": "text", "text": block}]
+            else:
+                updated = base
+            last["content"] = append_turn_scratch(updated, scratch)
+        else:
+            if isinstance(content, str):
+                last["content"] = f"{content}\n\n{block}" if content else block
+            elif isinstance(content, list):
+                last["content"] = [*content, {"type": "text", "text": block}]
+
+        existing_ctx = last.get(SKILL_CONTEXT_KEY)
+        last[SKILL_CONTEXT_KEY] = f"{existing_ctx}\n\n{block}" if existing_ctx else block
+
+    def _apply_compaction_skill_survival(
+        self,
+        session_key: str,
+        messages: list[dict[str, Any]],
+        *,
+        log_id: str | None = None,
+        active_full_ids: frozenset[str] | None = None,
+    ) -> None:
+        """Re-inject up to 3 most recently read resident skills after compaction and evict the rest."""
+        tracker = getattr(self, "_skill_read_tracker", None)
+        if tracker is None:
+            return
+        router = self._get_session_skill_router(session_key, log_id=log_id, active_full_ids=active_full_ids)
+        if router is None:
+            tracker.apply_compaction((), session_key=session_key)
+            return
+        from raven.agent.skills.router import render_restored_skills_block
+
+        recent = tracker.most_recent_records(session_key=session_key, resident_only=True)
+        candidates = []
+        for rec in recent:
+            skill = router.snapshot.by_canonical_id.get(rec.canonical_id) or router.snapshot.by_name.get(rec.skill_name)
+            if skill is not None:
+                candidates.append(skill)
+        block, restored = render_restored_skills_block(candidates, max_skills=3)
+        evicted = tracker.apply_compaction([s.name for s in restored], session_key=session_key)
+        if block:
+            self._append_to_user_message_tail(messages, block)
+        if restored or evicted:
+            logger.info(
+                "skill_router.compaction session={} restored={} evicted={}",
+                session_key,
+                [s.canonical_id for s in restored],
+                list(evicted),
+            )
+
+    def _apply_turn_skill_routing(
+        self,
+        session_key: str,
+        current_message: str,
+        messages: list[dict[str, Any]],
+        *,
+        log_id: str | None = None,
+        active_full_ids: frozenset[str] | None = None,
+    ) -> None:
+        """Route skills for the current turn and append ``<raven-skill-context>`` to the user message tail."""
+        router = self._get_session_skill_router(session_key, log_id=log_id, active_full_ids=active_full_ids)
+        if router is None or not current_message:
+            return
+        from raven.agent.skills.router import render_skill_context_block
+
+        tracker = getattr(self, "_skill_read_tracker", None)
+        resident_keys = tracker.resident_keys(session_key=session_key) if tracker is not None else ()
+        resident_names = tracker.read_skills(session_key=session_key) if tracker is not None else ()
+        workspace = getattr(self, "workspace", None)
+        plan = router.route(
+            current_message,
+            workspace=workspace,
+            resident_keys=resident_keys,
+            resident_names=resident_names,
+        )
+        if plan.empty:
+            return
+        block = render_skill_context_block(plan)
+        if not block:
+            return
+        self._append_to_user_message_tail(messages, block)
+        if tracker is not None:
+            for hit in plan.auto_loaded:
+                tracker.mark_read(
+                    hit.skill.name,
+                    session_key=session_key,
+                    canonical_id=hit.skill.canonical_id,
+                    content_digest=hit.skill.content_digest,
+                    resident_in_context=True,
+                    delivered_in_session=True,
+                )
+
+    def _skill_path_advisory_for_tool(
+        self,
+        tool_name: str,
+        params: dict[str, Any],
+        model_text: str,
+    ) -> str:
+        """Return a compact advisory reminder (<=2 unread path-scoped skills) for read/search tool results."""
+        session_key = self.tools.current_session_key() if hasattr(self, "tools") else None
+        if not session_key:
+            return ""
+        router = self._get_session_skill_router(session_key)
+        if router is None:
+            return ""
+        from raven.agent.skills.router import extract_workspace_paths
+
+        candidate_paths: list[str] = []
+        for key in ("path", "file_path", "directory", "pattern", "glob"):
+            val = params.get(key)
+            if isinstance(val, str) and val.strip():
+                candidate_paths.append(val.strip())
+        # Never scan untrusted file contents on read_file; only extract paths from
+        # search/listing tool outputs (glob, grep, find, find_files, search_files).
+        if model_text and tool_name != "read_file":
+            candidate_paths.extend(extract_workspace_paths(model_text[:4000], workspace=getattr(self, "workspace", None)))
+        if not candidate_paths:
+            return ""
+        tracker = getattr(self, "_skill_read_tracker", None)
+        read_names = tracker.read_skills(session_key=session_key) if tracker is not None else ()
+        matches = router.match_advisory_paths(
+            candidate_paths,
+            workspace=getattr(self, "workspace", None),
+            read_skill_names=read_names,
+            max_skills=2,
+        )
+        if not matches:
+            return ""
+        names = ", ".join(f"`local/{m.name}`" for m in matches)
+        return (
+            f"[Skill Advisory: path-scoped skill(s) relevant to touched files: {names}. "
+            f"Call `read_skill` to load full instructions before acting.]"
+        )
 
     @trace.instrument("memory.feedback", extract=semconv.memory_feedback)
     async def _dispatch_backend_feedback(

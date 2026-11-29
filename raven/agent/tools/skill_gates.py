@@ -16,13 +16,14 @@ Set ``RAVEN_DISABLE_SKILL_GATES=1`` in the environment to bypass enforcement.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import inspect
 import os
 import re
 import shlex
 import subprocess
 import threading
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -99,12 +100,27 @@ def extract_skill_name_from_path(path_value: str) -> str | None:
     return name.lower() if name else None
 
 
+@dataclass
+class SkillResidencyRecord:
+    """Per-session residency state for a read or auto-loaded skill."""
+
+    canonical_id: str
+    skill_name: str
+    content_digest: str = ""
+    delivered_in_session: bool = True
+    resident_in_context: bool = True
+    last_used_seq: int = 0
+
+
 class SkillReadTracker:
-    """Thread-safe, session-scoped tracker of skills read during the current runtime."""
+    """Thread-safe, session-scoped tracker of skills read and resident in context."""
 
     def __init__(self, *, session_key_provider: Callable[[], str | None] | None = None) -> None:
         self._lock = threading.Lock()
         self._read_by_session: dict[str, set[str]] = {}
+        self._records_by_session: dict[str, dict[str, SkillResidencyRecord]] = {}
+        self._pending_batch_reads: dict[str, set[str]] = {}
+        self._seq: int = 0
         self._session_key_provider = session_key_provider
 
     def _resolve_session_key(self, session_key: str | None = None) -> str:
@@ -116,33 +132,190 @@ class SkillReadTracker:
                 return current
         return DEFAULT_SESSION_KEY
 
-    def mark_read(self, skill_name: str, *, session_key: str | None = None) -> None:
+    def mark_read(
+        self,
+        skill_name: str,
+        *,
+        session_key: str | None = None,
+        canonical_id: str = "",
+        content_digest: str = "",
+        resident_in_context: bool = True,
+        delivered_in_session: bool = True,
+    ) -> None:
         normalized = normalize_skill_name(skill_name)
         if not normalized:
             return
         key = self._resolve_session_key(session_key)
         with self._lock:
-            self._read_by_session.setdefault(key, set()).add(normalized)
+            self._seq += 1
+            if resident_in_context:
+                self._read_by_session.setdefault(key, set()).add(normalized)
+            else:
+                self._read_by_session.setdefault(key, set()).discard(normalized)
+            records = self._records_by_session.setdefault(key, {})
+            existing = records.get(normalized)
+            cid = canonical_id or (existing.canonical_id if existing else f"local/{normalized}")
+            digest = content_digest or (existing.content_digest if existing else "")
+            records[normalized] = SkillResidencyRecord(
+                canonical_id=cid,
+                skill_name=normalized,
+                content_digest=digest,
+                delivered_in_session=delivered_in_session or (existing.delivered_in_session if existing else False),
+                resident_in_context=resident_in_context,
+                last_used_seq=self._seq,
+            )
 
     def has_read(self, skill_name: str, *, session_key: str | None = None) -> bool:
+        """Return True only when the skill is currently resident in context (and not pending same-batch)."""
         normalized = normalize_skill_name(skill_name)
         if not normalized:
             return False
         key = self._resolve_session_key(session_key)
         with self._lock:
+            if normalized in self._pending_batch_reads.get(key, ()):
+                return False
             return normalized in self._read_by_session.get(key, ())
+
+    def is_resident(
+        self,
+        skill_name: str,
+        *,
+        content_digest: str = "",
+        session_key: str | None = None,
+    ) -> bool:
+        normalized = normalize_skill_name(skill_name)
+        if not normalized:
+            return False
+        key = self._resolve_session_key(session_key)
+        with self._lock:
+            if normalized in self._pending_batch_reads.get(key, ()):
+                return False
+            rec = self._records_by_session.get(key, {}).get(normalized)
+            if rec is None or not rec.resident_in_context:
+                return False
+            if content_digest and rec.content_digest and rec.content_digest != content_digest:
+                return False
+            return True
+
+    def was_delivered(self, skill_name: str, *, session_key: str | None = None) -> bool:
+        normalized = normalize_skill_name(skill_name)
+        if not normalized:
+            return False
+        key = self._resolve_session_key(session_key)
+        with self._lock:
+            rec = self._records_by_session.get(key, {}).get(normalized)
+            return bool(rec and rec.delivered_in_session)
+
+    def resident_keys(self, *, session_key: str | None = None) -> frozenset[tuple[str, str]]:
+        """Return ``(canonical_id, content_digest)`` pairs currently resident in context."""
+        key = self._resolve_session_key(session_key)
+        with self._lock:
+            records = self._records_by_session.get(key, {})
+            return frozenset(
+                (r.canonical_id, r.content_digest)
+                for r in records.values()
+                if r.resident_in_context
+            )
+
+    def most_recent_records(
+        self,
+        *,
+        session_key: str | None = None,
+        resident_only: bool = True,
+    ) -> list[SkillResidencyRecord]:
+        """Return skill records ordered most-recently-used first.
+
+        ``resident_only=True`` (default) prevents a subsequent compaction from
+        resurrecting skills that an earlier compaction already evicted.
+        """
+        key = self._resolve_session_key(session_key)
+        with self._lock:
+            records = [
+                r
+                for r in self._records_by_session.get(key, {}).values()
+                if not resident_only or r.resident_in_context
+            ]
+        records.sort(key=lambda r: r.last_used_seq, reverse=True)
+        return records
+
+    def apply_compaction(
+        self,
+        restored_names: Iterable[str],
+        *,
+        session_key: str | None = None,
+    ) -> tuple[str, ...]:
+        """Mark only ``restored_names`` as ``resident_in_context``; evict all others.
+
+        Returns the tuple of evicted skill names so callers can log/inspect eviction.
+        """
+        restored_set = {normalize_skill_name(n) for n in restored_names if n}
+        key = self._resolve_session_key(session_key)
+        evicted: list[str] = []
+        with self._lock:
+            records = self._records_by_session.setdefault(key, {})
+            resident_names = self._read_by_session.setdefault(key, set())
+            for name, rec in records.items():
+                if name in restored_set:
+                    rec.resident_in_context = True
+                    resident_names.add(name)
+                else:
+                    if rec.resident_in_context:
+                        evicted.append(name)
+                    rec.resident_in_context = False
+                    resident_names.discard(name)
+            # Also drop any legacy names not in records unless restored.
+            for name in list(resident_names):
+                if name not in restored_set:
+                    resident_names.discard(name)
+                    if name not in evicted:
+                        evicted.append(name)
+        return tuple(evicted)
+
+    def begin_tool_batch(self, *, session_key: str | None = None) -> None:
+        """Start tracking skills read in the current assistant tool batch.
+
+        Skills read during an in-flight batch are held in ``_pending_batch_reads``
+        so a gated tool emitted in the same assistant turn cannot bypass the gate
+        before the model has actually seen the ``read_skill`` result.
+        """
+        key = self._resolve_session_key(session_key)
+        with self._lock:
+            self._pending_batch_reads[key] = set()
+
+    def commit_tool_batch(self, *, session_key: str | None = None) -> None:
+        """Commit pending batch reads once the batch finishes and returns to the model."""
+        key = self._resolve_session_key(session_key)
+        with self._lock:
+            self._pending_batch_reads.pop(key, None)
+
+    @contextlib.contextmanager
+    def tool_batch(self, *, session_key: str | None = None, active: bool = True) -> Iterator[None]:
+        """Context manager guaranteeing ``commit_tool_batch`` even on exceptions or cancellation."""
+        if not active:
+            yield
+            return
+        self.begin_tool_batch(session_key=session_key)
+        try:
+            yield
+        finally:
+            self.commit_tool_batch(session_key=session_key)
 
     def read_skills(self, *, session_key: str | None = None) -> frozenset[str]:
         key = self._resolve_session_key(session_key)
         with self._lock:
-            return frozenset(self._read_by_session.get(key, ()))
+            pending = self._pending_batch_reads.get(key, ())
+            return frozenset(n for n in self._read_by_session.get(key, ()) if n not in pending)
 
     def clear(self, *, session_key: str | None = None) -> None:
         with self._lock:
             if session_key is None:
                 self._read_by_session.clear()
+                self._records_by_session.clear()
+                self._pending_batch_reads.clear()
             else:
                 self._read_by_session.pop(session_key, None)
+                self._records_by_session.pop(session_key, None)
+                self._pending_batch_reads.pop(session_key, None)
 
     def observe_tool_call(
         self,
@@ -150,23 +323,35 @@ class SkillReadTracker:
         params: Mapping[str, Any],
         *,
         session_key: str | None = None,
+        canonical_id: str = "",
+        content_digest: str = "",
     ) -> str | None:
         """Record a skill read from a succeeded ``read_skill``, ``use_skill``, or ``read_file`` call."""
+        extracted_name: str | None = None
         if tool_name in {"read_skill", "use_skill"}:
             raw = params.get("skill_id") or params.get("name")
             if isinstance(raw, str) and raw.strip():
-                normalized = normalize_skill_name(raw)
-                if normalized:
-                    self.mark_read(normalized, session_key=session_key)
-                    return normalized
+                extracted_name = normalize_skill_name(raw)
         elif tool_name == "read_file":
             raw_path = params.get("path") or params.get("file_path")
             if isinstance(raw_path, str) and raw_path.strip():
-                extracted = extract_skill_name_from_path(raw_path)
-                if extracted:
-                    self.mark_read(extracted, session_key=session_key)
-                    return extracted
-        return None
+                extracted_name = extract_skill_name_from_path(raw_path)
+
+        if not extracted_name:
+            return None
+        key = self._resolve_session_key(session_key)
+        with self._lock:
+            already_resident = extracted_name in self._read_by_session.get(key, ())
+            in_batch = key in self._pending_batch_reads
+            if in_batch and not already_resident:
+                self._pending_batch_reads[key].add(extracted_name)
+        self.mark_read(
+            extracted_name,
+            session_key=key,
+            canonical_id=canonical_id,
+            content_digest=content_digest,
+        )
+        return extracted_name
 
 
 @dataclass(frozen=True)
@@ -657,6 +842,7 @@ __all__ = [
     "SkillEnforcementGate",
     "SkillGateRule",
     "SkillReadTracker",
+    "SkillResidencyRecord",
     "builtin_skill_gate_rules",
     "discover_rules_from_registry",
     "extract_skill_name_from_path",

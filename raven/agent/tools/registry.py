@@ -384,6 +384,7 @@ class ToolRegistry:
             sorted(tool_gates, key=lambda g: (str(getattr(g, "name", "")), str(getattr(g, "contributed_by", ""))))
         )
         self._builtin_gates: tuple[Any, ...] = tuple(builtin_gates)
+        self._skill_path_advisory_provider: Callable[[str, Mapping[str, Any], str], str] | None = None
         # The strictest permission mode a gate declares it applies, which a
         # run-time ask inside a tool body is held to (raven.permissions.runtime).
         self._mode_floor = _strictest_declared_mode(self._tool_gates)
@@ -501,6 +502,13 @@ class ToolRegistry:
         """The gates cast over this registry at construction, in adjudication
         order. Read-only on purpose: the paper's first discipline."""
         return self._tool_gates
+
+    def set_skill_path_advisory_provider(
+        self,
+        provider: "Callable[[str, Mapping[str, Any], str], str] | None",
+    ) -> None:
+        """Attach an optional callback that appends compact unread path-skill reminders to read/search tool results."""
+        self._skill_path_advisory_provider = provider
 
     def set_withheld_source(self, source: "Callable[[], frozenset[str]] | None") -> None:
         """Install the answer to "which tools has the operator switched off".
@@ -1724,6 +1732,20 @@ class ToolRegistry:
                     observe = getattr(tracker, "observe_tool_call", None)
                     if callable(observe):
                         observe(name, params)
+                if self._skill_path_advisory_provider is not None and name in {
+                    "read_file",
+                    "glob",
+                    "grep",
+                    "find",
+                    "find_files",
+                    "search_files",
+                }:
+                    try:
+                        advisory = self._skill_path_advisory_provider(name, params, model_text)
+                    except Exception:  # noqa: BLE001
+                        advisory = ""
+                    if advisory:
+                        model_text = f"{model_text}\n\n{advisory}" if model_text else advisory
 
             if model_text.startswith("Error"):
                 # ``Error:`` describes presentation, not retry semantics.
