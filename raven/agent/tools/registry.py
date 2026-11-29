@@ -350,6 +350,7 @@ class ToolRegistry:
         self,
         *,
         tool_gates: "Sequence[Any]" = (),
+        builtin_gates: "Sequence[Any]" = (),
         permission_gate: "Any | None" = None,
         verifier_provider: "Callable[[], Any] | None" = None,
     ):
@@ -382,6 +383,7 @@ class ToolRegistry:
         self._tool_gates: tuple[Any, ...] = tuple(
             sorted(tool_gates, key=lambda g: (str(getattr(g, "name", "")), str(getattr(g, "contributed_by", ""))))
         )
+        self._builtin_gates: tuple[Any, ...] = tuple(builtin_gates)
         # The strictest permission mode a gate declares it applies, which a
         # run-time ask inside a tool body is held to (raven.permissions.runtime).
         self._mode_floor = _strictest_declared_mode(self._tool_gates)
@@ -809,6 +811,10 @@ class ToolRegistry:
             yield
         finally:
             self._overlay.reset(token)
+
+    def current_session_key(self) -> str | None:
+        """Return the active session key bound by :meth:`session_scope_for`, or None."""
+        return self._definition_session.get()
 
     @contextmanager
     def session_scope_for(self, session_key: str) -> Iterator[None]:
@@ -1624,7 +1630,7 @@ class ToolRegistry:
 
             # Post-validation, pre-dispatch: the point the paper names. Guarded
             # so a registry with no gates runs today's path byte for byte.
-            if self._tool_gates:
+            if self._tool_gates or self._builtin_gates:
                 verdict = await self._adjudicate(name, params)
                 if verdict is not None:
                     return verdict
@@ -1713,6 +1719,11 @@ class ToolRegistry:
             # ``ok`` and its output rarely begins with the word Error.
             if not call_failed(result):
                 _record_call(name, params)
+                for gate in (*self._tool_gates, *self._builtin_gates):
+                    tracker = getattr(gate, "tracker", None)
+                    observe = getattr(tracker, "observe_tool_call", None)
+                    if callable(observe):
+                        observe(name, params)
 
             if model_text.startswith("Error"):
                 # ``Error:`` describes presentation, not retry semantics.
@@ -1772,7 +1783,7 @@ class ToolRegistry:
         internally-initiated call), and the gate decides for itself.
         """
         session_workdir = workdir.current()
-        for gate in self._tool_gates:
+        for gate in (*self._tool_gates, *self._builtin_gates):
             gate_name = getattr(gate, "name", None) or type(gate).__name__
             try:
                 verdict = await gate.adjudicate(name, params, session_workdir=session_workdir)

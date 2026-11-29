@@ -55,10 +55,10 @@ if TYPE_CHECKING:
 # Deliberately NOT here: ``run_subagent_dag`` (a fan-out of minute-scale
 # sub-agent runs is a deliberate act, not a per-turn primitive; it should be
 # reached through ``tool_search`` like any other optional capability) and
-# ``read_skill``. Under compaction that costs a ``tool_search`` hop before a
-# ``inject: description`` skill's body can be loaded — accepted, since the
-# alternative is keeping every progressive-disclosure entry point resident.
-# Config ``tools.tool_search.always_visible`` adds either one back per deploy.
+# ``use_skill``. ``read_skill`` stays resident because ``# Active Skills``
+# digest entries instruct the model to call ``read_skill("local/<name>")``
+# directly regardless of catalog size.
+# Config ``tools.tool_search.always_visible`` adds others back per deploy.
 DEFAULT_ALWAYS_VISIBLE: tuple[str, ...] = (
     "read_file",
     "write_file",
@@ -70,6 +70,7 @@ DEFAULT_ALWAYS_VISIBLE: tuple[str, ...] = (
     "message",
     "ask_user",
     "spawn",
+    "read_skill",
     # Resident because the refs it cashes in are already in the window: a ref
     # the model can read but whose tool sits behind a search is a promise the
     # turn has to spend a hop to keep. Registered only beside a strategy that

@@ -478,9 +478,22 @@ class RavenLoopBackend:
         # this module through ``raven.agent.subagent``'s own package import, so
         # naming it at the top closes a cycle that only shows at first import.
         from raven.agent.harness import DefaultAction
+        from raven.agent.tools.skill_gates import SkillEnforcementGate, SkillReadTracker
+        from raven.memory_engine import LocalSkillCatalog
 
+        skill_catalog = LocalSkillCatalog(
+            self.agent_home, start_watcher=False, blocklist_reader=lambda: skill_blocklist(_LIVE_CONFIG)
+        )
+        skill_gate = SkillEnforcementGate(
+            SkillReadTracker(),
+            skill_registry_provider=lambda: skill_catalog.registry,
+        )
         _verifier = DefaultAction()
-        tools = ToolRegistry(permission_gate=gate, verifier_provider=lambda: _verifier)
+        tools = ToolRegistry(
+            builtin_gates=(skill_gate,),
+            permission_gate=gate,
+            verifier_provider=lambda: _verifier,
+        )
         tools.set_withheld_source(lambda: _withheld_here(tools, self.mcp_source))
         for wrapper, origin in grant.for_registry():
             tools.register(wrapper, origin=origin)
@@ -509,11 +522,6 @@ class RavenLoopBackend:
         # file tools are fenced to its own directories. The tool takes the
         # same effective skill list the menu does, so it reads nothing the
         # row or the node left out.
-        from raven.memory_engine import LocalSkillCatalog
-
-        skill_catalog = LocalSkillCatalog(
-            self.agent_home, start_watcher=False, blocklist_reader=lambda: skill_blocklist(_LIVE_CONFIG)
-        )
         if allowed("read_skill"):
             from raven.agent.tools.skill_hub import ReadSkillTool
 
