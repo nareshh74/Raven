@@ -282,6 +282,12 @@ class ExecTool(Tool):
         # Imported here and nowhere else in the execute path: a caller who
         # names no machine must not be able to be broken by the ops layer -- a
         # malformed connection registry has to leave the plain shell working.
+        from raven.agent.autopilot import check_command, record_gate
+
+        cwd = working_dir if machine else self._cwd_for(working_dir)
+        if (gate := await asyncio.to_thread(check_command, command, cwd)) is not None:
+            record_gate(gate)
+            return gate.block_text()
         if machine and run_in_background:
             # Background work ON a registered machine is the definition of an
             # ops_submit job; allowing it here would re-legalise the accounting
@@ -325,15 +331,6 @@ class ExecTool(Tool):
                 "longer, or anything that must keep running, to the on-call agent's ops_submit "
                 f"(budget, dedup, ledger).{files} scp and rsync to it are still fine here. Nothing was run."
             )
-
-        cwd = self._cwd_for(working_dir)
-
-        # Hard action gates hold in every autopilot mode (raven.agent.autopilot).
-        from raven.agent.autopilot import check_command, record_gate
-
-        if (gate := await asyncio.to_thread(check_command, command, str(cwd))) is not None:
-            record_gate(gate)
-            return gate.block_text()
 
         if not self._executor.is_sandboxed:
             guard_error = self._guard_command(command, cwd)

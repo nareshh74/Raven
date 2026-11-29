@@ -48,6 +48,7 @@ def _direct_chat_manager(tmp_path, monkeypatch, *, fail: bool = False):
         on_messages=None,
         on_delta=None,
         media=(),
+        autopilot_policy=None,
     ):
         if fail:
             raise RuntimeError("backend exploded")

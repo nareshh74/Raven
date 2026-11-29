@@ -318,6 +318,7 @@ class _FakeExec:
         authored_task: str | None = None,
         session_model: str | None = None,
         session_effort: str | None = None,
+        autopilot_policy=None,
     ) -> str:
         self.calls.append(
             {

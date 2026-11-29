@@ -49,6 +49,7 @@ _SNIFF_BYTES = 64
 _READ_FILE_HINT = " — use the read_file tool to see it"
 
 if TYPE_CHECKING:
+    from raven.agent.autopilot import AutopilotPolicy
     from raven.contracts.memory import Memory
 
 # L4 pillar layout — agent identity/behavior live under agent_memory;
@@ -85,12 +86,16 @@ def reply_language() -> str:
     return zh_lexicon.LANGUAGE_NAME if i18n.current_language() == "zh" else ""
 
 
-def _autopilot_mode() -> str:
-    # Per-turn policy first (set by the turn scope), then the live default.
-    from raven.agent.autopilot import current_guard
+def _policy() -> AutopilotPolicy:
+    """The active AutopilotPolicy: the turn's, else the live default."""
+    from raven.agent.autopilot import AutopilotPolicy, current_guard
 
     if (g := current_guard()) is not None:
-        return g.policy.mode
+        return g.policy
+    return AutopilotPolicy.resolve(_autopilot_mode())
+
+
+def _autopilot_mode() -> str:
     from raven.config.live import autopilot_mode, default_live
 
     return autopilot_mode(default_live())
@@ -121,7 +126,7 @@ AUTOPILOT_GUIDELINES = {
 
 def autopilot_guideline(mode: str | None = None) -> str:
     """The ask-vs-act guideline for ``mode`` (default: the live ``agents.defaults.autopilotMode``)."""
-    return AUTOPILOT_GUIDELINES.get(mode or _autopilot_mode(), AUTOPILOT_GUIDELINES["balanced"])
+    return AUTOPILOT_GUIDELINES.get(mode or _policy().mode, AUTOPILOT_GUIDELINES["balanced"])
 
 
 def dispatch_language_line(task: str) -> str:
@@ -434,7 +439,7 @@ def _reply_style(board_shown: bool = False) -> str:
     open_decisions = (
         "- Autopilot (auto): do not close with open decisions, offers or questions; state what you did and what "
         "was verified. Only a pending hard gate is put to the user."
-        if _autopilot_mode() == "auto"
+        if not _policy().open_decisions_close_reply()
         else "- Decisions this turn puts to the user close the reply, a line each, even a one-line answer; they are "
         "content, not a recap or a sign-off. Ones still open from earlier turns are on the user's task board, so do "
         "not list them again. An offer of yours that they pass over is declined, not open."
@@ -543,7 +548,7 @@ def worker_table_note(dispatch: Sequence[str]) -> str:
     )
 
 
-def reply_rules_note(board_shown: bool = False) -> str:
+def reply_rules_note(board_shown: bool = False, policy: AutopilotPolicy | None = None) -> str:
     """The note a dispatch receipt carries: two of the reply rules, said again.
 
     Handing work or a question on is a dispatch (``spawn`` or ``run_subagent_dag``),
@@ -572,7 +577,7 @@ def reply_rules_note(board_shown: bool = False) -> str:
     sections = (
         "a reply that covers more than one task gives each task its own `### <task>` section, even a one-line status."
     )
-    if board_shown or _autopilot_mode() == "auto":
+    if board_shown or not (policy or _policy()).open_decisions_close_reply():
         return f"\n\nNote: {sections}"
     return f"\n\nNote: decisions you put to the user that are still open close this reply too, a line each; {sections}"
 
@@ -737,7 +742,7 @@ def _host_role(dispatch: Sequence[str], worker_table: bool = False, board_shown:
         "- Autopilot (auto): decide reversible choices yourself with the safest default and report what you chose; "
         "only a hard gate (irreversible or external action, spending, shared-branch write) or missing required "
         "input is put to the user, and it stays open until they answer."
-        if _autopilot_mode() == "auto"
+        if not _policy().open_decisions_close_reply()
         else "- A decision you put to the user about a task stays open until they make it; do not decide it for them. When "
         "their message settles only some of the open ones, act on those. Every question still open is on the user's "
         "task board, so do not ask it again on later replies. An offer of yours that they pass over is declined, not "

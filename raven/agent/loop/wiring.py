@@ -50,6 +50,7 @@ from raven.providers import effort_levels
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
+    from raven.agent.autopilot import AutopilotPolicy
     from raven.agent.subagent.charter import Charter
     from raven.agent.subagent.delegate import DelegateTable
     from raven.agent.tools.deliverables import DeliverableStore
@@ -677,6 +678,15 @@ class WiringMixin:
         """
         binding = active_binding() or self._default_binding
         return binding.context_window
+
+    def _origin_policy(self, origin: dict[str, Any]) -> AutopilotPolicy:
+        """AutopilotPolicy of the conversation a subagent result returns to."""
+        from raven.agent.autopilot import AutopilotPolicy
+        from raven.spine.turn import session_of
+
+        key = origin.get("session_key") or ""
+        meta = self.sessions.get_or_create(session_of(key)).metadata if key else {}
+        return AutopilotPolicy.for_session(meta, self._live_config)
 
     def _turn_scope(self, *, autopilot: str | None = None):
         """Hold the settings a turn reads more than once, from here on.

@@ -160,7 +160,7 @@ async def clamp_output(
 
 
 def optional_keyword(backend: Any, name: str, value: Any) -> dict[str, Any]:
-    """``{name: value}`` when ``backend.run`` can take it, else ``{}``.
+    """``{name: value}`` when ``backend.run`` (or a callable) can take it, else ``{}``.
 
     How a lane hands over a keyword the paper gained after a backend was written.
     A third-party backend types against the paper as it stood, enumerating its
@@ -172,7 +172,7 @@ def optional_keyword(backend: Any, name: str, value: Any) -> dict[str, Any]:
     if value is None:
         return {}
     try:
-        params = inspect.signature(backend.run).parameters
+        params = inspect.signature(getattr(backend, "run", backend)).parameters
     except (TypeError, ValueError):
         return {name: value}
     if name in params or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()):

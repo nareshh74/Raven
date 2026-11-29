@@ -11,11 +11,14 @@ Standalone on purpose: the hook-ins in upstream files are a few lines each.
 
 from __future__ import annotations
 
+import contextlib
 import contextvars
 import re
 import shlex
 import subprocess
+from collections.abc import Iterator
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Literal
 
 AUTOPILOT_MODES = ("manual", "balanced", "auto")
@@ -88,6 +91,16 @@ class AutopilotPolicy:
             m = c  # a child never exceeds its parent
         return cls(mode=m, ceiling=c)
 
+    @classmethod
+    def for_session(cls, metadata: dict[str, Any] | None, live: Any = None) -> "AutopilotPolicy":
+        """Session choice (legacy key included), else the live default, else balanced."""
+        mode = stored_mode(metadata)
+        if mode is None and live is not None:
+            from raven.config.live import _live_autopilot_mode
+
+            mode = _live_autopilot_mode(live)
+        return cls.resolve(mode)
+
     @property
     def auto(self) -> bool:
         return self.mode == "auto"
@@ -113,16 +126,49 @@ class AutopilotPolicy:
             )
         return ""
 
+    def proceed_clause(self) -> str:
+        """Tail of the subagent-result instruction: what to do when the report shows unfinished work."""
+        if self.auto:
+            return "and dispatch the remaining safe in-scope work now, "
+        return "or ask the user how to proceed "
+
+    def decision_note(self) -> str:
+        """Appended to a node-decision announcement: in auto, decide reversible choices yourself."""
+        if self.auto:
+            return (
+                " Autopilot (auto): resolve it yourself with the safest reversible default and report what you "
+                "chose; put it to the user only if it is a hard gate or needs input you cannot infer."
+            )
+        return ""
+
+    def open_decisions_close_reply(self) -> bool:
+        """Whether open decisions/offers close the reply (never in auto)."""
+        return not self.auto
+
 
 # ---------------------------------------------------------------------------
 # Hard gates (all modes)
 # ---------------------------------------------------------------------------
 
-_SPLIT_OPS = ("&&", "||", ";", "|", "\n", "&")
+_DANGEROUS = re.compile(r"\b(git|gh|rm|rmdir|del|erase|rd|remove-item|ri)(\.exe)?\b", re.I)
+_SUBSHELL = ("$(", "`", "<(", ">(")
+_SHELLS = {"bash", "sh", "zsh", "dash", "pwsh", "powershell", "cmd"}
+_DEL_HEADS = {"del", "erase", "rd", "rmdir"}
+
+
+def _unbalanced(command: str) -> bool:
+    quote = ""
+    for ch in command:
+        if quote:
+            if ch == quote:
+                quote = ""
+        elif ch in "\"'":
+            quote = ch
+    return bool(quote)
 
 
 def split_segments(command: str) -> list[str]:
-    """Split on ``&& || ; | &`` and newlines outside quotes; recurse into ``-c`` strings elsewhere."""
+    """Split on ``&& || ; | &`` and newlines outside quotes."""
     out: list[str] = []
     buf: list[str] = []
     quote = ""
@@ -145,109 +191,168 @@ def split_segments(command: str) -> list[str]:
             buf.append(ch)
         i += 1
     out.append("".join(buf))
-    return [s.strip() for s in out if s.strip()]
+    return [x.strip() for x in out if x.strip()]
 
 
 def _tokens(segment: str) -> list[str]:
-    try:
-        toks = shlex.split(segment, posix=True)
-    except ValueError:
-        toks = segment.split()
-    while toks and (("=" in toks[0] and not toks[0].startswith("-")) or toks[0] in {"sudo", "command", "env", "exec"}):
+    lexer = shlex.shlex(segment, posix=True)
+    lexer.whitespace_split = True
+    lexer.commenters = ""
+    # Shell-style escaping would strip Windows path separators.
+    lexer.escape = ""
+    toks = list(lexer)
+    while toks and (
+        ("=" in toks[0] and not toks[0].startswith("-")) or toks[0].lower() in {"sudo", "command", "env", "exec"}
+    ):
         toks = toks[1:]
     return toks
 
 
-def _git_sub(toks: list[str]) -> tuple[str, list[str]] | None:
-    if not toks or toks[0].lower() not in {"git", "git.exe"}:
+def _bin(tok: str) -> str:
+    name = re.split(r"[\\/]", tok)[-1].lower()
+    return name[:-4] if name.endswith(".exe") else name
+
+
+def _git_sub(toks: list[str], cwd: str | None) -> tuple[str, list[str], str | None] | None:
+    if not toks or _bin(toks[0]) != "git":
         return None
-    i = 1
+    i, cdir = 1, None
     while i < len(toks) and toks[i].startswith("-"):
+        if toks[i] == "-C" and i + 1 < len(toks):
+            cdir = str(Path(cdir or cwd or Path.cwd()) / toks[i + 1])
         i += 2 if toks[i] in {"-C", "-c", "--git-dir", "--work-tree"} else 1
-    return (toks[i], toks[i + 1 :]) if i < len(toks) else None
+    return (toks[i], toks[i + 1 :], cdir) if i < len(toks) else None
+
+
+def _run_git(args: list[str], cwd: str | None) -> str:
+    try:
+        r = subprocess.run(["git", *args], cwd=cwd or None, capture_output=True, text=True, timeout=5)
+        return r.stdout.strip() if r.returncode == 0 else ""
+    except Exception:
+        return ""
 
 
 def current_branch(cwd: str | None) -> str:
-    try:
-        r = subprocess.run(
-            ["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=cwd or None, capture_output=True, text=True, timeout=5
-        )
-        return r.stdout.strip() if r.returncode == 0 else ""
-    except Exception:
-        return ""
+    return _run_git(["rev-parse", "--abbrev-ref", "HEAD"], cwd)
 
 
 def _remote_url(cwd: str | None, name: str = "origin") -> str:
-    try:
-        r = subprocess.run(
-            ["git", "remote", "get-url", name], cwd=cwd or None, capture_output=True, text=True, timeout=5
-        )
-        return r.stdout.strip() if r.returncode == 0 else ""
-    except Exception:
-        return ""
+    return _run_git(["remote", "get-url", name], cwd)
+
+
+def _ref_name(ref: str) -> str:
+    return ref.lstrip("+").split(":")[-1].removeprefix("refs/heads/")
 
 
 def _is_shared(ref: str) -> bool:
-    ref = ref.split(":")[-1].removeprefix("refs/heads/").lstrip("+")
-    return ref in SHARED_BRANCHES or ref.startswith("release")
+    r = _ref_name(ref)
+    return r in SHARED_BRANCHES or r.startswith("release")
+
+
+def _owner_of(target: str) -> str:
+    t = target.strip().lower()
+    for pre in ("https://github.com/", "http://github.com/", "ssh://git@github.com/", "git@github.com:", "github.com/"):
+        t = t.removeprefix(pre)
+    return t.removesuffix(".git")
+
+
+def _gate_git(name: str, args: list[str], cwd: str | None) -> PendingGate | None:
+    positional = [a for a in args if not a.startswith("-")]
+    if name == "reset" and "--hard" in args:
+        return PendingGate("destructive_command", "git reset --hard", "Discards uncommitted work.")
+    if name == "push":
+        forced = any(a == "-f" or a.startswith("--force") for a in args) or any(a.startswith("+") for a in positional)
+        refs = positional[1:]
+        deleting = any(a in {"-d", "--delete"} for a in args) or any(r.startswith(":") for r in refs)
+        branch = current_branch(cwd)
+        head_on_shared = any(_ref_name(r) == "HEAD" for r in refs) and _is_shared(branch)
+        target = " ".join(refs)
+        if forced:
+            return PendingGate("destructive_command", f"git push --force {target}".strip(), "Force pushes are gated.")
+        if deleting and any(_is_shared(r.lstrip(":")) for r in refs):
+            return PendingGate("shared_branch_write", f"git push delete {target}", "Deleting a shared remote branch.")
+        if any(_is_shared(r) for r in refs) or head_on_shared:
+            return PendingGate("shared_branch_write", f"git push {target}", "Direct pushes to main/master are never auto-run.")
+        if not refs and _is_shared(branch):
+            return PendingGate("shared_branch_write", "git push (on main)", "Current branch is main/master.")
+    if name == "commit" and _is_shared(current_branch(cwd)):
+        return PendingGate("shared_branch_write", "git commit (on main)", "Commit on main/master; use a feature branch.")
+    return None
+
+
+def _gate_delete(head: str, toks: list[str]) -> PendingGate | None:
+    low = [t.lower() for t in toks[1:]]
+    if head == "rm":
+        short = "".join(t.lstrip("-") for t in low if t.startswith("-") and not t.startswith("--"))
+        longs = {t for t in low if t.startswith("--")}
+        if ("r" in short or "--recursive" in longs) and ("f" in short or "--force" in longs):
+            return PendingGate("destructive_command", "rm -rf", "Recursive forced delete is gated in every mode.")
+    elif head in {"remove-item", "ri"}:
+        if any(f.startswith("-r") for f in low) and any(f.startswith("-fo") for f in low):
+            return PendingGate("destructive_command", f"{head} -Recurse -Force", "Recursive forced delete is gated.")
+    elif head in _DEL_HEADS and "/s" in low and ("/q" in low or head in {"rd", "rmdir"}):
+        return PendingGate("destructive_command", f"{head} /s", "Recursive delete is gated in every mode.")
+    return None
+
+
+def _gate_gh(toks: list[str], cwd: str | None) -> PendingGate | None:
+    if "pr" not in toks or "create" not in toks:
+        return None
+    repo = ""
+    for i, t in enumerate(toks):
+        if t in {"--repo", "-R"} and i + 1 < len(toks):
+            repo = toks[i + 1]
+        elif t.startswith("--repo="):
+            repo = t.split("=", 1)[1]
+        elif t.startswith("-R") and len(t) > 2:
+            repo = t[2:]
+    target = repo or _remote_url(cwd)
+    if not _owner_of(target).startswith(OWNER_PREFIX):
+        return PendingGate(
+            "external_pr", target or "(unknown remote)", f"`gh pr create` outside {OWNER_PREFIX}* needs explicit confirmation."
+        )
+    return None
 
 
 def _check_tokens(toks: list[str], cwd: str | None) -> PendingGate | None:
     if not toks:
         return None
-    head = toks[0].lower()
-    # Shells wrapping a script: scan what they run.
-    if head in {"bash", "sh", "zsh", "pwsh", "powershell", "cmd", "cmd.exe", "powershell.exe", "pwsh.exe"}:
-        for flag in ("-c", "-command", "/c", "-Command"):
-            if flag in toks[:-1]:
-                inner = toks[toks.index(flag) + 1]
+    head = _bin(toks[0])
+    if head in _SHELLS:
+        for i, t in enumerate(toks[:-1]):
+            if t.lower() in {"-c", "-command", "/c"}:
+                inner = " ".join(toks[i + 1 :])
+                if len(inner) > 1 and inner[0] == inner[-1] and inner[0] in "\"'":
+                    inner = inner[1:-1]
                 return check_command(inner, cwd)
-    if head in {"rm", "rmdir"}:
-        flags = "".join(t.lstrip("-").lower() for t in toks[1:] if t.startswith("-") and not t.startswith("--"))
-        longs = {t for t in toks[1:] if t.startswith("--")}
-        if head == "rm" and (("r" in flags and "f" in flags) or {"--recursive", "--force"} <= longs):
-            return PendingGate("destructive_command", "rm -rf", "Recursive forced delete is gated in every mode.")
-    sub = _git_sub(toks)
+    if head == "gh":
+        return _gate_gh(toks, cwd)
+    if (g := _gate_delete(head, toks)) is not None:
+        return g
+    sub = _git_sub(toks, cwd)
     if sub is not None:
-        name, args = sub
-        positional = [a for a in args if not a.startswith("-")]
-        if name == "reset" and "--hard" in args:
-            return PendingGate("destructive_command", "git reset --hard", "Discards uncommitted work.")
-        if name == "push":
-            forced = any(a in {"-f", "--force", "--force-with-lease"} or a.startswith("--force") for a in args) or any(
-                a.startswith("+") for a in positional
-            )
-            refs = positional[1:]
-            if any(_is_shared(r) for r in refs) or (forced and not refs):
-                verb = "force-push" if forced else "push"
-                return PendingGate("shared_branch_write", f"git {verb} {' '.join(refs) or '(current)'}",
-                                   "Direct pushes to main/master/shared branches are never auto-run.")
-            if not refs and current_branch(cwd) in SHARED_BRANCHES:
-                return PendingGate("shared_branch_write", "git push (on main)", "Current branch is main/master.")
-        if name == "commit" and current_branch(cwd) in SHARED_BRANCHES:
-            return PendingGate("shared_branch_write", "git commit (on main)", "Commit on main/master; use a feature branch.")
-    if head == "gh" and toks[1:3] == ["pr", "create"]:
-        repo = ""
-        for i, t in enumerate(toks):
-            if t in {"--repo", "-R"} and i + 1 < len(toks):
-                repo = toks[i + 1]
-            elif t.startswith("--repo="):
-                repo = t.split("=", 1)[1]
-        target = repo or _remote_url(cwd)
-        bare = target.replace("https://github.com/", "").replace("git@github.com:", "")
-        if not bare.startswith(OWNER_PREFIX):
-            return PendingGate(
-                "external_pr", target or "(unknown remote)", f"`gh pr create` outside {OWNER_PREFIX}* needs explicit confirmation."
-            )
+        name, args, cdir = sub
+        return _gate_git(name, args, cdir or cwd)
     return None
 
 
 def check_command(command: str, cwd: str | None = None) -> PendingGate | None:
-    """First hard gate hit by any segment of ``command``; compound commands fail closed."""
+    """First hard gate hit by any segment of ``command``; unparseable input fails closed."""
     if not command or not command.strip():
         return None
+    dangerous = _DANGEROUS.search(command) is not None
+    if dangerous and (
+        _unbalanced(command) or any(m in command for m in (*_SUBSHELL, '\\"', "\\'"))
+    ):
+        return PendingGate("unparseable_command", command[:80], "Quotes or substitution hide what runs; fails closed.")
     for seg in split_segments(command):
-        gate = _check_tokens(_tokens(seg), cwd)
+        try:
+            tokens = _tokens(seg)
+        except ValueError:
+            if dangerous:
+                return PendingGate("unparseable_command", seg[:80], "Could not parse command; fails closed.")
+            continue
+        gate = _check_tokens(tokens, cwd)
         if gate is not None:
             return gate
     return None
@@ -294,14 +399,17 @@ class TurnGuard:
         return f"{name}:{sorted(args.items()) if isinstance(args, dict) else args!r}"
 
     def tripped(self, name: str, args: Any) -> bool:
-        return self.policy.auto and self._fail_count >= FAILURE_LIMIT and (
-            self._last_fail is not None and self._last_fail[0] == self._sig(name, args)
+        return (
+            self.policy.auto
+            and self._fail_count >= FAILURE_LIMIT
+            and self._last_fail is not None
+            and self._last_fail[0] == self._sig(name, args)
         )
 
     def note_result(self, name: str, args: Any, result: Any) -> None:
-        text = result if isinstance(result, str) else str(getattr(result, "model_text", "") or "")
+        text = result if isinstance(result, str) else str(getattr(result, "model_text", None) or result)
         sig = self._sig(name, args)
-        if text.startswith("Error"):
+        if text.startswith("Error") or getattr(result, "ok", None) is False:
             err = text[:200]
             if self._last_fail == (sig, err):
                 self._fail_count += 1
@@ -322,10 +430,15 @@ def current_guard() -> TurnGuard | None:
     return _CURRENT.get()
 
 
-def begin_turn(mode: Any) -> TurnGuard:
-    guard = TurnGuard(AutopilotPolicy.resolve(mode))
-    _CURRENT.set(guard)
-    return guard
+@contextlib.contextmanager
+def turn_guard_scope(mode: Any, *, ceiling: Any = None) -> Iterator[TurnGuard]:
+    """Install a fresh guard for one turn (or child run); the token is always reset."""
+    guard = TurnGuard(AutopilotPolicy.resolve(mode, ceiling=ceiling))
+    token = _CURRENT.set(guard)
+    try:
+        yield guard
+    finally:
+        _CURRENT.reset(token)
 
 
 def record_gate(gate: PendingGate) -> None:

@@ -535,8 +535,9 @@ def _write_session_autopilot(factory: "AgentLoopFactory | None", session_id: str
     if loop is None:
         raise ConfigValidationError("session autopilot requires an active session manager")
     session = loop.sessions.get_or_create(session_id)
-    previous = session.metadata.get("autopilot_mode")
-    patch = {"autopilot_mode": mode}
+    previous = session.metadata.get("autopilot_mode") or session.metadata.get("autonomy_mode")
+    # Clear the legacy key too, so an old override cannot outlive a set or unset.
+    patch = {"autopilot_mode": mode, "autonomy_mode": None}
     session.metadata.update(patch)
     if not loop.sessions.append_metadata_patch(session_id, patch):
         loop.sessions.save(session)

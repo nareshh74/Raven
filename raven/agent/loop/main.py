@@ -689,6 +689,7 @@ class AgentLoop(TurnPathMixin, WiringMixin, McpGlueMixin, OrganGlueMixin):
         from raven.agent.subagent.dag_mcp_scope import run_mcp_servers
         from raven.agent.subagent.mcp_grant import LiveMcpSource
 
+        self.subagents.policy_resolver = self._origin_policy
         self.subagents.set_mcp_source(
             LiveMcpSource(
                 lambda: self._mcp_servers,
@@ -1308,10 +1309,9 @@ class AgentLoop(TurnPathMixin, WiringMixin, McpGlueMixin, OrganGlueMixin):
             from raven.config.live import autopilot_mode
 
             autopilot_session = self.sessions.get_or_create(req.parent_session or session_of(session_key))
-            from raven.agent.autopilot import begin_turn, stored_mode
+            from raven.agent.autopilot import stored_mode, turn_guard_scope
 
             autopilot = stored_mode(autopilot_session.metadata) or autopilot_mode(self._live_config)
-            begin_turn(autopilot)
             resolution = await self._resolve_playbook_turn(req, session_key, binding)
             delegate_table = resolution.table
             if resolution.active:
@@ -1377,7 +1377,7 @@ class AgentLoop(TurnPathMixin, WiringMixin, McpGlueMixin, OrganGlueMixin):
                 charter, persona_table = persona
                 if delegate_table is None:
                     delegate_table = persona_table
-            if self._acp_mcp_prewarm_timeout_seconds and req.origin is Origin.USER and not autonomy_session.messages:
+            if self._acp_mcp_prewarm_timeout_seconds and req.origin is Origin.USER and not autopilot_session.messages:
                 await self._wait_for_mcp_prewarm(self._acp_mcp_prewarm_timeout_seconds)
             with (
                 use_binding(binding),
@@ -1385,6 +1385,7 @@ class AgentLoop(TurnPathMixin, WiringMixin, McpGlueMixin, OrganGlueMixin):
                 # turn reads more than once answer the same way all the way
                 # through it.
                 self._turn_scope(autopilot=autopilot),
+                turn_guard_scope(autopilot),
                 self.tools.session_scope_for(session_key),
                 # Above `turn_scope`, which is the whole of why it is here and
                 # not in the turn body. That freeze decides which tools this

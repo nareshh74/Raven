@@ -42,6 +42,7 @@ def test_render_guideline_differs_per_mode(monkeypatch, mode, marker):
 @pytest.mark.parametrize("mode,marker", [("manual", "confirm-first"), ("balanced", "escalation ladder"), ("auto", "end-to-end")])
 async def test_manager_tail_uses_mode(tmp_path, monkeypatch, mode, marker):
     from raven.agent.subagent.manager import SubagentManager
+    from raven.session.manager import SessionManager
 
     class _StubProvider:
         def get_default_model(self) -> str:
@@ -50,9 +51,13 @@ async def test_manager_tail_uses_mode(tmp_path, monkeypatch, mode, marker):
     mgr = SubagentManager(provider=_StubProvider(), workspace=tmp_path, max_concurrent=1)
     submitted = []
     mgr.set_submit(submitted.append)
-    monkeypatch.setattr(render, "_autopilot_mode", lambda: mode)
+    monkeypatch.setattr(render, "_autopilot_mode", lambda: "manual" if mode == "auto" else "auto")
 
     origin = {"channel": "cli", "chat_id": "c1", "session_key": "cli:c1"}
+    sessions = SessionManager(tmp_path)
+    session = sessions.get_or_create("cli:c1")
+    session.metadata["autopilot_mode"] = mode
+    sessions.save(session)
     await mgr._announce_result("abcd1234", "Research", "do it", "done", origin, "ok")
 
     text = submitted[0].text

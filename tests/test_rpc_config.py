@@ -127,6 +127,36 @@ async def test_session_autopilot_validates_before_writing(fake_home: Path, value
         )
 
 
+async def test_legacy_autonomy_mode_live_get_and_session_unset(fake_home: Path, tmp_path) -> None:
+    from raven.config.live import LiveConfig, autopilot_mode
+    from raven.session.manager import SessionManager
+
+    key = "agents.defaults.autopilotMode"
+    (fake_home / ".raven").mkdir(exist_ok=True)
+    cfg_path = fake_home / ".raven" / "config.json"
+    cfg_path.write_text(json.dumps({"agents": {"defaults": {"autonomyMode": "manual"}}}), encoding="utf-8")
+    assert autopilot_mode(LiveConfig(cfg_path)) == "manual"
+    assert (await config_get({"keys": [key]}))["config"][key] == "manual"
+
+    sessions = SessionManager(tmp_path / "workspace")
+    sess = sessions.get_or_create("tui:legacy")
+    sess.metadata["autonomy_mode"] = "auto"
+    sessions.save(sess)
+
+    def factory():
+        return SimpleNamespace(sessions=sessions)
+
+    assert (await config_get({"keys": [key], "session_id": "tui:legacy"}, agent_loop_factory=factory))["config"][key] == "auto"
+    unset_res = await config_unset(
+        {"key": key, "scope": "session", "session_id": "tui:legacy"}, agent_loop_factory=factory,
+    )
+    assert unset_res == {"removed": True, "previous": "auto", "default": "manual"}
+    reloaded = SessionManager(tmp_path / "workspace").get_or_create("tui:legacy")
+    assert reloaded.metadata.get("autopilot_mode") is None
+    assert reloaded.metadata.get("autonomy_mode") is None
+    assert (await config_get({"keys": [key], "session_id": "tui:legacy"}, agent_loop_factory=factory))["config"][key] == "manual"
+
+
 # ----------------------------------------------------------------------------
 # config.set
 # ----------------------------------------------------------------------------

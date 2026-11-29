@@ -1515,9 +1515,9 @@ class TurnPathMixin:
         # rather than from the override: overriding the phase only says a hook
         # watches it, and eval_engine's judge overrides it, awaits an LLM call
         # inside it, and promises never to interrupt the reply.
-        holds_drafts = hook_ctx is not None and any(
-            getattr(hook, "rolls_back_iterations", False) for hook in self.hooks
-        )
+        holds_drafts = (
+            hook_ctx is not None and any(getattr(hook, "rolls_back_iterations", False) for hook in self.hooks)
+        ) or ((_ap0 := _autopilot_guard()) is not None and _ap0.policy.auto)
         iter_msg_base = 0
         pending_gen_overrides: dict[str, Any] | None = None
         # The overrides an output-limit continuation set, compared by identity: an unchanged
@@ -3024,6 +3024,20 @@ class TurnPathMixin:
                 # reader from having seen what history no longer has. The hooks
                 # read the reply the turn keeps: after a continuation, the whole
                 # answer rather than the last call's fragment of it.
+                # Autopilot: a plain-text permission-seeking tail gets one deterministic
+                # continuation (shared budget with ask_user preemption; no LLM judge).
+                # Decided before the draft is released, so the reader never sees the
+                # reply that is being bounced.
+                if (
+                    not ends_silent
+                    and (_ap := _autopilot_guard()) is not None
+                    and (directive := _ap.tail_bounce(clean))
+                ):
+                    if draft is not None:
+                        draft.discard()
+                    messages = self.context.add_assistant_message(messages, clean)
+                    messages.append({"role": "user", "content": directive, "_recovery_synthetic": True})
+                    continue
                 if hook_ctx is not None:
                     hook_ctx.messages = messages
                     hook_ctx.response = replace(response, content=clean) if recovery.parts else response
@@ -3042,6 +3056,8 @@ class TurnPathMixin:
                         _stamp_context_used(messages, response, measured_parts)
                         break
                 else:
+                    if draft is not None:
+                        await draft.release()
                     await _settle_silence(silence_gate, silent=ends_silent, dropped_marker=dropped_marker)
 
                 if kind is ReplyKind.NETWORK_CUT and action is RecoveryAction.COMPLETE and not ends_silent:
@@ -3064,15 +3080,6 @@ class TurnPathMixin:
                 )
                 _stamp_reasoning_ms(messages, response)
                 _stamp_context_used(messages, response, measured_parts)
-                # Autopilot: a plain-text permission-seeking tail gets one deterministic
-                # continuation (shared budget with ask_user preemption; no LLM judge).
-                if (
-                    not ends_silent
-                    and (_ap := _autopilot_guard()) is not None
-                    and (directive := _ap.tail_bounce(clean))
-                ):
-                    messages.append({"role": "user", "content": directive, "_recovery_synthetic": True})
-                    continue
                 # Kept in the history, as the row it is, and filed as a marker so a
                 # reload does not read it as an answer.
                 silent = ends_silent
