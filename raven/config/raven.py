@@ -1373,6 +1373,18 @@ class SkillForgeConfig(_Base):
     by local_dirs list order + alphabetical, with a WARN listing dropped
     skill names."""
 
+    skill_router_enabled: bool = True
+    """Enable the zero-dependency local hybrid BM25F turn skill router."""
+
+    bootstrap_full_body_max_tokens: int = 3_072
+    """Token cap (~12 KiB) for full-body always/always_apply skills in # Active Skills."""
+
+    static_index_max_rows: int = 20
+    """Max compact description-only rows rendered in # Active Skills before router overflow footer."""
+
+    static_index_max_tokens: int = 1_500
+    """Token cap for static description-only index rows in # Active Skills."""
+
     # --- Producer refresh trigger (optional, zero-config via .refresh_endpoint sentinel) ---
     refresh_url: str | None = None
     """Reserved for a producer-side refresh service. Nothing reads it today; it

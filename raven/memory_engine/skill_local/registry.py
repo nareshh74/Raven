@@ -28,14 +28,14 @@ is an internal data layer.
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import os
+import re
 import shutil
 import threading
 from collections.abc import Collection
 from pathlib import Path
-
-log = logging.getLogger(__name__)
 
 from raven.memory_engine.skill_local.types import SkillMeta
 from raven.utils.skill_meta import (
@@ -45,6 +45,102 @@ from raven.utils.skill_meta import (
     resolve_always as _resolve_always,
 )
 from raven.utils.text import parse_frontmatter
+
+log = logging.getLogger(__name__)
+
+_HEADING_RE = re.compile(r"^#{1,3}\s+(.+)$", re.MULTILINE)
+_PATH_ALIASES = ("paths", "globs", "applyTo")
+
+
+def _coerce_str_tuple(raw: object) -> tuple[str, ...]:
+    if raw is None:
+        return ()
+    if isinstance(raw, str):
+        cleaned = raw.strip()
+        return (cleaned,) if cleaned else ()
+    if isinstance(raw, (list, tuple, set)):
+        out: list[str] = []
+        for item in raw:
+            if isinstance(item, str):
+                cleaned = item.strip()
+                if cleaned:
+                    out.append(cleaned)
+        return tuple(out)
+    return ()
+
+
+def _coerce_bool(raw: object, default: bool = False) -> bool:
+    if raw is None:
+        return default
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, (int, float)):
+        return bool(raw)
+    if isinstance(raw, str):
+        lower = raw.strip().lower()
+        if lower in {"true", "1", "yes"}:
+            return True
+        if lower in {"false", "0", "no", ""}:
+            return False
+    return default
+
+
+def _coerce_int(raw: object, default: int = 0) -> int:
+    if raw is None or isinstance(raw, bool):
+        return default
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        return default
+
+
+def _resolve_paths_aliases(frontmatter: dict, nested: dict) -> tuple[str, ...]:
+    """Resolve ``paths`` / ``globs`` / ``applyTo`` aliases, rejecting conflicting values."""
+    seen: list[tuple[str, tuple[str, ...]]] = []
+    for source_map in (nested, frontmatter):
+        if not isinstance(source_map, dict):
+            continue
+        for alias in _PATH_ALIASES:
+            if alias in source_map and source_map[alias] is not None:
+                vals = _coerce_str_tuple(source_map[alias])
+                seen.append((alias, vals))
+    if not seen:
+        return ()
+    canonical = seen[0][1]
+    canonical_set = set(canonical)
+    for alias, vals in seen[1:]:
+        if set(vals) != canonical_set:
+            raise ValueError(
+                f"Conflicting path scope aliases in SKILL.md frontmatter: "
+                f"'{seen[0][0]}'={list(canonical)!r} vs '{alias}'={list(vals)!r}"
+            )
+    return canonical
+
+
+def extract_markdown_headings(content: str, *, max_tokens: int = 40) -> tuple[str, ...]:
+    """Extract H1-H3 Markdown headings capped at approximately ``max_tokens`` words."""
+    if not content:
+        return ()
+    headings: list[str] = []
+    token_count = 0
+    for match in _HEADING_RE.finditer(content):
+        text = " ".join(match.group(1).strip().strip("#").strip().split())
+        if not text:
+            continue
+        words = text.split()
+        if token_count + len(words) > max_tokens:
+            remaining = max_tokens - token_count
+            if remaining > 0:
+                headings.append(" ".join(words[:remaining]))
+            break
+        headings.append(text)
+        token_count += len(words)
+    return tuple(headings)
+
+
+def compute_skill_digest(raw_text: str) -> str:
+    """Return the SHA-256 hex digest of a SKILL.md document."""
+    return hashlib.sha256(raw_text.encode("utf-8")).hexdigest()
 
 # Default builtin skills directory.
 #
@@ -75,9 +171,45 @@ def build_skill_meta(
     nested = _parse_nested_metadata(frontmatter.get("metadata", ""))
     requires = nested.get("requires", {}) if isinstance(nested.get("requires"), dict) else {}
     always = _resolve_always(frontmatter, nested)
+    always_apply = _coerce_bool(
+        nested.get("always_apply") if "always_apply" in nested else frontmatter.get("always_apply"),
+        default=False,
+    )
+    if always_apply:
+        always = True
     if not always_enabled:
         always = False
+        always_apply = False
     inject = _resolve_inject(frontmatter, nested)
+
+    triggers = _coerce_str_tuple(
+        nested.get("triggers") if "triggers" in nested else frontmatter.get("triggers")
+    )
+    keywords = _coerce_str_tuple(
+        nested.get("keywords") if "keywords" in nested else frontmatter.get("keywords")
+    )
+    try:
+        paths = _resolve_paths_aliases(frontmatter, nested)
+    except ValueError as exc:
+        log.warning("Skipping skill at %s: %s", skill_file, exc)
+        return None
+    specialists = _coerce_str_tuple(
+        nested.get("specialists") if "specialists" in nested else frontmatter.get("specialists")
+    )
+    priority = _coerce_int(
+        nested.get("priority") if "priority" in nested else frontmatter.get("priority"),
+        default=0,
+    )
+    raw_dmi = nested.get("disable_model_invocation")
+    if raw_dmi is None:
+        raw_dmi = nested.get("disable-model-invocation")
+    if raw_dmi is None:
+        raw_dmi = frontmatter.get("disable_model_invocation")
+    if raw_dmi is None:
+        raw_dmi = frontmatter.get("disable-model-invocation")
+    disable_model_invocation = _coerce_bool(raw_dmi, default=False)
+    headings = extract_markdown_headings(content)
+    content_digest = compute_skill_digest(body)
 
     # ``stable_key`` is the directory name. For everos it is
     # the sqlite ``skills.id`` string (the pipeline materializes
@@ -102,6 +234,15 @@ def build_skill_meta(
         inject=inject,
         requires=requires,
         raw_frontmatter=frontmatter,
+        triggers=triggers,
+        keywords=keywords,
+        paths=paths,
+        specialists=specialists,
+        priority=priority,
+        always_apply=always_apply,
+        disable_model_invocation=disable_model_invocation,
+        headings=headings,
+        content_digest=content_digest,
     )
 
 

@@ -392,6 +392,10 @@ class AgentLoop(TurnPathMixin, WiringMixin, McpGlueMixin, OrganGlueMixin):
         self._skill_read_tracker = SkillReadTracker(
             session_key_provider=lambda: self.tools.current_session_key() if hasattr(self, "tools") else None,
         )
+        self._session_skill_routers: dict[str, Any] = {}
+        self._turn_skill_router_enabled: bool = bool(
+            getattr(skill_forge_config, "skill_router_enabled", True) if skill_forge_config is not None else True
+        )
         skill_gate = SkillEnforcementGate(
             self._skill_read_tracker,
             skill_registry_provider=lambda: getattr(getattr(self.context, "skills", None), "registry", None),
@@ -404,6 +408,7 @@ class AgentLoop(TurnPathMixin, WiringMixin, McpGlueMixin, OrganGlueMixin):
             permission_gate=permission_gate,
             verifier_provider=lambda: self.harness.action,
         )
+        self.tools.set_skill_path_advisory_provider(self._skill_path_advisory_for_tool)
         # A conversation's own mode outlives a restart on its record, the way
         # its model does; this is how the gate reads it back.
         from raven.permissions import set_session_mode_restorer

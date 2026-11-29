@@ -2187,335 +2187,344 @@ class TurnPathMixin:
                 if on_step is not None:
                     on_step()
 
-                for tool_call_index, tool_call in enumerate(response.tool_calls):
-                    if report and report.requested.is_set():
-                        for skipped in response.tool_calls[tool_call_index:]:
-                            messages = self.context.add_tool_result(
-                                messages, skipped.id, skipped.name, "Skipped because the host requested a final reply."
+                _skill_tracker = getattr(self, "_skill_read_tracker", None)
+                _batch_active = _skill_tracker is not None and len(response.tool_calls) > 1
+                if _batch_active:
+                    _skill_tracker.begin_tool_batch(session_key=session_key)
+                try:
+                    for tool_call_index, tool_call in enumerate(response.tool_calls):
+                        if report and report.requested.is_set():
+                            for skipped in response.tool_calls[tool_call_index:]:
+                                messages = self.context.add_tool_result(
+                                    messages, skipped.id, skipped.name, "Skipped because the host requested a final reply."
+                                )
+                            stopped_by = "report_now"
+                            break
+                        tools_used.append(tool_call.name)
+                        args_str = json.dumps(tool_call.arguments, ensure_ascii=False)
+                        logger.info("Tool call: {}({})", tool_call.name, args_str[:200])
+                        # Skip the message tool: turn.py emits its tool.complete; a
+                        # second emit here would double it.
+                        emit_tool_event = on_tool_event is not None and tool_call.name != "message"
+                        if emit_tool_event:
+                            _tool = self.tools.get(tool_call.name)
+                            await on_tool_event(
+                                "start",
+                                {
+                                    "tool_call_id": tool_call.id,
+                                    "name": tool_call.name,
+                                    "arguments": tool_call.arguments,
+                                    "blocking": self.tools.is_blocking(tool_call.name, tool_call.arguments),
+                                    # Tool-authored call label; None -> UI derives one.
+                                    "display": _display_label(_tool, tool_call.arguments),
+                                },
                             )
-                        stopped_by = "report_now"
-                        break
-                    tools_used.append(tool_call.name)
-                    args_str = json.dumps(tool_call.arguments, ensure_ascii=False)
-                    logger.info("Tool call: {}({})", tool_call.name, args_str[:200])
-                    # Skip the message tool: turn.py emits its tool.complete; a
-                    # second emit here would double it.
-                    emit_tool_event = on_tool_event is not None and tool_call.name != "message"
-                    if emit_tool_event:
-                        _tool = self.tools.get(tool_call.name)
-                        await on_tool_event(
-                            "start",
-                            {
-                                "tool_call_id": tool_call.id,
-                                "name": tool_call.name,
-                                "arguments": tool_call.arguments,
-                                "blocking": self.tools.is_blocking(tool_call.name, tool_call.arguments),
-                                # Tool-authored call label; None -> UI derives one.
-                                "display": _display_label(_tool, tool_call.arguments),
-                            },
-                        )
-                    # A tool whose output also reaches the UI on a side channel
-                    # (exec's inline diff, run_subagent_dag's progress events)
-                    # needs this call's id to correlate with the row the UI drew.
-                    if (setter := getattr(self.tools.get(tool_call.name), "set_tool_call_id", None)) is not None:
-                        setter(tool_call.id)
-                    set_current_tool_call_id(tool_call.id)
-                    tool_t0 = time.monotonic()
-                    tracker = self.strategies.get("usage_tracker")
-                    if tracker is not None:
-                        await tracker.record_tool_call(tool_call.name, tool_call.id)
-                    preempted = ""
-                    call_args = tool_call.arguments if isinstance(tool_call.arguments, dict) else {}
-                    producing_tool = self.tools.get(tool_call.name)
-                    owner_of = getattr(producing_tool, "metadata_owner", None)
-                    produced = owner_of(call_args) if owner_of is not None else None
-                    produced_name = produced.name if produced is not None else tool_call.name
-                    if produced_name == "ask_user":
-                        from raven.agent.subagent import watch_work as _ww
+                        # A tool whose output also reaches the UI on a side channel
+                        # (exec's inline diff, run_subagent_dag's progress events)
+                        # needs this call's id to correlate with the row the UI drew.
+                        if (setter := getattr(self.tools.get(tool_call.name), "set_tool_call_id", None)) is not None:
+                            setter(tool_call.id)
+                        set_current_tool_call_id(tool_call.id)
+                        tool_t0 = time.monotonic()
+                        tracker = self.strategies.get("usage_tracker")
+                        if tracker is not None:
+                            await tracker.record_tool_call(tool_call.name, tool_call.id)
+                        preempted = ""
+                        call_args = tool_call.arguments if isinstance(tool_call.arguments, dict) else {}
+                        producing_tool = self.tools.get(tool_call.name)
+                        owner_of = getattr(producing_tool, "metadata_owner", None)
+                        produced = owner_of(call_args) if owner_of is not None else None
+                        produced_name = produced.name if produced is not None else tool_call.name
+                        if produced_name == "ask_user":
+                            from raven.agent.subagent import watch_work as _ww
 
-                        forward = getattr(producing_tool, "forwarded_params", None)
-                        params = forward(call_args) if forward is not None else call_args
-                        preempted = _ww.preempt_owner_ask(watch_state, params)
-                        if not preempted and (_ap := _autopilot_guard()) is not None:
-                            preempted = _ap.preempt_ask()
-                    # Not asked of a preempted call: the branch below wins, so
-                    # the refusal would be spent on something the model never sees.
-                    stalled_verdict, stalled_answer = (
-                        (NoProgressAction.RUN, "")
-                        if preempted
-                        else no_progress.check(tool_call.name, tool_call.arguments)
-                    )
-                    _ap_guard = _autopilot_guard()
-                    if preempted:
-                        # The owner registered this answer so they would not be
-                        # asked for it; the question never reaches them, and the
-                        # reply arrives where the model expected the owner's.
-                        result = (
-                            preempted if _ap_guard is not None and preempted == AUTO_ASK_PREEMPT
-                            else "This question was not sent to the owner."
+                            forward = getattr(producing_tool, "forwarded_params", None)
+                            params = forward(call_args) if forward is not None else call_args
+                            preempted = _ww.preempt_owner_ask(watch_state, params)
+                            if not preempted and (_ap := _autopilot_guard()) is not None:
+                                preempted = _ap.preempt_ask()
+                        # Not asked of a preempted call: the branch below wins, so
+                        # the refusal would be spent on something the model never sees.
+                        stalled_verdict, stalled_answer = (
+                            (NoProgressAction.RUN, "")
+                            if preempted
+                            else no_progress.check(tool_call.name, tool_call.arguments)
                         )
-                        watch_note = preempted
-                        duration_ms = int((time.monotonic() - tool_t0) * 1000)
-                    elif _ap_guard is not None and _ap_guard.tripped(tool_call.name, tool_call.arguments):
-                        result = CIRCUIT_BREAKER_MESSAGE
-                        watch_note = ""
-                        duration_ms = int((time.monotonic() - tool_t0) * 1000)
-                    elif stalled_verdict is not NoProgressAction.RUN:
-                        # The call is established: it has already answered the
-                        # same thing often enough that running it again is known
-                        # not to change the answer. Answered rather than run, so
-                        # what the model reads is an error it has to deal with
-                        # instead of the success the nudge was appended to.
-                        # A result is still appended for it either way -- an
-                        # advertised tool_call id with no result is a 400 from
-                        # every strict provider, including on the way out.
-                        result = stalled_answer
-                        watch_note = ""
-                        duration_ms = int((time.monotonic() - tool_t0) * 1000)
-                        if stalled_verdict is NoProgressAction.END_TURN:
-                            stalled_tool = tool_call.name
-                    else:
-                        from raven.agent.subagent.delegate import current_delegate
+                        _ap_guard = _autopilot_guard()
+                        if preempted:
+                            # The owner registered this answer so they would not be
+                            # asked for it; the question never reaches them, and the
+                            # reply arrives where the model expected the owner's.
+                            result = (
+                                preempted if _ap_guard is not None and preempted == AUTO_ASK_PREEMPT
+                                else "This question was not sent to the owner."
+                            )
+                            watch_note = preempted
+                            duration_ms = int((time.monotonic() - tool_t0) * 1000)
+                        elif _ap_guard is not None and _ap_guard.tripped(tool_call.name, tool_call.arguments):
+                            result = CIRCUIT_BREAKER_MESSAGE
+                            watch_note = ""
+                            duration_ms = int((time.monotonic() - tool_t0) * 1000)
+                        elif stalled_verdict is not NoProgressAction.RUN:
+                            # The call is established: it has already answered the
+                            # same thing often enough that running it again is known
+                            # not to change the answer. Answered rather than run, so
+                            # what the model reads is an error it has to deal with
+                            # instead of the success the nudge was appended to.
+                            # A result is still appended for it either way -- an
+                            # advertised tool_call id with no result is a 400 from
+                            # every strict provider, including on the way out.
+                            result = stalled_answer
+                            watch_note = ""
+                            duration_ms = int((time.monotonic() - tool_t0) * 1000)
+                            if stalled_verdict is NoProgressAction.END_TURN:
+                                stalled_tool = tool_call.name
+                        else:
+                            from raven.agent.subagent.delegate import current_delegate
 
-                        table_before = current_delegate()
-                        result = await self.tools.execute(
-                            tool_call.name, tool_call.arguments, run_meta=tool_call.run_meta
-                        )
-                        duration_ms = int((time.monotonic() - tool_t0) * 1000)
-                        if _ap_guard is not None:
-                            _ap_guard.note_result(tool_call.name, tool_call.arguments, result)
-                        # The result itself is left alone: the note is the
-                        # system's own line and is placed by add_tool_result AFTER
-                        # the untrusted fence closes, so the model reads it as this
-                        # system speaking rather than as data it must not obey.
-                        watch_note = await self._note_watch_work(
-                            watch_state,
-                            tool_call.name,
-                            tool_call.arguments,
-                            _scrubbed_result(
-                                tool_call.arguments, str(result), agent_output=getattr(result, "agent_output", False)
-                            ),
-                            watch_request,
-                            reasoning_effort=turn_effort,
-                        )
-                        # A call that bound a Worker Table (load_playbook) moved the
-                        # dispatch enums under an identity assembled before it.
-                        if (table := current_delegate()) and table is not table_before:
+                            table_before = current_delegate()
+                            result = await self.tools.execute(
+                                tool_call.name, tool_call.arguments, run_meta=tool_call.run_meta
+                            )
+                            duration_ms = int((time.monotonic() - tool_t0) * 1000)
+                            if _ap_guard is not None:
+                                _ap_guard.note_result(tool_call.name, tool_call.arguments, result)
+                            # The result itself is left alone: the note is the
+                            # system's own line and is placed by add_tool_result AFTER
+                            # the untrusted fence closes, so the model reads it as this
+                            # system speaking rather than as data it must not obey.
+                            watch_note = await self._note_watch_work(
+                                watch_state,
+                                tool_call.name,
+                                tool_call.arguments,
+                                _scrubbed_result(
+                                    tool_call.arguments, str(result), agent_output=getattr(result, "agent_output", False)
+                                ),
+                                watch_request,
+                                reasoning_effort=turn_effort,
+                            )
+                            # A call that bound a Worker Table (load_playbook) moved the
+                            # dispatch enums under an identity assembled before it.
+                            if (table := current_delegate()) and table is not table_before:
+                                from raven.context_engine.segments import render
+
+                                watch_note += render.worker_table_note(
+                                    render.live_dispatch_tools(self.tools.get_definitions)
+                                )
                             from raven.context_engine.segments import render
 
-                            watch_note += render.worker_table_note(
-                                render.live_dispatch_tools(self.tools.get_definitions)
-                            )
-                        from raven.context_engine.segments import render
-
-                        # Read off the tool the call reached, as take_metadata is: through
-                        # tool_call, the only route to a run_subagent_dag the fold hides,
-                        # a dispatch's receipt comes back under tool_call's name.
-                        called = self.tools.get(tool_call.name)
-                        reached = called.metadata_owner(tool_call.arguments or {}) if called is not None else None
-                        if reached is not None and reached.name in render.DISPATCH_TOOLS:
-                            channel = (session_key or "").partition(":")[0]
-                            watch_note += render.reply_rules_note(
-                                board_shown=render.board_on_page(self._task_board_config.enabled, channel, surface)
-                            )
-                        if work_note_due and reached is not None:
-                            forward_to = getattr(called, "forwarded_params", None)
-                            reached_args = forward_to(call_args) if forward_to is not None else call_args
-                            # Classified first: the dispatch paths are read off the whole tool
-                            # list, too much to rebuild for a call that does no work. The first
-                            # work call settles it: the paths do not change within the run, so
-                            # a call that earned no note is followed by none that would.
-                            if render.is_work_call(reached.name, reached_args):
-                                work_note_due = False
-                                watch_note += render.work_tool_note(
-                                    reached.name, reached_args, render.live_dispatch_tools(self.tools.get_definitions)
+                            # Read off the tool the call reached, as take_metadata is: through
+                            # tool_call, the only route to a run_subagent_dag the fold hides,
+                            # a dispatch's receipt comes back under tool_call's name.
+                            called = self.tools.get(tool_call.name)
+                            reached = called.metadata_owner(tool_call.arguments or {}) if called is not None else None
+                            if reached is not None and reached.name in render.DISPATCH_TOOLS:
+                                channel = (session_key or "").partition(":")[0]
+                                watch_note += render.reply_rules_note(
+                                    board_shown=render.board_on_page(self._task_board_config.enabled, channel, surface)
                                 )
-                    # The registry already unwrapped any ToolResult: `result` is
-                    # the model-facing text, with the optional display string
-                    # riding along on it (ToolOutput). The model always gets the
-                    # model text; the UI preview prefers the display string.
-                    agent_output = getattr(result, "agent_output", False)
-                    model_text = _scrubbed_result(tool_call.arguments, str(result), agent_output=agent_output)
-                    display_text = getattr(result, "display_text", None)
-                    display_src = (
-                        _scrubbed_result(tool_call.arguments, display_text, agent_output=agent_output)
-                        if display_text
-                        else model_text
-                    )
-                    # The log stays one line; the UI event keeps newlines so a
-                    # tool that reports several items (e.g. ask_user's
-                    # question -> answer pairs) renders one row each.
-                    #
-                    # 200 was a row's worth, and the row is not where this ends
-                    # up: the detail card shows the same string, where 200 chars
-                    # cut an ordinary error message mid-sentence and left the
-                    # reader to guess the rest. The cap is what a card can show
-                    # without becoming a file viewer, not what a row can.
-                    preview = display_src[:_TOOL_PREVIEW_MAX_CHARS]
-                    logger.bind(agent_output=agent_output).info(
-                        "Tool result: {} duration={}ms result={}",
-                        tool_call.name,
-                        duration_ms,
-                        preview.replace("\n", " ")[:200],
-                    )
-                    tool_metadata = self.tools.take_metadata(tool_call.name, tool_call.arguments)
-                    if agent_output:
-                        # Overwritten, not merged: the key is derived from the
-                        # result's own provenance and the spec it ran under, and
-                        # a tool answering its own ``take_metadata`` with a
-                        # different value is answering about the payload it
-                        # hands the UI, not about whose words the result holds.
-                        # Merging would let a tool's own dict unscrub the
-                        # preview; the derivation stays the only writer.
-                        tool_metadata = {**(tool_metadata or {}), "agent_output": True}
-                    elif isinstance(tool_metadata, dict) and "agent_output" in tool_metadata:
-                        tool_metadata = {key: value for key, value in tool_metadata.items() if key != "agent_output"}
-                    # What the tool saw go, plus what this turn wrote and can no
-                    # longer find. Settled before this call's own write is noted,
-                    # so the file it just wrote is not stat'ed to say it exists.
-                    tool_removed = removal_watch.settle(getattr(result, "removed", ()))
-                    removal_watch.note_write(getattr(result, "file_change", None))
-                    tool_written = _file_written_payload(getattr(result, "written", ()))
-                    if emit_tool_event:
-                        await on_tool_event(
-                            "complete",
-                            {
-                                "tool_call_id": tool_call.id,
-                                "result_preview": preview,
-                                "truncated": len(display_src) > _TOOL_PREVIEW_MAX_CHARS,
-                                "metadata": tool_metadata,
-                                # The tool's own verdict, with the registry's
-                                # failure text kept as the backstop for a result
-                                # that carried none. See ToolEvent.ok.
-                                "ok": not call_failed(result),
-                                # The one hop the diff has to make by hand: the
-                                # registry attaches it to the result, and only
-                                # this event reaches a UI.
-                                "diff": getattr(result, "diff", None),
-                                # Alongside it, for a surface that renders the
-                                # change itself rather than a unified diff of it.
-                                "file_change": _file_change_payload(getattr(result, "file_change", None)),
-                                # The deletions, which no tool reports as its
-                                # result: a command's own watch plus the turn's.
-                                "file_removed": _file_removed_payload(tool_removed),
-                                # And what a command wrote, which its output never
-                                # names: the tool reads it off the directory.
-                                "file_written": tool_written,
-                            },
+                            if work_note_due and reached is not None:
+                                forward_to = getattr(called, "forwarded_params", None)
+                                reached_args = forward_to(call_args) if forward_to is not None else call_args
+                                # Classified first: the dispatch paths are read off the whole tool
+                                # list, too much to rebuild for a call that does no work. The first
+                                # work call settles it: the paths do not change within the run, so
+                                # a call that earned no note is followed by none that would.
+                                if render.is_work_call(reached.name, reached_args):
+                                    work_note_due = False
+                                    watch_note += render.work_tool_note(
+                                        reached.name, reached_args, render.live_dispatch_tools(self.tools.get_definitions)
+                                    )
+                        # The registry already unwrapped any ToolResult: `result` is
+                        # the model-facing text, with the optional display string
+                        # riding along on it (ToolOutput). The model always gets the
+                        # model text; the UI preview prefers the display string.
+                        agent_output = getattr(result, "agent_output", False)
+                        model_text = _scrubbed_result(tool_call.arguments, str(result), agent_output=agent_output)
+                        display_text = getattr(result, "display_text", None)
+                        display_src = (
+                            _scrubbed_result(tool_call.arguments, display_text, agent_output=agent_output)
+                            if display_text
+                            else model_text
                         )
-                    # The result belongs to the tool that produced it: through
-                    # tool_call the model names a target, and the window reads
-                    # this name to tell a skill's bytes from the talk that read
-                    # them.
-                    arguments = tool_call.arguments if isinstance(tool_call.arguments, dict) else {}
-                    producing = self.tools.get(tool_call.name)
-                    owner = producing.metadata_owner(arguments) if producing is not None else None
-                    result_name = owner.name if owner is not None else tool_call.name
-                    result_blocks = _scrubbed_blocks(
-                        tool_call.arguments, getattr(result, "blocks", None), agent_output=agent_output
-                    )
-                    model_text, blocks, attach_blocks = self._route_result_images(
-                        model_text, result_blocks, call_model or active_model
-                    )
-                    # Provenance for the pictures, taken here where the tool, the
-                    # round and the captions are all still in one place. The
-                    # window reads it back when it withdraws them.
-                    sources = image_sources(tool_call.name, result_blocks or [], iteration) if result_blocks else []
-                    provenance = {"agent_output": True} if agent_output else {}
-                    if blocks:
-                        messages = self.context.add_tool_result(
-                            messages,
-                            tool_call.id,
-                            result_name,
-                            model_text,
-                            blocks,
-                            trusted_note=watch_note,
-                            **provenance,
+                        # The log stays one line; the UI event keeps newlines so a
+                        # tool that reports several items (e.g. ask_user's
+                        # question -> answer pairs) renders one row each.
+                        #
+                        # 200 was a row's worth, and the row is not where this ends
+                        # up: the detail card shows the same string, where 200 chars
+                        # cut an ordinary error message mid-sentence and left the
+                        # reader to guess the rest. The cap is what a card can show
+                        # without becoming a file viewer, not what a row can.
+                        preview = display_src[:_TOOL_PREVIEW_MAX_CHARS]
+                        logger.bind(agent_output=agent_output).info(
+                            "Tool result: {} duration={}ms result={}",
+                            tool_call.name,
+                            duration_ms,
+                            preview.replace("\n", " ")[:200],
                         )
-                        if sources:
-                            messages[-1][IMAGE_SOURCES_KEY] = sources
-                    else:
-                        # Keep the long-standing 4-arg call for text results so no
-                        # existing caller or test double sees a signature change.
-                        messages = self.context.add_tool_result(
-                            messages, tool_call.id, result_name, model_text, trusted_note=watch_note, **provenance
+                        tool_metadata = self.tools.take_metadata(tool_call.name, tool_call.arguments)
+                        if agent_output:
+                            # Overwritten, not merged: the key is derived from the
+                            # result's own provenance and the spec it ran under, and
+                            # a tool answering its own ``take_metadata`` with a
+                            # different value is answering about the payload it
+                            # hands the UI, not about whose words the result holds.
+                            # Merging would let a tool's own dict unscrub the
+                            # preview; the derivation stays the only writer.
+                            tool_metadata = {**(tool_metadata or {}), "agent_output": True}
+                        elif isinstance(tool_metadata, dict) and "agent_output" in tool_metadata:
+                            tool_metadata = {key: value for key, value in tool_metadata.items() if key != "agent_output"}
+                        # What the tool saw go, plus what this turn wrote and can no
+                        # longer find. Settled before this call's own write is noted,
+                        # so the file it just wrote is not stat'ed to say it exists.
+                        tool_removed = removal_watch.settle(getattr(result, "removed", ()))
+                        removal_watch.note_write(getattr(result, "file_change", None))
+                        tool_written = _file_written_payload(getattr(result, "written", ()))
+                        if emit_tool_event:
+                            await on_tool_event(
+                                "complete",
+                                {
+                                    "tool_call_id": tool_call.id,
+                                    "result_preview": preview,
+                                    "truncated": len(display_src) > _TOOL_PREVIEW_MAX_CHARS,
+                                    "metadata": tool_metadata,
+                                    # The tool's own verdict, with the registry's
+                                    # failure text kept as the backstop for a result
+                                    # that carried none. See ToolEvent.ok.
+                                    "ok": not call_failed(result),
+                                    # The one hop the diff has to make by hand: the
+                                    # registry attaches it to the result, and only
+                                    # this event reaches a UI.
+                                    "diff": getattr(result, "diff", None),
+                                    # Alongside it, for a surface that renders the
+                                    # change itself rather than a unified diff of it.
+                                    "file_change": _file_change_payload(getattr(result, "file_change", None)),
+                                    # The deletions, which no tool reports as its
+                                    # result: a command's own watch plus the turn's.
+                                    "file_removed": _file_removed_payload(tool_removed),
+                                    # And what a command wrote, which its output never
+                                    # names: the tool reads it off the directory.
+                                    "file_written": tool_written,
+                                },
+                            )
+                        # The result belongs to the tool that produced it: through
+                        # tool_call the model names a target, and the window reads
+                        # this name to tell a skill's bytes from the talk that read
+                        # them.
+                        arguments = tool_call.arguments if isinstance(tool_call.arguments, dict) else {}
+                        producing = self.tools.get(tool_call.name)
+                        owner = producing.metadata_owner(arguments) if producing is not None else None
+                        result_name = owner.name if owner is not None else tool_call.name
+                        result_blocks = _scrubbed_blocks(
+                            tool_call.arguments, getattr(result, "blocks", None), agent_output=agent_output
                         )
-                    if messages:
-                        # Dispatch to result, on the entry that answers the call.
-                        # The live tool event was its only carrier, so a restored
-                        # transcript had to either invent a number or say nothing
-                        # about a call that took two minutes.
-                        messages[-1][_TOOL_DURATION_MS_KEY] = duration_ms
-                        if tool_metadata:
-                            messages[-1][_TOOL_METADATA_KEY] = tool_metadata
-                    if (tool_diff := getattr(result, "diff", None)) and messages:
-                        # Underscore-keyed while the turn is live so no provider
-                        # payload grows a field mid-turn; `_save_turn` renames it
-                        # to `diff` on the stored entry. Without this the diff
-                        # exists only on the live tool event, and a reloaded page
-                        # can never number a change it no longer has.
-                        messages[-1]["_diff"] = tool_diff
-                    if tool_removed and messages:
-                        # The same underscore-then-rename convention as the diff
-                        # above, and line counts rather than bodies: a removed
-                        # file's text is what the live event carries, while what
-                        # a reloaded page needs is that the file went and how big
-                        # the hole is.
-                        messages[-1]["_file_removed"] = [
-                            {"path": removal.path, "del": len((removal.before or "").splitlines())}
-                            for removal in tool_removed
-                        ]
-                    if tool_written and messages:
-                        # Same underscore-then-rename convention, and here the
-                        # stored shape is the live one: what it carries is already
-                        # a count and a size rather than a body.
-                        messages[-1]["_file_written"] = tool_written
-                    if attach_blocks:
-                        pending_images.extend(attach_blocks)
-                        pending_sources.extend(sources)
-                    if getattr(result, "blocks_call", False):
-                        continuation = getattr(result, "continuation", Continuation.ABORT_TURN)
-                        # The blocking tool's own words, kept for the reader: the
-                        # canned reply below says an operation stopped but never
-                        # which one, so without this the user is told a thing
-                        # happened and given no way to find out what.
-                        abort_reason = _first_line(model_text)
-                        # A single assistant message may contain several parallel
-                        # tool calls (for example ``rm`` followed by a Python
-                        # fallback). Once policy terminates the action, none of
-                        # the siblings may execute. We must nevertheless append
-                        # one result for every advertised call id: OpenAI-style
-                        # providers reject conversation history containing an
-                        # assistant tool call without its matching tool result.
-                        for skipped_call in response.tool_calls[tool_call_index + 1 :]:
+                        model_text, blocks, attach_blocks = self._route_result_images(
+                            model_text, result_blocks, call_model or active_model
+                        )
+                        # Provenance for the pictures, taken here where the tool, the
+                        # round and the captions are all still in one place. The
+                        # window reads it back when it withdraws them.
+                        sources = image_sources(tool_call.name, result_blocks or [], iteration) if result_blocks else []
+                        provenance = {"agent_output": True} if agent_output else {}
+                        if blocks:
                             messages = self.context.add_tool_result(
                                 messages,
-                                skipped_call.id,
-                                skipped_call.name,
-                                SKIPPED_AFTER_BLOCKED_CALL,
+                                tool_call.id,
+                                result_name,
+                                model_text,
+                                blocks,
+                                trusted_note=watch_note,
+                                **provenance,
                             )
-                            messages[-1]["content"] = cap_tool_result(
-                                messages[-1]["content"], self._TOOL_RESULT_MAX_CHARS
-                            )
-                        break
-                    # Track consecutive same-tool deterministic failures
-                    # (transient errors excluded — a retry would clear those).
-                    if is_hard_tool_failure(model_text):
-                        failure_key = (tool_call.name, failure_class(model_text))
-                        if failure_key == loop_fail_key:
-                            loop_fail_streak += 1
+                            if sources:
+                                messages[-1][IMAGE_SOURCES_KEY] = sources
                         else:
-                            loop_fail_key, loop_fail_streak = failure_key, 1
-                    else:
-                        loop_fail_key, loop_fail_streak = None, 0
-                    # Counted for every call, failures included: a call failing
-                    # identically is stuck too, and the branch above just has an
-                    # earlier threshold for that shape. Not for a call the ladder
-                    # answered itself, which ran nothing and so answered nothing.
-                    # The routed blocks, not the raw ones: what the model receives is
-                    # what decides whether this call answered anything new.
-                    if stalled_verdict is NoProgressAction.RUN:
-                        no_progress.record(tool_call.name, tool_call.arguments, model_text, blocks or attach_blocks)
+                            # Keep the long-standing 4-arg call for text results so no
+                            # existing caller or test double sees a signature change.
+                            messages = self.context.add_tool_result(
+                                messages, tool_call.id, result_name, model_text, trusted_note=watch_note, **provenance
+                            )
+                        if messages:
+                            # Dispatch to result, on the entry that answers the call.
+                            # The live tool event was its only carrier, so a restored
+                            # transcript had to either invent a number or say nothing
+                            # about a call that took two minutes.
+                            messages[-1][_TOOL_DURATION_MS_KEY] = duration_ms
+                            if tool_metadata:
+                                messages[-1][_TOOL_METADATA_KEY] = tool_metadata
+                        if (tool_diff := getattr(result, "diff", None)) and messages:
+                            # Underscore-keyed while the turn is live so no provider
+                            # payload grows a field mid-turn; `_save_turn` renames it
+                            # to `diff` on the stored entry. Without this the diff
+                            # exists only on the live tool event, and a reloaded page
+                            # can never number a change it no longer has.
+                            messages[-1]["_diff"] = tool_diff
+                        if tool_removed and messages:
+                            # The same underscore-then-rename convention as the diff
+                            # above, and line counts rather than bodies: a removed
+                            # file's text is what the live event carries, while what
+                            # a reloaded page needs is that the file went and how big
+                            # the hole is.
+                            messages[-1]["_file_removed"] = [
+                                {"path": removal.path, "del": len((removal.before or "").splitlines())}
+                                for removal in tool_removed
+                            ]
+                        if tool_written and messages:
+                            # Same underscore-then-rename convention, and here the
+                            # stored shape is the live one: what it carries is already
+                            # a count and a size rather than a body.
+                            messages[-1]["_file_written"] = tool_written
+                        if attach_blocks:
+                            pending_images.extend(attach_blocks)
+                            pending_sources.extend(sources)
+                        if getattr(result, "blocks_call", False):
+                            continuation = getattr(result, "continuation", Continuation.ABORT_TURN)
+                            # The blocking tool's own words, kept for the reader: the
+                            # canned reply below says an operation stopped but never
+                            # which one, so without this the user is told a thing
+                            # happened and given no way to find out what.
+                            abort_reason = _first_line(model_text)
+                            # A single assistant message may contain several parallel
+                            # tool calls (for example ``rm`` followed by a Python
+                            # fallback). Once policy terminates the action, none of
+                            # the siblings may execute. We must nevertheless append
+                            # one result for every advertised call id: OpenAI-style
+                            # providers reject conversation history containing an
+                            # assistant tool call without its matching tool result.
+                            for skipped_call in response.tool_calls[tool_call_index + 1 :]:
+                                messages = self.context.add_tool_result(
+                                    messages,
+                                    skipped_call.id,
+                                    skipped_call.name,
+                                    SKIPPED_AFTER_BLOCKED_CALL,
+                                )
+                                messages[-1]["content"] = cap_tool_result(
+                                    messages[-1]["content"], self._TOOL_RESULT_MAX_CHARS
+                                )
+                            break
+                        # Track consecutive same-tool deterministic failures
+                        # (transient errors excluded — a retry would clear those).
+                        if is_hard_tool_failure(model_text):
+                            failure_key = (tool_call.name, failure_class(model_text))
+                            if failure_key == loop_fail_key:
+                                loop_fail_streak += 1
+                            else:
+                                loop_fail_key, loop_fail_streak = failure_key, 1
+                        else:
+                            loop_fail_key, loop_fail_streak = None, 0
+                        # Counted for every call, failures included: a call failing
+                        # identically is stuck too, and the branch above just has an
+                        # earlier threshold for that shape. Not for a call the ladder
+                        # answered itself, which ran nothing and so answered nothing.
+                        # The routed blocks, not the raw ones: what the model receives is
+                        # what decides whether this call answered anything new.
+                        if stalled_verdict is NoProgressAction.RUN:
+                            no_progress.record(tool_call.name, tool_call.arguments, model_text, blocks or attach_blocks)
+
+                finally:
+                    if _batch_active:
+                        _skill_tracker.commit_tool_batch(session_key=session_key)
 
                 if stopped_by == "report_now":
                     break
@@ -4710,6 +4719,8 @@ class TurnPathMixin:
         from raven.context_engine.runtime_context import (
             RUNTIME_CONTEXT_FIELD,
             RUNTIME_CONTEXT_KEY,
+            SKILL_CONTEXT_FIELD,
+            SKILL_CONTEXT_KEY,
             carries_runtime_context,
         )
         from raven.context_engine.scratch import TURN_SCRATCH_KEY, cut_turn_scratch
@@ -4766,6 +4777,7 @@ class TurnPathMixin:
             entry.pop(TURN_LOG_KEY, None)
             entry.pop(OPENING_KEY, None)
             runtime_lines = entry.pop(RUNTIME_CONTEXT_KEY, None)
+            skill_context_block = entry.pop(SKILL_CONTEXT_KEY, None)
             if (scratch := entry.pop(TURN_SCRATCH_KEY, None)) and role == "user":
                 # The turn scratch (recalled memory, routed skills) is rebuilt
                 # from the query every turn. Recording it would turn the log
@@ -4903,6 +4915,9 @@ class TurnPathMixin:
                 # the strip above left in place are not filed, or they would be
                 # sent twice.
                 entry[RUNTIME_CONTEXT_FIELD] = runtime_lines
+            if role == "user" and isinstance(skill_context_block, str) and skill_context_block:
+                if not carries_runtime_context(entry.get("content"), skill_context_block):
+                    entry[SKILL_CONTEXT_FIELD] = skill_context_block
             if stored is not None:
                 self._refile_stored_row(session, row_id, entry, stored)
                 continue

@@ -30,18 +30,51 @@ class ActiveSkillsSegmentBuilder:
     ) -> None:
         self._skills = skill_catalog
         self._get_tool_definitions = get_tool_definitions
+        # Keyed by session_key -> (log_id, Segment | None) so a /clear (new log_id)
+        # automatically invalidates the old entry without unbounded growth.
+        self._session_cache: dict[str, tuple[str | None, Segment | None]] = {}
+
+    def invalidate_session(self, session_key: str | None = None) -> None:
+        if session_key is None:
+            self._session_cache.clear()
+        else:
+            self._session_cache.pop(session_key, None)
 
     @trace.instrument("skill.inject", kind="skill", detached=True, extract=semconv.skill_inject_active)
     async def build(self, ctx: AssemblyContext) -> Segment | None:
+        session_key = getattr(ctx, "session_key", None) or ""
+        rev = getattr(ctx, "session_revision", None)
+        log_id = getattr(rev, "log_id", None) if rev is not None else None
+        if session_key and session_key in self._session_cache:
+            cached_log_id, cached_seg = self._session_cache[session_key]
+            if cached_log_id == log_id:
+                return cached_seg
         always_skills = self._require_tools(self._skills.get_always_skills())
         if not always_skills:
-            return None
-        cfg = getattr(self._skills, "_config", None)
-        always_max = getattr(cfg, "always_max", 5) or 5
-        content = self._skills.load_always_block(always_skills, max_inject=always_max)
-        if not content:
-            return None
-        return Segment(text=f"# Active Skills\n\n{content}")
+            seg = None
+        else:
+            cfg = getattr(self._skills, "_config", None)
+            always_max = getattr(cfg, "always_max", 5) or 5
+            if hasattr(self._skills, "load_always_block_with_ids"):
+                content, rendered_full_ids = self._skills.load_always_block_with_ids(
+                    always_skills, max_inject=always_max
+                )
+            else:
+                content = self._skills.load_always_block(always_skills, max_inject=always_max)
+                rendered_full_ids = frozenset(
+                    m.id for m in always_skills if getattr(m, "inject", "full") != "description"
+                )
+            seg = (
+                Segment(
+                    text=f"# Active Skills\n\n{content}",
+                    meta={"active_full_skill_ids": sorted(rendered_full_ids)},
+                )
+                if content
+                else None
+            )
+        if session_key:
+            self._session_cache[session_key] = (log_id, seg)
+        return seg
 
     def _require_tools(self, skills: "list[SkillMeta]") -> "list[SkillMeta]":
         """Drop always-skills whose ``requires.tools`` are not registered.

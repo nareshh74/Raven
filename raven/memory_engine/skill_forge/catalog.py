@@ -337,6 +337,21 @@ class LocalSkillCatalog:
     _ALWAYS_SOURCE_RANK: dict[str, int] = {"workspace": 0, "builtin": 1, "external": 2}
     _ALWAYS_SOURCE_RANK_OTHER = 3
 
+    @staticmethod
+    def _has_require_before_tool(meta: SkillMeta) -> bool:
+        raw_fm = getattr(meta, "raw_frontmatter", None)
+        if not isinstance(raw_fm, dict):
+            return False
+        if raw_fm.get("require_before_tool"):
+            return True
+        nested = raw_fm.get("metadata")
+        if isinstance(nested, dict):
+            for ns in ("raven", "nanobot", "openclaw"):
+                sub = nested.get(ns)
+                if isinstance(sub, dict) and sub.get("require_before_tool"):
+                    return True
+        return False
+
     def get_always_skills(self) -> list[SkillMeta]:
         """Skills flagged ``always: true`` whose requirements are met.
 
@@ -344,6 +359,8 @@ class LocalSkillCatalog:
         first, then ``builtin``, then ``external`` and mirror sources.
         Within a source, sort by name. Skills beyond the startup cap remain
         available through the catalog. WARN lists dropped skill names.
+        Skills declaring ``require_before_tool`` are never dropped from the
+        returned set.
         """
         if getattr(self._config, "disable_always", False):
             return []
@@ -354,13 +371,15 @@ class LocalSkillCatalog:
         ]
         all_always.sort(key=self._always_sort_key)
         cap = int(getattr(self._config, "always_max", 5) or 5)
-        # ``always_max`` caps full bodies only: digests are never capped, matching
-        # ``load_always_block``. Dropping one here would hide the skill it advertises.
+        # ``always_max`` caps full bodies only: digests and ``require_before_tool``
+        # skills are never dropped here.
         kept: list[SkillMeta] = []
         dropped: list[SkillMeta] = []
         full_count = 0
         for m in all_always:
             if getattr(m, "inject", "full") == "description":
+                kept.append(m)
+            elif self._has_require_before_tool(m):
                 kept.append(m)
             elif full_count < cap:
                 full_count += 1
@@ -377,16 +396,28 @@ class LocalSkillCatalog:
         return kept
 
     @classmethod
-    def _always_sort_key(cls, meta: SkillMeta) -> tuple[int, str, str]:
-        """``(source rank, source, name)`` -- stable and independent of scan order."""
+    def _always_sort_key(cls, meta: SkillMeta) -> tuple[int, int, str, str]:
+        """``(source rank, -priority, source, canonical id/name)`` -- deterministic and scan-order independent."""
         source = meta.source or ""
         rank = cls._ALWAYS_SOURCE_RANK.get(source, cls._ALWAYS_SOURCE_RANK_OTHER)
-        return (rank, source, meta.name)
+        priority = int(getattr(meta, "priority", 0) or 0)
+        canonical = getattr(meta, "id", "") or meta.name
+        return (rank, -priority, source, canonical)
+
+    @staticmethod
+    def _estimate_tokens(text: str) -> int:
+        if not text:
+            return 0
+        return max(1, (len(text) + 3) // 4)
 
     def load_skills_for_context(
         self,
         skills: "list[SkillMeta] | list[str]",
         max_inject: int | None = None,
+        *,
+        max_tokens: int | None = None,
+        rendered_ids_out: list[str] | None = None,
+        demoted_out: list[SkillMeta] | None = None,
     ) -> str:
         """Render the given skills' bodies (frontmatter already stripped) into one blob.
 
@@ -396,6 +427,8 @@ class LocalSkillCatalog:
 
         ``max_inject`` caps the number of skills inlined (each body is
         typically 1-5K tokens). 0 / None disables the cap.
+        ``max_tokens`` caps total rendered tokens; overflow skills are logged
+        and demoted to high-priority routed skills instead of silently dropped.
 
         Each body is rendered by :func:`render_skill_body`, which resolves
         its bundled-file references against the skill's directory.
@@ -409,67 +442,145 @@ class LocalSkillCatalog:
                     resolved.append(meta)
             skills = resolved
         parts: list[str] = []
+        used_tokens = 0
+        demoted: list[SkillMeta] = []
         for m in skills:
             if not m.content or self._is_blocked(m.name):
                 continue
-            parts.append(render_skill_body(m))
+            rendered = render_skill_body(m)
+            cost = self._estimate_tokens(rendered)
+            if max_tokens and parts and (used_tokens + cost) > max_tokens:
+                demoted.append(m)
+                continue
+            if max_tokens and not parts and cost > max_tokens:
+                demoted.append(m)
+                continue
             if max_inject and len(parts) >= max_inject:
-                break
+                demoted.append(m)
+                continue
+            parts.append(rendered)
+            used_tokens += cost
+            if rendered_ids_out is not None:
+                rendered_ids_out.append(m.id)
+        if demoted:
+            if demoted_out is not None:
+                demoted_out.extend(demoted)
+            log.warning(
+                "always skills with inject: full exceeded bootstrap budget, demoted to high-priority routed skills: %s",
+                ", ".join(m.name for m in demoted),
+            )
         return "\n\n---\n\n".join(parts) if parts else ""
 
-    def build_skill_digest(self, skills: "list[SkillMeta]") -> str:
+    def build_skill_digest(
+        self,
+        skills: "list[SkillMeta]",
+        *,
+        max_rows: int | None = None,
+        max_tokens: int | None = None,
+        desc_max_chars: int = 120,
+    ) -> str:
         """Render skills as digest entries — description, not body.
 
         The counterpart to :meth:`load_skills_for_context` for skills that
         declare ``inject: description``: the agent learns the skill exists
         and what it is for, and fetches the body when it decides to act on
-        it. That fetch route is the whole contract — a description-mode
-        skill is excluded from BM25 routing (it is ``always``), so nothing
-        else will ever surface its content, and the named tool has to be one
-        that registers wherever the registry does.
-
-        ``read_skill`` leads, not the path: it reads the body out of the
-        registry, so it works under ``restrictToWorkspace``, where a builtin
-        skill's on-disk path (inside the installed package, never inside the
-        workspace) is refused by the filesystem tools. The path follows as a
-        second route — still the right one for ``exec`` on bundled scripts.
-        ``use_skill`` is the wrong verb for this: it materializes a bundle,
-        which a body-only fetch does not need.
+        it. When rows exceed ``max_rows`` or ``max_tokens``, overflow skills
+        stay indexed by the Turn Router and are surfaced via a 1-line footer.
+        Skills declaring ``require_before_tool`` are never pushed into overflow.
         """
         parts: list[str] = []
+        used_tokens = 0
+        overflow = 0
         for m in skills:
-            entry = f"### Skill: {m.name}\n\n{m.description}\n"
+            desc = (m.description or m.name).strip()
+            if desc_max_chars > 0 and len(desc) > desc_max_chars:
+                desc = desc[: desc_max_chars - 3].rstrip() + "..."
+            entry = f"### Skill: {m.name}\n\n{desc}\n"
             hint = f'\n**Full instructions**: call `read_skill("local/{m.name}")` to load the body'
             if m.path.exists():
                 hint += f", or read `{m.path}` directly"
             entry += hint + " before acting on this skill.\n"
+            cost = self._estimate_tokens(entry)
+            gated = self._has_require_before_tool(m)
+            if not gated and (
+                (max_rows and len(parts) >= max_rows)
+                or (max_tokens and parts and (used_tokens + cost) > max_tokens)
+            ):
+                overflow += 1
+                continue
             parts.append(entry)
+            used_tokens += cost
+        if overflow > 0:
+            parts.append(
+                f"+ {overflow} additional specialist skills indexed by Turn Router "
+                f"(surfaced per turn or via read_skill)."
+            )
         return "\n\n---\n\n".join(parts) if parts else ""
+
+    def load_always_block_with_ids(
+        self,
+        skills: "list[SkillMeta]",
+        max_inject: int | None = None,
+        *,
+        full_body_max_tokens: int | None = None,
+        static_index_max_rows: int | None = None,
+        static_index_max_tokens: int | None = None,
+    ) -> tuple[str, frozenset[str]]:
+        """Render ``# Active Skills`` and return ``(rendered_text, rendered_full_body_ids)``.
+
+        Demoted ``inject: full`` skills that exceed the bootstrap budget are
+        excluded from ``rendered_full_body_ids`` (so ``SkillRouter`` still routes
+        them) and any gated demoted skills are included in the compact digest.
+        """
+        cfg = getattr(self, "_config", None)
+        if full_body_max_tokens is None:
+            full_body_max_tokens = getattr(cfg, "bootstrap_full_body_max_tokens", 3_072) or 3_072
+        if static_index_max_rows is None:
+            static_index_max_rows = getattr(cfg, "static_index_max_rows", 20) or 20
+        if static_index_max_tokens is None:
+            static_index_max_tokens = getattr(cfg, "static_index_max_tokens", 1_500) or 1_500
+        ordered = sorted(skills, key=self._always_sort_key)
+        digest_metas = [m for m in ordered if getattr(m, "inject", "full") == "description"]
+        full_metas = [m for m in ordered if getattr(m, "inject", "full") != "description"]
+        rendered_full_ids: list[str] = []
+        demoted_full: list[SkillMeta] = []
+        full_block = self.load_skills_for_context(
+            full_metas,
+            max_inject=max_inject,
+            max_tokens=full_body_max_tokens,
+            rendered_ids_out=rendered_full_ids,
+            demoted_out=demoted_full,
+        )
+        # Ensure any demoted require_before_tool skill still appears in the compact digest.
+        for dm in demoted_full:
+            if self._has_require_before_tool(dm):
+                digest_metas.append(dm)
+        digest_block = self.build_skill_digest(
+            digest_metas,
+            max_rows=static_index_max_rows,
+            max_tokens=static_index_max_tokens,
+        )
+        parts = [block for block in (digest_block, full_block) if block]
+        return "\n\n---\n\n".join(parts), frozenset(rendered_full_ids)
 
     def load_always_block(
         self,
         skills: "list[SkillMeta]",
         max_inject: int | None = None,
+        *,
+        full_body_max_tokens: int | None = None,
+        static_index_max_rows: int | None = None,
+        static_index_max_tokens: int | None = None,
     ) -> str:
-        """Render the ``# Active Skills`` body from a mixed always-set.
-
-        Splits on each skill's ``inject`` mode: ``description`` skills get
-        a digest entry, the rest keep the full-body rendering. ``max_inject``
-        caps only the full bodies — a digest entry costs a few dozen tokens
-        and exists precisely to stay resident, so capping it would hide the
-        very skill it advertises.
-        """
-        digest_metas = [m for m in skills if getattr(m, "inject", "full") == "description"]
-        full_metas = [m for m in skills if getattr(m, "inject", "full") != "description"]
-        parts = [
-            block
-            for block in (
-                self.build_skill_digest(digest_metas),
-                self.load_skills_for_context(full_metas, max_inject=max_inject),
-            )
-            if block
-        ]
-        return "\n\n---\n\n".join(parts)
+        """Render the ``# Active Skills`` body from a mixed always-set."""
+        content, _ = self.load_always_block_with_ids(
+            skills,
+            max_inject=max_inject,
+            full_body_max_tokens=full_body_max_tokens,
+            static_index_max_rows=static_index_max_rows,
+            static_index_max_tokens=static_index_max_tokens,
+        )
+        return content
 
     def get_skill_metadata(self, name: str) -> dict | None:
         """Top-level frontmatter dict, or ``None`` if absent."""

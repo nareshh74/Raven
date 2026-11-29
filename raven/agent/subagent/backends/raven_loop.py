@@ -502,8 +502,9 @@ class RavenLoopBackend:
         skill_catalog = LocalSkillCatalog(
             self.agent_home, start_watcher=False, blocklist_reader=lambda: skill_blocklist(_LIVE_CONFIG)
         )
+        skill_read_tracker = SkillReadTracker()
         skill_gate = SkillEnforcementGate(
-            SkillReadTracker(),
+            skill_read_tracker,
             skill_registry_provider=lambda: skill_catalog.registry,
         )
         _verifier = DefaultAction()
@@ -834,143 +835,144 @@ class RavenLoopBackend:
                         thinking_blocks=response.thinking_blocks,
                     )
                 )
-                for call_index, tool_call in enumerate(response.tool_calls):
-                    if report and report.requested.is_set():
-                        for skipped in response.tool_calls[call_index:]:
-                            messages.append(
-                                {
-                                    "role": "tool",
-                                    "tool_call_id": skipped.id,
-                                    "name": skipped.name,
-                                    "content": "Skipped because the host requested a final reply.",
-                                }
+                with skill_read_tracker.tool_batch(active=len(response.tool_calls) > 1):
+                    for call_index, tool_call in enumerate(response.tool_calls):
+                        if report and report.requested.is_set():
+                            for skipped in response.tool_calls[call_index:]:
+                                messages.append(
+                                    {
+                                        "role": "tool",
+                                        "tool_call_id": skipped.id,
+                                        "name": skipped.name,
+                                        "content": "Skipped because the host requested a final reply.",
+                                    }
+                                )
+                            break
+                        args_str = json.dumps(tool_call.arguments, ensure_ascii=False)
+                        logger.debug("Subagent [{}] executing: {} with arguments: {}", task_id, tool_call.name, args_str)
+                        # Before the call, not after: a tool that raises is still
+                        # something the sub-agent did, and it is the one a reader
+                        # asking "what happened" most needs to see.
+                        activity.note_tool_call(tool_call.name)
+                        set_current_tool_call_id(tool_call.id)
+                        # Only around a command: every other tool reports the file it
+                        # touched, and walking the workspace twice per call would cost
+                        # a run far more than the one change it could find. Off the
+                        # loop, because the walk is tens of milliseconds of it and
+                        # every other session on this process waits behind them. The
+                        # directory is the one the command runs in, which the tool
+                        # itself resolves: the workspace unless the call names another.
+                        exec_root = (
+                            snapshot.root_for(tools.get(tool_call.name), tool_call.arguments, workspace)
+                            if RAVEN_NAME.get(tool_call.name, tool_call.name) == "exec"
+                            else None
+                        )
+                        before_files = await asyncio.to_thread(take_snapshot, exec_root) if exec_root is not None else None
+                        if (
+                            tool_call.name == "ask_user"
+                            and (_g := _ap.current_guard()) is not None
+                            and _g.policy.auto
+                        ):
+                            result = (
+                                "BLOCKED: missing_required_input | ask_user. "
+                                "Autopilot (auto): subagents do not ask the user. Pick the safest reversible "
+                                "default, or stop and end your report with `BLOCKED: <reason> | <target>`."
                             )
-                        break
-                    args_str = json.dumps(tool_call.arguments, ensure_ascii=False)
-                    logger.debug("Subagent [{}] executing: {} with arguments: {}", task_id, tool_call.name, args_str)
-                    # Before the call, not after: a tool that raises is still
-                    # something the sub-agent did, and it is the one a reader
-                    # asking "what happened" most needs to see.
-                    activity.note_tool_call(tool_call.name)
-                    set_current_tool_call_id(tool_call.id)
-                    # Only around a command: every other tool reports the file it
-                    # touched, and walking the workspace twice per call would cost
-                    # a run far more than the one change it could find. Off the
-                    # loop, because the walk is tens of milliseconds of it and
-                    # every other session on this process waits behind them. The
-                    # directory is the one the command runs in, which the tool
-                    # itself resolves: the workspace unless the call names another.
-                    exec_root = (
-                        snapshot.root_for(tools.get(tool_call.name), tool_call.arguments, workspace)
-                        if RAVEN_NAME.get(tool_call.name, tool_call.name) == "exec"
-                        else None
-                    )
-                    before_files = await asyncio.to_thread(take_snapshot, exec_root) if exec_root is not None else None
-                    if (
-                        tool_call.name == "ask_user"
-                        and (_g := _ap.current_guard()) is not None
-                        and _g.policy.auto
-                    ):
-                        result = (
-                            "BLOCKED: missing_required_input | ask_user. "
-                            "Autopilot (auto): subagents do not ask the user. Pick the safest reversible "
-                            "default, or stop and end your report with `BLOCKED: <reason> | <target>`."
-                        )
-                    else:
-                        result = await tools.execute(tool_call.name, tool_call.arguments, run_meta=tool_call.run_meta)
-                    # What this call already accounted for by name, so the listing
-                    # below does not report the same change a second time.
-                    accounted: list[str] = []
-                    # Settled before this call's own write is noted, so the file
-                    # it just wrote is not stat'ed to say it exists.
-                    for removal in removal_watch.settle(getattr(result, "removed", ())):
-                        accounted.append(removal.path)
-                        # No add, and no size: the file is gone, and a zero there
-                        # would read as a file that is present and empty.
-                        activity.note_file_change(
-                            activity.workspace_relative(removal.path, workspace),
-                            "delete",
-                            0,
-                            len((removal.before or "").splitlines()),
-                            None,
-                        )
-                    removal_watch.note_write(getattr(result, "file_change", None))
-                    if (file_change := getattr(result, "file_change", None)) is not None:
-                        accounted.append(file_change.path)
-                        # The op is the tool's, except that a write onto nothing
-                        # is a creation: `before is None` is the only record that
-                        # the file did not exist, and a reader draws an added file
-                        # differently from a rewritten one.
-                        add, delete = _file_change_counts(file_change, getattr(result, "diff", None))
-                        if "edit" in RAVEN_NAME.get(tool_call.name, tool_call.name):
-                            op = "edit"
                         else:
-                            op = "add" if file_change.before is None else "write"
-                        activity.note_file_change(
-                            activity.workspace_relative(file_change.path, workspace),
-                            op,
-                            add,
-                            delete,
-                            len(file_change.after.encode("utf-8")),
-                        )
-                    if before_files is not None:
-                        activity.record_snapshot_changes(
-                            before_files,
-                            await asyncio.to_thread(take_snapshot, exec_root),
-                            workspace,
-                            already=accounted,
-                        )
-                    # Recorded beside the call, so the run's account says how
-                    # its calls went and not only that it made them. Through the
-                    # registry's own predicate: a call refused before dispatch
-                    # comes back as a bare string with no `ok` to read.
-                    if call_failed(result):
-                        activity.note_tool_failure(tool_call.name)
-                    # The subagent's loop is an untrusted-data path too — scrub and
-                    # fence its tool output like the main loop does in add_tool_result.
-                    messages.append(
-                        {
-                            "role": "tool",
-                            "tool_call_id": tool_call.id,
-                            "name": tool_call.name,
-                            "content": wrap_untrusted(
-                                str(result)
-                                if getattr(result, "agent_output", False)
-                                else scrub_tool_output(tool_call.arguments, str(result)),
-                                source=tool_call.name,
-                            ),
-                        }
-                    )
-                    # In flight, not at the end: the collector is how a panel
-                    # watches a running node, and an account that only exists
-                    # once the answer does is not a live view of anything. Same
-                    # reason the acp lane republishes on every update.
-                    blocks_call = getattr(result, "blocks_call", False)
-                    if blocks_call:
-                        # The siblings in this same response are refused with it:
-                        # a refused operation must not be reachable through a
-                        # call the model wrote before it knew the answer. They
-                        # are answered rather than merely skipped, because the
-                        # assistant message above advertises every call id and a
-                        # provider that finds one without a matching result
-                        # rejects the whole history -- which the next round would
-                        # hit on the path where the turn continues.
-                        for skipped in response.tool_calls[call_index + 1 :]:
-                            messages.append(
-                                {
-                                    "role": "tool",
-                                    "tool_call_id": skipped.id,
-                                    "name": skipped.name,
-                                    "content": SKIPPED_AFTER_BLOCKED_CALL,
-                                }
+                            result = await tools.execute(tool_call.name, tool_call.arguments, run_meta=tool_call.run_meta)
+                        # What this call already accounted for by name, so the listing
+                        # below does not report the same change a second time.
+                        accounted: list[str] = []
+                        # Settled before this call's own write is noted, so the file
+                        # it just wrote is not stat'ed to say it exists.
+                        for removal in removal_watch.settle(getattr(result, "removed", ())):
+                            accounted.append(removal.path)
+                            # No add, and no size: the file is gone, and a zero there
+                            # would read as a file that is present and empty.
+                            activity.note_file_change(
+                                activity.workspace_relative(removal.path, workspace),
+                                "delete",
+                                0,
+                                len((removal.before or "").splitlines()),
+                                None,
                             )
-                    activity.note_transcript(messages[own_turns_from:])
-                    if blocks_call:
-                        # Two decisions: the call is refused either way, and the
-                        # continuation says whether the turn survives it.
-                        if getattr(result, "continuation", None) is Continuation.ABORT_TURN:
-                            raise SubagentActionAbortedError
-                        break
+                        removal_watch.note_write(getattr(result, "file_change", None))
+                        if (file_change := getattr(result, "file_change", None)) is not None:
+                            accounted.append(file_change.path)
+                            # The op is the tool's, except that a write onto nothing
+                            # is a creation: `before is None` is the only record that
+                            # the file did not exist, and a reader draws an added file
+                            # differently from a rewritten one.
+                            add, delete = _file_change_counts(file_change, getattr(result, "diff", None))
+                            if "edit" in RAVEN_NAME.get(tool_call.name, tool_call.name):
+                                op = "edit"
+                            else:
+                                op = "add" if file_change.before is None else "write"
+                            activity.note_file_change(
+                                activity.workspace_relative(file_change.path, workspace),
+                                op,
+                                add,
+                                delete,
+                                len(file_change.after.encode("utf-8")),
+                            )
+                        if before_files is not None:
+                            activity.record_snapshot_changes(
+                                before_files,
+                                await asyncio.to_thread(take_snapshot, exec_root),
+                                workspace,
+                                already=accounted,
+                            )
+                        # Recorded beside the call, so the run's account says how
+                        # its calls went and not only that it made them. Through the
+                        # registry's own predicate: a call refused before dispatch
+                        # comes back as a bare string with no `ok` to read.
+                        if call_failed(result):
+                            activity.note_tool_failure(tool_call.name)
+                        # The subagent's loop is an untrusted-data path too — scrub and
+                        # fence its tool output like the main loop does in add_tool_result.
+                        messages.append(
+                            {
+                                "role": "tool",
+                                "tool_call_id": tool_call.id,
+                                "name": tool_call.name,
+                                "content": wrap_untrusted(
+                                    str(result)
+                                    if getattr(result, "agent_output", False)
+                                    else scrub_tool_output(tool_call.arguments, str(result)),
+                                    source=tool_call.name,
+                                ),
+                            }
+                        )
+                        # In flight, not at the end: the collector is how a panel
+                        # watches a running node, and an account that only exists
+                        # once the answer does is not a live view of anything. Same
+                        # reason the acp lane republishes on every update.
+                        blocks_call = getattr(result, "blocks_call", False)
+                        if blocks_call:
+                            # The siblings in this same response are refused with it:
+                            # a refused operation must not be reachable through a
+                            # call the model wrote before it knew the answer. They
+                            # are answered rather than merely skipped, because the
+                            # assistant message above advertises every call id and a
+                            # provider that finds one without a matching result
+                            # rejects the whole history -- which the next round would
+                            # hit on the path where the turn continues.
+                            for skipped in response.tool_calls[call_index + 1 :]:
+                                messages.append(
+                                    {
+                                        "role": "tool",
+                                        "tool_call_id": skipped.id,
+                                        "name": skipped.name,
+                                        "content": SKIPPED_AFTER_BLOCKED_CALL,
+                                    }
+                                )
+                        activity.note_transcript(messages[own_turns_from:])
+                        if blocks_call:
+                            # Two decisions: the call is refused either way, and the
+                            # continuation says whether the turn survives it.
+                            if getattr(result, "continuation", None) is Continuation.ABORT_TURN:
+                                raise SubagentActionAbortedError
+                            break
                 if participants:
                     advice = await participant_answer("advise", participant_step("after_iteration", response=response))
                     if isinstance(advice, str) and advice:
