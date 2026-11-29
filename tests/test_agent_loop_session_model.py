@@ -88,18 +88,18 @@ async def _run(loop: AgentLoop, session_key: str, body) -> object:
 
 
 @pytest.mark.asyncio
-async def test_autonomy_resolves_session_then_live_default(tmp_path) -> None:
-    from raven.config.live import LiveConfig, autonomy_mode
-    from raven.context_engine.segments.render import AUTONOMY_GUIDELINES, autonomy_guideline
+async def test_autopilot_resolves_session_then_live_default(tmp_path) -> None:
+    from raven.config.live import LiveConfig, autopilot_mode
+    from raven.context_engine.segments.render import AUTOPILOT_GUIDELINES, autopilot_guideline
 
     loop = _loop(tmp_path)
     loop._live_config = LiveConfig(tmp_path / "absent-config.json")
-    loop.sessions.get_or_create("tui:a").metadata["autonomy_mode"] = "auto"
+    loop.sessions.get_or_create("tui:a").metadata["autopilot_mode"] = "auto"
     seen = []
 
     async def body(*args, **kwargs):
-        mode = autonomy_mode(loop._live_config)
-        assert autonomy_guideline() == AUTONOMY_GUIDELINES[mode]
+        mode = autopilot_mode(loop._live_config)
+        assert autopilot_guideline() == AUTOPILOT_GUIDELINES[mode]
         seen.append(mode)
         return "done"
 
@@ -109,27 +109,27 @@ async def test_autonomy_resolves_session_then_live_default(tmp_path) -> None:
     direct = replace(_req(direct_lane("tui:a", "Raven", "h1")), parent_session="tui:a")
     await loop.run_turn(direct, None, None)
     assert seen == ["auto", "balanced", "auto"]
-    assert autonomy_mode(loop._live_config) == "balanced"
-    assert loop.sessions.get_or_create("tui:a").metadata["autonomy_mode"] == "auto"
+    assert autopilot_mode(loop._live_config) == "balanced"
+    assert loop.sessions.get_or_create("tui:a").metadata["autopilot_mode"] == "auto"
 
 
 @pytest.mark.asyncio
-async def test_running_autonomy_is_frozen_and_isolated_between_sessions(tmp_path) -> None:
-    from raven.config.live import LiveConfig, autonomy_mode
+async def test_running_autopilot_is_frozen_and_isolated_between_sessions(tmp_path) -> None:
+    from raven.config.live import LiveConfig, autopilot_mode
     from raven.rpc.methods.config import config_set
 
     loop = _loop(tmp_path)
     loop._live_config = LiveConfig(tmp_path / "absent-config.json")
-    loop.sessions.get_or_create("tui:a").metadata["autonomy_mode"] = "manual"
+    loop.sessions.get_or_create("tui:a").metadata["autopilot_mode"] = "manual"
     entered, release = asyncio.Event(), asyncio.Event()
     seen = []
 
     async def body(req, *args, **kwargs):
-        before = autonomy_mode(loop._live_config)
+        before = autopilot_mode(loop._live_config)
         if req.conversation == "tui:a":
             entered.set()
             await release.wait()
-        seen.append((req.conversation, before, autonomy_mode(loop._live_config)))
+        seen.append((req.conversation, before, autopilot_mode(loop._live_config)))
         return "done"
 
     loop._run_turn = body
@@ -137,7 +137,7 @@ async def test_running_autonomy_is_frozen_and_isolated_between_sessions(tmp_path
     await entered.wait()
     try:
         await config_set(
-            {"key": "agents.defaults.autonomyMode", "value": "auto", "scope": "session", "session_id": "tui:a"},
+            {"key": "agents.defaults.autopilotMode", "value": "auto", "scope": "session", "session_id": "tui:a"},
             agent_loop_factory=lambda: loop,
         )
         await loop.run_turn(_req("tui:b"), None, None)

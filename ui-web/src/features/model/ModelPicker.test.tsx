@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { resetTranslator, setTranslator } from '../../i18n/t'
 import { FixtureTransport } from '../../rpc/fixtureTransport'
 import { setGateway } from '../../rpc/gateway'
-import * as autonomy from '../../state/autonomy'
+import * as autopilot from '../../state/autopilot'
 import * as confirmStore from '../../state/confirm'
 import * as effort from '../../state/effort'
 import * as pageStore from '../../state/page'
@@ -52,7 +52,7 @@ interface Harness {
 }
 
 function install(over: Partial<ModelSource> = {}, providers = PROVIDERS): Harness {
-  vi.spyOn(autonomy, 'load').mockResolvedValue(undefined)
+  vi.spyOn(autopilot, 'load').mockResolvedValue(undefined)
   if (!store.current()) store.setCurrent('minimax-m3')
   const h: Harness = {
     toasts: [], persisted: [], persistedProviders: [], persistedScopes: [],
@@ -128,52 +128,52 @@ afterEach(() => {
   resetSources()
   document.body.innerHTML = ''
   localStorage.clear()
-  autonomy._resetForTests()
+  autopilot._resetForTests()
   setGateway(null)
   vi.restoreAllMocks()
 })
 
-describe('conversation autonomy', () => {
-  it('offers one session autonomy row beside Mode without changing settings', async () => {
+describe('conversation autopilot', () => {
+  it('offers one session autopilot row beside Mode without changing settings', async () => {
     install()
-    adopt('autonomy-picker-session')
-    vi.mocked(autonomy.load).mockRestore()
+    adopt('autopilot-picker-session')
+    vi.mocked(autopilot.load).mockRestore()
     const transport = new FixtureTransport({
-      'config.get': { config: { 'agents.defaults.autonomyMode': 'balanced' } },
+      'config.get': { config: { 'agents.defaults.autopilotMode': 'balanced' } },
       'config.set': { applied: true, previous: null },
     })
     setGateway(transport)
     mount()
     await act(async () => { store.open(null) })
-    const session = document.querySelector<HTMLElement>('.model-autonomy')!
-    expect(session.textContent).toContain('gui.autonomy.title')
-    expect(document.querySelector('.model-autonomy-turn')).toBeNull()
+    const session = document.querySelector<HTMLElement>('.model-autopilot')!
+    expect(session.textContent).toContain('gui.autopilot.title')
+    expect(document.querySelector('.model-autopilot-turn')).toBeNull()
     const radios = session.querySelectorAll('button')
     expect([...radios].map((radio) => radio.textContent)).toEqual([
-      'gui.autonomy.manual', 'gui.autonomy.balanced', 'gui.autonomy.auto',
+      'gui.autopilot.manual', 'gui.autopilot.balanced', 'gui.autopilot.auto',
     ])
-    expect(session.querySelector('[role="radiogroup"]')?.getAttribute('aria-label')).toBe('gui.autonomy.title')
-    expect(session.querySelector('[aria-checked="true"]')?.textContent).toBe('gui.autonomy.balanced')
+    expect(session.querySelector('[role="radiogroup"]')?.getAttribute('aria-label')).toBe('gui.autopilot.title')
+    expect(session.querySelector('[aria-checked="true"]')?.textContent).toBe('gui.autopilot.balanced')
     await act(async () => { fireEvent.click(radios[0]!) })
-    expect(autonomy.get().session).toBe('manual')
+    expect(autopilot.get().session).toBe('manual')
     expect(transport.calls.filter((c) => c.method === 'config.set').map((c) => c.params)).toEqual([
-      { key: 'agents.defaults.autonomyMode', value: 'manual', scope: 'session', session_id: 'autonomy-picker-session' },
+      { key: 'agents.defaults.autopilotMode', value: 'manual', scope: 'session', session_id: 'autopilot-picker-session' },
     ])
     act(() => store.close())
     await act(async () => { store.open(document.getElementById('modelChip')) })
-    expect(document.querySelector('.model-autonomy')).toBeNull()
+    expect(document.querySelector('.model-autopilot')).toBeNull()
   })
 
-  it('shows a gateway refusal instead of claiming autonomy was changed', async () => {
+  it('shows a gateway refusal instead of claiming autopilot was changed', async () => {
     install()
-    vi.mocked(autonomy.load).mockRestore()
+    vi.mocked(autopilot.load).mockRestore()
     setGateway(new FixtureTransport({
       'config.get': () => { throw new Error('offline') },
     }))
     mount()
     await act(async () => { store.open(null) })
     expect(document.querySelector('[role="alert"]')?.textContent).toContain('offline')
-    expect(document.querySelector('.model-autonomy')).toBeNull()
+    expect(document.querySelector('.model-autopilot')).toBeNull()
   })
 })
 describe('the model picker', () => {
@@ -535,15 +535,15 @@ describe('the model picker, choosing', () => {
 })
 
 describe('the model picker, closing', () => {
-  it('closes on escape while an autonomy radio has focus', async () => {
+  it('closes on escape while an autopilot radio has focus', async () => {
     install()
-    vi.mocked(autonomy.load).mockRestore()
+    vi.mocked(autopilot.load).mockRestore()
     setGateway(new FixtureTransport({
-      'config.get': { config: { 'agents.defaults.autonomyMode': 'balanced' } },
+      'config.get': { config: { 'agents.defaults.autopilotMode': 'balanced' } },
     }))
     mount()
     await act(async () => { store.open(null) })
-    const radio = document.querySelector<HTMLButtonElement>('.model-autonomy [role="radio"]')!
+    const radio = document.querySelector<HTMLButtonElement>('.model-autopilot [role="radio"]')!
     radio.focus()
     expect(document.activeElement).toBe(radio)
     fireEvent.keyDown(radio, { key: 'Escape', keyCode: 229 })
@@ -676,9 +676,9 @@ describe('the tier row', () => {
 
   it('offers every rung as one segmented control, the one in force pressed, and asks for the one clicked', async () => {
     install()
-    vi.mocked(autonomy.load).mockRestore()
+    vi.mocked(autopilot.load).mockRestore()
     setGateway(new FixtureTransport({
-      'config.get': { config: { 'agents.defaults.autonomyMode': 'balanced' } },
+      'config.get': { config: { 'agents.defaults.autopilotMode': 'balanced' } },
     }))
     const asked: Array<string | null> = []
     setSources({
@@ -691,7 +691,7 @@ describe('the tier row', () => {
     await act(async () => { await tier.load() })
     mount()
     await act(async () => { store.open(null) })
-    expect(document.querySelector('.model-autonomy')).not.toBeNull()
+    expect(document.querySelector('.model-autopilot')).not.toBeNull()
     expect(seg().map((b) => b.textContent)).toEqual(['gui.tier.medium', 'gui.tier.high', 'gui.tier.max'])
     expect(seg().map((b) => b.getAttribute('aria-checked'))).toEqual(['false', 'true', 'false'])
     /* One explanation, behind the question mark, through the page's tooltip;

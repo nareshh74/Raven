@@ -10,6 +10,7 @@ import hashlib
 from typing import TYPE_CHECKING
 
 from raven.agent import turn_clock
+from raven.agent.autopilot import AUTO_ASK_PREEMPT, CIRCUIT_BREAKER_MESSAGE
 from raven.agent.context.silence import is_silence, reads_loose_silence, teaches_silence
 from raven.agent.loop._shared import (
     _ABORTED_ACTION_REPLY,
@@ -667,6 +668,12 @@ def _turn_trace_id() -> str | None:
     if isinstance(span, trace.Span) and span.name == "session.turn" and span.trace_id:
         return span.trace_id
     return None
+
+
+def _autopilot_guard():
+    from raven.agent.autopilot import current_guard
+
+    return current_guard()
 
 
 class TurnPathMixin:
@@ -2229,6 +2236,8 @@ class TurnPathMixin:
                         forward = getattr(producing_tool, "forwarded_params", None)
                         params = forward(call_args) if forward is not None else call_args
                         preempted = _ww.preempt_owner_ask(watch_state, params)
+                        if not preempted and (_ap := _autopilot_guard()) is not None:
+                            preempted = _ap.preempt_ask()
                     # Not asked of a preempted call: the branch below wins, so
                     # the refusal would be spent on something the model never sees.
                     stalled_verdict, stalled_answer = (
@@ -2236,12 +2245,20 @@ class TurnPathMixin:
                         if preempted
                         else no_progress.check(tool_call.name, tool_call.arguments)
                     )
+                    _ap_guard = _autopilot_guard()
                     if preempted:
                         # The owner registered this answer so they would not be
                         # asked for it; the question never reaches them, and the
                         # reply arrives where the model expected the owner's.
-                        result = "This question was not sent to the owner."
+                        result = (
+                            preempted if _ap_guard is not None and preempted == AUTO_ASK_PREEMPT
+                            else "This question was not sent to the owner."
+                        )
                         watch_note = preempted
+                        duration_ms = int((time.monotonic() - tool_t0) * 1000)
+                    elif _ap_guard is not None and _ap_guard.tripped(tool_call.name, tool_call.arguments):
+                        result = CIRCUIT_BREAKER_MESSAGE
+                        watch_note = ""
                         duration_ms = int((time.monotonic() - tool_t0) * 1000)
                     elif stalled_verdict is not NoProgressAction.RUN:
                         # The call is established: it has already answered the
@@ -2265,6 +2282,8 @@ class TurnPathMixin:
                             tool_call.name, tool_call.arguments, run_meta=tool_call.run_meta
                         )
                         duration_ms = int((time.monotonic() - tool_t0) * 1000)
+                        if _ap_guard is not None:
+                            _ap_guard.note_result(tool_call.name, tool_call.arguments, result)
                         # The result itself is left alone: the note is the
                         # system's own line and is placed by add_tool_result AFTER
                         # the untrusted fence closes, so the model reads it as this
@@ -3045,6 +3064,15 @@ class TurnPathMixin:
                 )
                 _stamp_reasoning_ms(messages, response)
                 _stamp_context_used(messages, response, measured_parts)
+                # Autopilot: a plain-text permission-seeking tail gets one deterministic
+                # continuation (shared budget with ask_user preemption; no LLM judge).
+                if (
+                    not ends_silent
+                    and (_ap := _autopilot_guard()) is not None
+                    and (directive := _ap.tail_bounce(clean))
+                ):
+                    messages.append({"role": "user", "content": directive, "_recovery_synthetic": True})
+                    continue
                 # Kept in the history, as the row it is, and filed as a marker so a
                 # reload does not read it as an answer.
                 silent = ends_silent

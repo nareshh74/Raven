@@ -144,6 +144,16 @@ def _file_change_counts(file_change: Any, diff: str | None) -> tuple[int, int]:
     return activity.count_line_changes(file_change.before, file_change.after)
 
 
+def _autopilot_subagent_rule() -> str:
+    """Snapshot of the dispatching turn's policy: the child inherits it as a ceiling (autopilot.py)."""
+    from raven.agent.autopilot import current_guard
+
+    guard = current_guard()
+    if guard is None or not guard.policy.auto:
+        return ""
+    return "\n\n" + guard.policy.for_subagent().subagent_rule()
+
+
 def build_subagent_prompt(
     agent_home: Path,
     work_dir: Path,
@@ -609,7 +619,8 @@ class RavenLoopBackend:
                     "role": "system",
                     "content": build_subagent_prompt(
                         self.agent_home, workspace, tools.tool_names, self.skills_allow, catalog=skill_catalog
-                    ),
+                    )
+                    + _autopilot_subagent_rule(),
                 }
             ]
         )

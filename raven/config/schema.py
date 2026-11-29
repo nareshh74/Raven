@@ -220,8 +220,12 @@ class AgentDefaults(Base):
     temperature: float = 0.1
     # How far the agent goes before asking the user: manual (confirm first),
     # balanced (reversible-first, ask only for irreversible/external), auto
-    # (end-to-end). Read live by the prompt renderers (config.live.autonomy_mode).
-    autonomy_mode: Literal["manual", "balanced", "auto"] = "balanced"
+    # (end-to-end). Read live by the prompt renderers (config.live.autopilot_mode).
+    autopilot_mode: Literal["manual", "balanced", "auto"] = Field(
+        default="balanced",
+        # Legacy ``autonomyMode`` / ``autonomy_mode`` still load silently.
+        validation_alias=AliasChoices("autopilotMode", "autopilot_mode", "autonomyMode", "autonomy_mode"),
+    )
     # Per-call wall-clock cap (seconds) for every LLM request (main loop and
     # sub-agents). Bounds a stalled backend that trickles bytes without ever
     # finishing, which an httpx per-read timeout never catches.

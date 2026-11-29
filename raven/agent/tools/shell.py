@@ -328,6 +328,13 @@ class ExecTool(Tool):
 
         cwd = self._cwd_for(working_dir)
 
+        # Hard action gates hold in every autopilot mode (raven.agent.autopilot).
+        from raven.agent.autopilot import check_command, record_gate
+
+        if (gate := await asyncio.to_thread(check_command, command, str(cwd))) is not None:
+            record_gate(gate)
+            return gate.block_text()
+
         if not self._executor.is_sandboxed:
             guard_error = self._guard_command(command, cwd)
             if guard_error:

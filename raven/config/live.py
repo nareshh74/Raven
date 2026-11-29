@@ -51,8 +51,8 @@ __all__ = [
     "hold_for_this_turn",
     "held",
     "context_window_tokens",
-    "AUTONOMY_MODES",
-    "autonomy_mode",
+    "AUTOPILOT_MODES",
+    "autopilot_mode",
     "cron_default_timezone",
     "decision_for_skills",
     "decision_for_specialists",
@@ -603,18 +603,24 @@ def reasoning_effort(live: LiveConfig) -> str | None:
     return None
 
 
-AUTONOMY_MODES = ("manual", "balanced", "auto")
+AUTOPILOT_MODES = ("manual", "balanced", "auto")
 
 
-def autonomy_mode(live: LiveConfig) -> str:
-    """The turn's held autonomy, otherwise the live default (or ``balanced``)."""
-    return held("agents.defaults.autonomyMode", lambda: _live_autonomy_mode(live))
+def autopilot_mode(live: LiveConfig) -> str:
+    """The turn's held autopilot, otherwise the live default (or ``balanced``)."""
+    return held("agents.defaults.autopilotMode", lambda: _live_autopilot_mode(live))
 
 
-def _live_autonomy_mode(live: LiveConfig) -> str:
-    for key in ("agents.defaults.autonomyMode", "agents.defaults.autonomy_mode"):
+def _live_autopilot_mode(live: LiveConfig) -> str:
+    for key in (
+        "agents.defaults.autopilotMode",
+        "agents.defaults.autopilot_mode",
+        # Legacy names, read silently.
+        "agents.defaults.autonomyMode",
+        "agents.defaults.autonomy_mode",
+    ):
         value = live.get(key)
-        if isinstance(value, str) and value.strip().lower() in AUTONOMY_MODES:
+        if isinstance(value, str) and value.strip().lower() in AUTOPILOT_MODES:
             return value.strip().lower()
     return "balanced"
 

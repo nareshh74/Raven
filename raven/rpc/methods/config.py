@@ -57,7 +57,7 @@ _DEFAULTS: dict[str, Any] = {
     # What config.get reports as the default and what config.unset restores,
     # so it has to be the value PermissionsConfig.mode carries.
     "permissions.mode": "smart",
-    "agents.defaults.autonomyMode": "balanced",
+    "agents.defaults.autopilotMode": "balanced",
 }
 
 
@@ -144,11 +144,11 @@ def _apply_language(value: Any) -> None:
     i18n.set_language(str(value))
 
 
-def _validate_autonomy_mode(value: Any) -> str:
+def _validate_autopilot_mode(value: Any) -> str:
     if not isinstance(value, str) or value not in ("manual", "balanced", "auto"):
         raise ConfigValidationError(
-            "autonomy mode must be 'manual', 'balanced' or 'auto'",
-            data={"field": "agents.defaults.autonomyMode", "got": repr(value)},
+            "autopilot mode must be 'manual', 'balanced' or 'auto'",
+            data={"field": "agents.defaults.autopilotMode", "got": repr(value)},
         )
     return value
 
@@ -163,7 +163,7 @@ _VALIDATORS: dict[str, Callable[[Any], Any]] = {
     # Read live by the permission gate, so a switch takes effect on the next
     # tool call rather than the next restart.
     "permissions.mode": _validate_permission_mode,
-    "agents.defaults.autonomyMode": _validate_autonomy_mode,
+    "agents.defaults.autopilotMode": _validate_autopilot_mode,
 }
 
 # Public: the canonical writable-key set; consumers can iterate to enumerate
@@ -184,7 +184,7 @@ _STORAGE_PATHS: dict[str, str] = {
     "tui.show_token_usage": "tui.show_token_usage",
     "language": "language",
     "permissions.mode": "permissions.mode",
-    "agents.defaults.autonomyMode": "agents.defaults.autonomyMode",
+    "agents.defaults.autopilotMode": "agents.defaults.autopilotMode",
 }
 
 
@@ -344,15 +344,16 @@ async def config_get(params: dict, *, agent_loop_factory: "AgentLoopFactory | No
         from raven.permissions.session import session_mode
 
         out["permissions.mode"] = session_mode(session_id) or out["permissions.mode"]
-    key = "agents.defaults.autonomyMode"
+    key = "agents.defaults.autopilotMode"
     if key in out:
-        from raven.config.live import LiveConfig, _live_autonomy_mode
+        from raven.config.live import LiveConfig, _live_autopilot_mode
 
-        out[key] = _live_autonomy_mode(LiveConfig(_config_path()))
+        out[key] = _live_autopilot_mode(LiveConfig(_config_path()))
         if isinstance(session_id, str) and session_id:
             loop = agent_loop_factory() if agent_loop_factory is not None else None
             if loop is not None:
-                mode = loop.sessions.get_or_create(session_id).metadata.get("autonomy_mode")
+                meta = loop.sessions.get_or_create(session_id).metadata
+                mode = meta.get("autopilot_mode") or meta.get("autonomy_mode")
                 if mode in ("manual", "balanced", "auto"):
                     out[key] = mode
     return {"config": out}
@@ -446,10 +447,10 @@ async def config_set(
 
     validated = _VALIDATORS[key](raw_value)
 
-    if key == "agents.defaults.autonomyMode":
+    if key == "agents.defaults.autopilotMode":
         session_id, session_scoped = _session_scope(params, key)
         if session_scoped:
-            previous = _write_session_autonomy(agent_loop_factory, session_id or "", validated)
+            previous = _write_session_autopilot(agent_loop_factory, session_id or "", validated)
             return {"applied": True, "previous": previous}
 
     if key == "permissions.mode":
@@ -512,10 +513,10 @@ async def config_unset(params: dict, *, agent_loop_factory: "AgentLoopFactory | 
             data={"field": key, "writable": list(CONFIG_WRITABLE_KEYS)},
         )
 
-    if key == "agents.defaults.autonomyMode":
+    if key == "agents.defaults.autopilotMode":
         session_id, session_scoped = _session_scope(params, key)
         if session_scoped:
-            previous = _write_session_autonomy(agent_loop_factory, session_id or "", None)
+            previous = _write_session_autopilot(agent_loop_factory, session_id or "", None)
             default = (await config_get({"keys": [key]}))["config"][key]
             return {"removed": previous is not None, "previous": previous, "default": default}
 
@@ -528,14 +529,14 @@ async def config_unset(params: dict, *, agent_loop_factory: "AgentLoopFactory | 
     return {"removed": previous is not None, "previous": previous, "default": _DEFAULTS[key]}
 
 
-def _write_session_autonomy(factory: "AgentLoopFactory | None", session_id: str, mode: str | None) -> str | None:
+def _write_session_autopilot(factory: "AgentLoopFactory | None", session_id: str, mode: str | None) -> str | None:
     """Persist the conversation choice, including before its first turn."""
     loop = factory() if factory is not None else None
     if loop is None:
-        raise ConfigValidationError("session autonomy requires an active session manager")
+        raise ConfigValidationError("session autopilot requires an active session manager")
     session = loop.sessions.get_or_create(session_id)
-    previous = session.metadata.get("autonomy_mode")
-    patch = {"autonomy_mode": mode}
+    previous = session.metadata.get("autopilot_mode")
+    patch = {"autopilot_mode": mode}
     session.metadata.update(patch)
     if not loop.sessions.append_metadata_patch(session_id, patch):
         loop.sessions.save(session)

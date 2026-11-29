@@ -26,7 +26,7 @@ import { ModelTagDefs, ModelTags } from '../../components/ModelTags'
 import { ProviderIcon } from '../../components/ProviderMark'
 import { t } from '../../i18n/t'
 import { current as sessionCurrent, onChange as onSessionChange } from '../../lib/session'
-import * as autonomy from '../../state/autonomy'
+import * as autopilot from '../../state/autopilot'
 import * as effort from '../../state/effort'
 import * as lang from '../../state/lang'
 import * as tier from '../../state/tier'
@@ -141,18 +141,18 @@ function EffortRow(): JSX.Element | null {
   )
 }
 
-function AutonomyRow(): JSX.Element | null {
-  const snap = useSyncExternalStore(autonomy.subscribe, autonomy.get)
+function AutopilotRow(): JSX.Element | null {
+  const snap = useSyncExternalStore(autopilot.subscribe, autopilot.get)
   const sid = useSyncExternalStore(onSessionChange, sessionCurrent)
-  useEffect(() => { void autonomy.load() }, [sid])
+  useEffect(() => { void autopilot.load() }, [sid])
   if (!snap.loaded) {
-    return snap.error ? <div className="empty" role="alert">{t('gui.autonomy.failed', { detail: snap.error })}</div> : null
+    return snap.error ? <div className="empty" role="alert">{t('gui.autopilot.failed', { detail: snap.error })}</div> : null
   }
-  const heading = t('gui.autonomy.title')
-  const note = t('gui.autonomy.scope')
+  const heading = t('gui.autopilot.title')
+  const note = t('gui.autopilot.scope')
   return (
     <>
-      <div className="model-tier model-autonomy">
+      <div className="model-tier model-autopilot">
         <span className="model-tier-k">
           {heading}
           <span className="model-tier-help" data-tip={note} data-tip-wrap="" aria-label={note} role="img">
@@ -160,16 +160,16 @@ function AutonomyRow(): JSX.Element | null {
           </span>
         </span>
         <span className="model-seg" role="radiogroup" aria-label={heading}>
-          {autonomy.MODES.map((mode) => (
+          {autopilot.MODES.map((mode) => (
             <button key={mode} type="button" role="radio" disabled={snap.saving}
               aria-checked={snap.session === mode}
-              onClick={() => { void autonomy.pickSession(mode) }}>
-              {t(`gui.autonomy.${mode}`)}
+              onClick={() => { void autopilot.pickSession(mode) }}>
+              {t(`gui.autopilot.${mode}`)}
             </button>
           ))}
         </span>
       </div>
-      {snap.error ? <div className="empty" role="alert">{t('gui.autonomy.failed', { detail: snap.error })}</div> : null}
+      {snap.error ? <div className="empty" role="alert">{t('gui.autopilot.failed', { detail: snap.error })}</div> : null}
     </>
   )
 }
@@ -483,7 +483,7 @@ function Pick(): JSX.Element {
       </div>
       {at.scope !== 'default' && !at.offer.title ? <TierRow /> : null}
       {at.scope !== 'default' && !at.offer.title ? <EffortRow /> : null}
-      {at.scope !== 'default' && !at.offer.title ? <AutonomyRow /> : null}
+      {at.scope !== 'default' && !at.offer.title ? <AutopilotRow /> : null}
       {at.footer ? (
         <div className="foot">
           <button
