@@ -986,6 +986,13 @@ class AcpConfig(Base):
     and the closing turn runs. The limit covers the wait for the commands only:
     the closing turn is an ordinary turn and ends the way any turn does."""
 
+    mcp_prewarm_timeout_seconds: float = Field(
+        default=0.0,
+        ge=0,
+        allow_inf_nan=False,
+        description="How long the first ACP turn waits for background MCP startup. Zero disables the wait.",
+    )
+
     @model_validator(mode="after")
     def _resolve_the_named_default(self) -> "AcpConfig":
         """Match a named default case-insensitively, and refuse one that matches nothing.

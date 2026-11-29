@@ -20,6 +20,7 @@ from raven.agent.loop._shared import (
     LLMProvider,
     MemoryConsolidator,
     ModelBinding,
+    Origin,
     Path,
     RecoveryLimits,
     SandboxConfig,
@@ -679,6 +680,7 @@ class AgentLoop(TurnPathMixin, WiringMixin, McpGlueMixin, OrganGlueMixin):
         self._mcp_connected = False
         self._mcp_connecting = False
         self._mcp_prewarm_task: asyncio.Task | None = None
+        self._acp_mcp_prewarm_timeout_seconds = policy.acp_mcp_prewarm_timeout_seconds
         self._mcp_reconcile_task: asyncio.Task | None = None
         self._mcp_reconcile_target: dict | None = None
         self._mcp_reconcile_attempts: dict = {}
@@ -1373,6 +1375,8 @@ class AgentLoop(TurnPathMixin, WiringMixin, McpGlueMixin, OrganGlueMixin):
                 charter, persona_table = persona
                 if delegate_table is None:
                     delegate_table = persona_table
+            if self._acp_mcp_prewarm_timeout_seconds and req.origin is Origin.USER and not autonomy_session.messages:
+                await self._wait_for_mcp_prewarm(self._acp_mcp_prewarm_timeout_seconds)
             with (
                 use_binding(binding),
                 # Beside the binding and for the same reason: the settings a
