@@ -3148,4 +3148,4 @@ def test_the_providers_offered_for_video_are_the_ones_the_video_tool_has_a_path_
     dispatch decides what runs; nothing else ties the two together."""
     from raven.providers.registry import PROVIDERS
 
-    assert {spec.name for spec in PROVIDERS if spec.video_api} == media_gen._MINIMAX_PROVIDERS | {"openrouter"}
+    assert {spec.name for spec in PROVIDERS if spec.video_api} == media_gen._MINIMAX_PROVIDERS | {"openrouter", "custom"}

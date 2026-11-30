@@ -1241,13 +1241,6 @@ def _chk_routed_selection(kind: str):
     return chk
 
 
-def _chk_media_selection(value: Any) -> dict:
-    """Speech names no provider: its request shapes are OpenRouter's own."""
-    if not isinstance(value, dict) or set(value) != {"model", "quality"}:
-        raise ConfigValidationError("media selection must contain exactly model and quality")
-    return {k: _SETTINGS_SIMPLE_KEYS[f"tools.media.image.{k}"](v) for k, v in value.items()}
-
-
 def _chk_media_provider(kind: str):
     """The provider the ``kind`` tool runs on, or empty for OpenRouter.
 
@@ -1322,6 +1315,7 @@ _SETTINGS_SIMPLE_KEYS: dict[str, Any] = {
     "tools.media.image.quality": _chk_enum("tools.media.image.quality", "", "low", "medium", "high"),
     "tools.media.image": _chk_routed_selection("image"),
     "tools.media.image.provider": _chk_media_provider("image"),
+    "tools.media.speech.provider": _chk_media_provider("speech"),
     "tools.media.video.provider": _chk_media_provider("video"),
     "channels.sendProgress": _chk_bool("channels.sendProgress"),
     "channels.sendToolHints": _chk_bool("channels.sendToolHints"),
@@ -1361,9 +1355,8 @@ _SETTINGS_SIMPLE_KEYS: dict[str, Any] = {
     # The page keeps 1-200; unbounded (null or 0) is a config-file setting.
     "agents.defaults.maxToolIterations": _chk_int("agents.defaults.maxToolIterations", 1, 200),
     "agents.defaults.contextWindowTokens": _chk_int_or_null("agents.defaults.contextWindowTokens", 1024, 100_000_000),
-    # The three media tools share one config shape; speech's has no provider,
-    # because only the image and video tools run elsewhere.
-    "tools.media.speech": _chk_media_selection,
+    # The three media tools share one config shape, each naming an optional provider.
+    "tools.media.speech": _chk_routed_selection("speech"),
     "tools.media.video": _chk_routed_selection("video"),
     "sessions.autoArchiveAfterDays": _chk_int_or_null("sessions.autoArchiveAfterDays", 1, 3650),
     "runtime.preventSleep": _chk_bool("runtime.preventSleep"),

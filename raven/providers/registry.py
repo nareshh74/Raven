@@ -198,6 +198,9 @@ class ProviderSpec:
     # `image_api`.
     video_api: bool = False
 
+    # The speech tool can run on this provider: OpenAI-compatible `/audio/speech`.
+    speech_api: bool = False
+
     @property
     def label(self) -> str:
         return self.display_name or self.name.title()
@@ -315,6 +318,8 @@ PROVIDERS: tuple[ProviderSpec, ...] = (
         default_api_base="http://localhost:8000/v1",
         supports_models_endpoint=True,
         image_api=True,
+        video_api=True,
+        speech_api=True,
     ),
     # === Azure OpenAI ======================================================
     # Served by AzureOpenAIProvider, not LiteLLM (hence ``client`` below): Azure
@@ -348,6 +353,7 @@ PROVIDERS: tuple[ProviderSpec, ...] = (
         detect_by_key_prefix="sk-or-",
         detect_by_base_keyword="openrouter",
         default_api_base="https://openrouter.ai/api/v1",
+        speech_api=True,
         strip_model_prefix=False,
         model_overrides=(),
         supports_prompt_caching=True,
