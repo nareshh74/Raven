@@ -45,7 +45,7 @@ from loguru import logger
 
 from raven.agent import workdir
 from raven.agent.decision_model import select_specialist_with_decision_model
-from raven.agent.subagent.backends.base import IN_SUBAGENT_RUN, optional_keyword
+from raven.agent.subagent.backends.base import IN_SUBAGENT_RUN, filter_run_kwargs, optional_keyword
 from raven.agent.subagent.builtin_agents import GENERIC_AGENT
 from raven.agent.subagent.dag_adjudication import (
     ABANDON,
@@ -311,7 +311,7 @@ class _DispatchBackend:
         return await self.backend.run(
             *args,
             **optional_keyword(self.backend, "authored_task", authored_task),
-            **kwargs,
+            **filter_run_kwargs(self.backend, kwargs),
         )
 
 
@@ -343,7 +343,7 @@ class _WorkerBackend:
                 self.charter + task,
                 *args,
                 **optional_keyword(self.backend, "authored_task", authored_task),
-                **kwargs,
+                **filter_run_kwargs(self.backend, kwargs),
             )
 
 
@@ -373,7 +373,7 @@ class _CharteredBackend:
 
     async def run(self, *args: Any, **kwargs: Any) -> str:
         with dispatch_charter(self.charter):
-            return await self.backend.run(*args, **kwargs)
+            return await self.backend.run(*args, **filter_run_kwargs(self.backend, kwargs))
 
 
 def _chartered(backends: dict[str, Any], charters: "Mapping[str, Any]") -> dict[str, Any]:

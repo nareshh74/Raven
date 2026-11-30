@@ -159,6 +159,19 @@ async def clamp_output(
     return (text[:kept] + notice + reserved)[:limit]
 
 
+def _unwrap_backend(backend: Any) -> Any:
+    """Follow transparent single-backend wrappers (those storing ``.backend``)."""
+    seen: set[int] = set()
+    current = backend
+    while id(current) not in seen:
+        seen.add(id(current))
+        inner = getattr(current, "__dict__", {}).get("backend")
+        if inner is None or not callable(getattr(inner, "run", None)):
+            break
+        current = inner
+    return current
+
+
 def optional_keyword(backend: Any, name: str, value: Any) -> dict[str, Any]:
     """``{name: value}`` when ``backend.run`` (or a callable) can take it, else ``{}``.
 
@@ -171,13 +184,32 @@ def optional_keyword(backend: Any, name: str, value: Any) -> dict[str, Any]:
     """
     if value is None:
         return {}
+    target = _unwrap_backend(backend)
     try:
-        params = inspect.signature(getattr(backend, "run", backend)).parameters
+        params = inspect.signature(getattr(target, "run", target)).parameters
     except (TypeError, ValueError):
         return {name: value}
     if name in params or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()):
         return {name: value}
     return {}
+
+
+def filter_run_kwargs(backend: Any, kwargs: dict[str, Any]) -> dict[str, Any]:
+    """Keep only keywords ``backend.run`` (through wrappers) can accept."""
+    if not kwargs:
+        return {}
+    target = _unwrap_backend(backend)
+    try:
+        params = inspect.signature(getattr(target, "run", target)).parameters
+    except (TypeError, ValueError):
+        return dict(kwargs)
+    if any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        return dict(kwargs)
+    return {
+        k: v
+        for k, v in kwargs.items()
+        if (p := params.get(k)) is not None and p.kind is not inspect.Parameter.POSITIONAL_ONLY
+    }
 
 
 def llm_error_reply(reply: Any) -> str | None:
