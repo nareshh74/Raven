@@ -535,9 +535,11 @@ workstation, another machine entirely — and the host's whole part in that is
 keeping the registry and handing it over: a launcher points the agent's
 `RAVEN_CONNECTIONS` at the owner's store rather than copying rows into the
 agent's own home, and a sub-agent inherits `RAVEN_HOME` so it resolves the
-same file. Which machine a job lands on, and whether it can run at all, is
-settled inside the agent that runs it, with one exception: an agent entry that
-names a `machine`, of any kind. An `acp` or `cli` entry is started there by the
+same file. That inheritance is local: an entry that names a `machine` runs in
+that machine's login environment and receives no host `RAVEN_HOME` unless the
+row declares one itself. Which machine a job lands on, and whether it can run
+at all, is settled inside the agent that runs it, with one exception: an agent
+entry that names a `machine`, of any kind. An `acp` or `cli` entry is started there by the
 machine's **Raven node**, reached over the one ssh link the host keeps to the machine
 (`raven/node/client.py`) -- a link that may go and come back while the agent runs on;
 an `openai` entry's endpoint is reached from that machine through an ssh tunnel the
@@ -3720,6 +3722,17 @@ frame without usage, so a fixed quiet period (sized over the longest healthy too
 is the fallback ending.
 _Avoid_: "background turn" - nothing about it is backgrounded; it runs and streams like any
 other turn, and only its *origin* differs.
+
+**Background Settle** (`raven/acp_client/acp_agent.py`,
+`raven/acp_client/background_settle.py`): the part of an ACP Subagent run
+between the prompt answer and the end of the background work the turn started,
+for an agent whose stream reports that work (claude-agent-acp, through
+`emitRawSDKMessages`). The run keeps its session and its sinks, streams the wake
+turns, and returns the last message once the session is idle with no background
+task of this run left, Monitor tasks excepted, or at its ceiling or its
+deadline, or when the connection closes - those three with a closing notice.
+_Avoid_: "held wake" - that is `raven.holdTurn`, where a Raven agent keeps its
+own prompt open on the server side; "hold" alone, for the same reason.
 
 **Elicitation Pass-Through** (`raven/acp_client/elicitor.py`):
 How an ACP Subagent's `elicitation/create` reaches the user. Form mode only, and advertised

@@ -6077,6 +6077,10 @@
       "en": "What it is good at",
       "zh": "擅长什么"
     },
+    "gui.agent.good_at_hint": {
+      "en": "Raven reads this when it decides what to hand {agent}.",
+      "zh": "Raven 会读这句话，来决定把什么活交给 {agent}。"
+    },
     "gui.agent.copy": {
       "en": "Copy",
       "zh": "复制"
@@ -6108,10 +6112,6 @@
     "gui.agent.probe_raw": {
       "en": "What the check found",
       "zh": "检查结果"
-    },
-    "gui.agent.hd_missing_by": {
-      "en": "Not installed · {by}",
-      "zh": "本机未安装 · {by}"
     },
     "gui.agent.fix_sign_in": {
       "en": "Run the command below to sign in, then press {button}.",
@@ -6349,6 +6349,14 @@
       "en": "Test failed",
       "zh": "测试没通过"
     },
+    "gui.agent.st_off": {
+      "en": "Not connected",
+      "zh": "未接入"
+    },
+    "gui.agent.st_tested_ago": {
+      "en": "Last test passed {ago}",
+      "zh": "上次测试通过，{ago}"
+    },
     "gui.agent.why_sign_in": {
       "en": "Needs sign-in",
       "zh": "需要先登录"
@@ -6480,6 +6488,10 @@
     "gui.agent.short_raven_oncall": {
       "en": "Watches long jobs and investigates production issues",
       "zh": "盯住长任务，排查线上问题"
+    },
+    "gui.agent.short_antigravity": {
+      "en": "Google's agentic coding tool",
+      "zh": "Google 的智能体编程工具"
     },
     "gui.agent.short_claude_code": {
       "en": "Anthropic's coding agent",
@@ -6616,6 +6628,10 @@
     "gui.agent.effort_default": {
       "en": "The agent's default",
       "zh": "用它自己的默认"
+    },
+    "gui.agent.effort_default_short": {
+      "en": "Default",
+      "zh": "默认"
     },
     "gui.agent.model_no_provider": {
       "en": "Connect a provider first",
