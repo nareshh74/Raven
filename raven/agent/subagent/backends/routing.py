@@ -56,7 +56,7 @@ from typing import Any, NamedTuple
 from loguru import logger
 
 from raven.agent.subagent.attachments import turn_attachments_in_force
-from raven.agent.subagent.backends.base import optional_keyword
+from raven.agent.subagent.backends.base import filter_run_kwargs, optional_keyword
 from raven.agent.subagent.mode_tiers import turn_tier_in_force
 from raven.config.schema import TIER_LADDER
 from raven.contracts.subagent_backend import SubagentBackend
@@ -404,7 +404,7 @@ class RoutingBackend(SubagentBackend):
             # The same hand-off the lanes make: an implementation typed against
             # the paper before this keyword existed is not handed it.
             **optional_keyword(picked.backend, "authored_task", authored_task),
-            **kwargs,
+            **filter_run_kwargs(picked.backend, kwargs),
         )
 
 
