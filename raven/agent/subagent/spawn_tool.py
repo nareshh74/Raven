@@ -136,6 +136,12 @@ class SpawnTool(Tool):
                 "its worker brief says which work it handles. `run_subagent_dag` nodes use "
                 "the same worker labels."
             )
+        if not labels and self._active_decision_binding() is not None:
+            base += (
+                " Specialist auto-routing is on: omit `subagent` (or pass 'auto') and the decision "
+                "model picks the specialist. Name one only when the user asked for that agent or "
+                "you are resuming an existing `instance`."
+            )
         agents = self._agents()
         if agents:
             from raven.agent.subagent.backends import format_agent_listing
@@ -173,10 +179,15 @@ class SpawnTool(Tool):
             # Last, and the array's only copy: the loop lists this tool after every
             # other one, and run_subagent_dag, listed just before it, points here
             # rather than rendering the roster a second time.
+            auto = not labels and self._active_decision_binding() is not None
             base += (
                 " The roster describes the underlying agents' capabilities; "
                 "pass a worker label from the parameter enum for this turn. Underlying agent roster: "
                 if labels
+                else " Omit `subagent` or pass 'auto' to let the decision model choose; name an agent "
+                "from this roster only when the user asked for it or you resume an existing "
+                "`instance`. `run_subagent_dag` nodes pick from the same roster: "
+                if auto
                 else " Pick the agent for the job with `subagent` -- there is no default, so choose "
                 "deliberately from the roster, which `run_subagent_dag` nodes pick from as well: "
             )

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import json
+import re
 import time
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, replace
@@ -12,6 +14,7 @@ from loguru import logger
 
 from raven.config.live import LiveConfig, decision_settings
 from raven.providers.decision_protocols import DecisionCandidate, DecisionRequest, get_decision_adapter
+from raven.tracing import trace
 
 if TYPE_CHECKING:
     from raven.providers.binding import ModelBinding
@@ -49,10 +52,97 @@ def resolve_decision_binding(
         return None
 
 
+_BODY_SNIPPET_CHARS = 200
+_SENSITIVE_KEY = (
+    r"proxy-authorization|authorization|set-cookie|cookie|x-api-key|api[_-]?key|access[_-]?token|refresh[_-]?token"
+    r"|tokens?|secrets?|pass(?:word|wd)?|pwd|bearer|credentials?"
+)
+_SENSITIVE_KEY_RE = re.compile(r"(?i)^(?:" + _SENSITIVE_KEY + r")$")
+# Fail closed: from the first marker to the end of a string is dropped, so no quoting
+# or bracketing trick can carry a secret past a pattern.
+_MARKER_RE = re.compile(r"(?i)\b(?:" + _SENSITIVE_KEY + r")\b|\bsk-[A-Za-z0-9_-]{8,}")
+_MAX_JSON_DEPTH = 3
+
+
+def _scrub_text(text: str) -> str:
+    m = _MARKER_RE.search(text)
+    return text if m is None else text[: m.start()] + "[redacted]"
+
+
+def _redact_obj(obj, depth: int = 0):
+    """Whole values under sensitive keys go; every other string leaf is scrubbed (JSON leaves recursed)."""
+    if isinstance(obj, dict):
+        return {k: "[redacted]" if isinstance(k, str) and _SENSITIVE_KEY_RE.match(k) else _redact_obj(v, depth)
+                for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_redact_obj(v, depth) for v in obj]
+    if isinstance(obj, str):
+        if depth < _MAX_JSON_DEPTH:
+            try:
+                parsed = json.loads(obj)
+            except ValueError:
+                parsed = None
+            if isinstance(parsed, (dict, list)):
+                return _redact_obj(parsed, depth + 1)
+        return _scrub_text(obj)
+    return obj
+
+
+def _body_text(body) -> str:
+    if isinstance(body, (dict, list, tuple, str)):
+        try:
+            if isinstance(body, str):
+                parsed = json.loads(body)
+                if isinstance(parsed, str):  # top-level JSON string: scrub the decoded value
+                    return _redact_obj(parsed, 1)
+                if not isinstance(parsed, (dict, list)):
+                    return _scrub_text(body)
+                body = parsed
+            return json.dumps(_redact_obj(body), default=str)
+        except ValueError:
+            return _scrub_text(body)
+        except Exception:  # noqa: BLE001
+            return "[unserializable body]"
+    return _scrub_text(str(body or ""))
+
+
+def _http_error_details(exc: BaseException) -> tuple[int | None, str]:
+    """HTTP status and raw body text from httpx-style or LiteLLM-style errors."""
+    response = getattr(exc, "response", None)
+    status = getattr(response, "status_code", None)
+    if not isinstance(status, int):
+        status = getattr(exc, "status_code", None)
+    text = ""
+    try:
+        text = getattr(response, "text", "") or ""
+    except Exception:  # noqa: BLE001 - unread streaming body etc.
+        text = ""
+    text = text or getattr(exc, "body", "") or getattr(exc, "message", "") or ""
+    return (status if isinstance(status, int) else None), _body_text(text)
+
+
+def _scrub(text) -> str:
+    """Whitespace-collapsed, fail-closed redacted, at most 200 chars."""
+    return _scrub_text(" ".join(_body_text(text).split()))[:_BODY_SNIPPET_CHARS]
+
+
 async def _decide(
     binding: ModelBinding, query: str, candidates: Sequence[tuple[str, str]],
     use_case: Literal["skills", "specialists"], max_choices: int, timeout: float,
     live_config: LiveConfig | None,
+) -> list[str] | None:
+    """Run one decision and record it as a ``decision.route`` span."""
+    info: dict = {}
+    with trace.span("decision.route", kind="decision", use_case=use_case) as span:
+        result = await _decide_core(binding, query, candidates, use_case, max_choices, timeout, live_config, info)
+        span.set({f"decision.{k}": v for k, v in info.items() if v is not None})
+    return result
+
+
+async def _decide_core(
+    binding: ModelBinding, query: str, candidates: Sequence[tuple[str, str]],
+    use_case: Literal["skills", "specialists"], max_choices: int, timeout: float,
+    live_config: LiveConfig | None, info: dict,
 ) -> list[str] | None:
     started = time.monotonic()
     cfg = decision_settings(live_config) if live_config else binding.decision_config
@@ -75,12 +165,17 @@ async def _decide(
     key = (id(pool or binding.provider), provider, binding.model, protocol, use_case)
     circuit = _CIRCUITS.setdefault(key, _Circuit())
 
-    def fallback(reason: str) -> None:
+    info.update(provider=provider, model=binding.model, protocol=protocol, use_case=use_case)
+
+    def fallback(reason: str, http_status: int | None = None, body: str = "") -> None:
+        body = body.encode("unicode_escape").decode("ascii")[:_BODY_SNIPPET_CHARS]
         elapsed = round((time.monotonic() - started) * 1000, 2)
+        info.update(outcome="fallback", fallback_reason=reason, latency_ms=elapsed, http_status=http_status)
         log.bind(event="decision_model.fallback", latency_ms=elapsed, reason=reason,
                  fallback_target="bm25_rrf" if use_case == "skills" else "main_model").warning(
-            "decision_model.fallback provider={} model={} protocol={} use_case={} latency_ms={} reason={}",
+            "decision_model.fallback provider={} model={} protocol={} use_case={} latency_ms={} reason={}{}",
             provider, binding.model, protocol, use_case, elapsed, reason,
+            f" http_status={http_status} body={body}" if http_status is not None else "",
         )
         return None
 
@@ -117,12 +212,12 @@ async def _decide(
         if circuit.failures >= 3:
             circuit.opened_at = time.monotonic()
             log.bind(event="decision_model.circuit").warning("decision_model.circuit state=open")
-        status = getattr(getattr(exc, "response", None), "status_code", None)
+        status, raw_body = _http_error_details(exc)
         reason = "timeout" if isinstance(exc, TimeoutError) else (
             f"http_{status // 100}xx" if isinstance(status, int) else
             "invalid_output" if isinstance(exc, (ValueError, KeyError, TypeError, IndexError)) else "transport_error"
         )
-        return fallback(reason)
+        return fallback(reason, status, _scrub(raw_body) if status is not None else "")
     finally:
         circuit.probing = False
     if circuit.opened_at is not None:
@@ -131,6 +226,7 @@ async def _decide(
     circuit.opened_at = None
     elapsed = round((time.monotonic() - started) * 1000, 2)
     confidence = max(result.probabilities.values(), default=None)
+    info.update(outcome="routed", latency_ms=elapsed, http_status=result.http_status)
     log.bind(event="decision_model.routed", latency_ms=elapsed, selected=selected, confidence=confidence).info(
         "decision_model.routed provider={} model={} protocol={} use_case={} latency_ms={} selected={} confidence={}",
         provider, binding.model, protocol, use_case, elapsed, selected, confidence,

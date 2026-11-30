@@ -72,7 +72,7 @@ belongs to a node:
 | Node field | Required | Meaning |
 | --- | --- | --- |
 | `id` | yes | Unique across the whole conversation, not just this graph; letters, digits, `_`, `-`. Name what the node produces (`pricing_research`, `deck_script_v2`), not `step1`. |
-| `subagent` | yes | A value of the tool's `subagent` enum: an agent name, or, when a Worker Table is bound, a worker label -- the label itself, not the agent it runs on. |
+| `subagent` | yes (optional when specialist auto-routing is on) | A value of the tool's `subagent` enum: an agent name, or, when a Worker Table is bound, a worker label -- the label itself, not the agent it runs on. With specialist auto-routing on, omit it or pass `"auto"` and the decision model picks; name an agent only when the user asked for it or the node resumes a pinned `instance`. |
 | `node_summary` | yes | The node's title in the run, under ten words. |
 | `prompt_template` | yes | The node's prompt, with the placeholders below. |
 | `depends_on` | no | Nodes of this graph that must finish first. |
@@ -109,7 +109,7 @@ contents forms.
   id order, in one session -- only on an agent tagged `[stateful]`; for a `[stateless]`
   one, pass what the later node needs through a placeholder. A handle spans runs: a later
   graph continues that conversation by naming the same handle with the same `subagent` --
-  the handle never stands in for the agent, so every node still names its `subagent`. Use
+  the handle never stands in for the agent, so name the same `subagent` (with specialist auto-routing on, omitting it or passing `"auto"` resolves to the handle's bound agent). Use
   a fresh handle unless you mean to continue. A `[stateful]` node without a handle gets one
   of its own, reported in the summary, so it can be continued later.
 - Raven appends each node's upstream memory-record paths to its prompt for you: no
@@ -289,7 +289,7 @@ a decision node.
 - One call carries the whole graph. Each run, whatever its size, spends one unit of the
   hourly dispatch budget `spawn` also draws on (`max_subagent_spawns_per_hour`), so graphs
   submitted in a loop exhaust it.
-- Every node has an `id` naming what it produces, its `subagent`, a `node_summary`, and a
+- Every node has an `id` naming what it produces, its `subagent` (optional when specialist auto-routing is on), a `node_summary`, and a
   prompt that opens with the owner's request as written.
 - Every node of this graph that a placeholder reads is in that node's `depends_on`, and
   every `inputs` key is referenced.

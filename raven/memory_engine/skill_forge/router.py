@@ -42,6 +42,10 @@ logger = logging.getLogger(__name__)
 _HELD_HITS = 256
 
 
+# Under scent's 2.0s whole-lookup budget, so a stalled source costs only itself.
+SOURCE_TIMEOUT_S = 1.0
+
+
 class SkillForgeRouter:
     """Compose N :class:`ForgeSkillSource` outputs into one top-K ranking."""
 
@@ -135,7 +139,12 @@ class SkillForgeRouter:
         k: int,
     ) -> list[RouterHit]:
         try:
-            return await source.search(query, history, k)
+            return await asyncio.wait_for(source.search(query, history, k), timeout=SOURCE_TIMEOUT_S)
+        except TimeoutError:
+            # One slow (remote hub) source must not hold the fast local ones
+            # past the caller's budget: it counts as empty, the rest still flow.
+            logger.warning("skill source %r timed out after %ss; treating as empty", source.name, SOURCE_TIMEOUT_S)
+            return []
         except Exception as e:
             # ``exception()`` writes the traceback; warning-level so a
             # transient blip doesn't spam ``error`` logs but still
