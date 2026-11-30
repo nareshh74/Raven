@@ -107,6 +107,22 @@ class DecisionRequest:
 class DecisionRawResult:
     selected_ids: tuple[str, ...]
     probabilities: dict[str, float] = field(default_factory=dict)
+    http_status: int | None = None
+
+
+class DecisionHTTPError(RuntimeError):
+    """A provider error that kept its HTTP status and body for the gateway log."""
+
+    def __init__(self, message: str, status_code: int | None = None, body: str = "") -> None:
+        super().__init__(message)
+        self.status_code = status_code
+        self.body = body
+
+
+class _StatusBody(dict):
+    """Decoded JSON body that remembers the HTTP status it came with."""
+
+    http_status: int | None = None
 
 
 @dataclass(frozen=True)
@@ -145,7 +161,11 @@ class DecisionTransportContext:
             url, headers=self.headers, json=payload, timeout=remaining, follow_redirects=False,
         )
         response.raise_for_status()
-        return response.json()
+        data = response.json()
+        if isinstance(data, dict):
+            data = _StatusBody(data)
+            data.http_status = response.status_code
+        return data
 
 
 class DecisionProtocolAdapter(Protocol):
@@ -246,7 +266,16 @@ class ChatAdapter:
                     self._fallback_stage[key] = "plain_json"
             raise
         if getattr(reply, "finish_reason", None) == "error":
-            raise ValueError("decision provider returned an error")
+            record = getattr(reply, "call_record", None)
+            if getattr(record, "http_status", None) in {400, 422}:
+                if mode == "schema":
+                    self._fallback_stage[key] = "tools"
+                elif mode == "tools":
+                    self._fallback_stage[key] = "plain_json"
+            raise DecisionHTTPError(
+                "decision provider returned an error",
+                getattr(record, "http_status", None), str(getattr(record, "body", "") or getattr(reply, "content", "") or ""),
+            )
         calls = getattr(reply, "tool_calls", None)
         if calls:
             if len(calls) != 1 or calls[0].name != "record_decision":
@@ -308,7 +337,7 @@ class NativeAdapter:
                 k for k, v in sorted(probs.items(), key=lambda item: -item[1])
                 if k not in {choice, "__none__"} and v >= 0.25
             ][:request.max_choices - 1]
-        return DecisionRawResult(tuple(selected), probs)
+        return DecisionRawResult(tuple(selected), probs, getattr(data, "http_status", None))
 
 
 register_decision_adapter(ChatAdapter())

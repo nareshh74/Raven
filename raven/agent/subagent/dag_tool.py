@@ -635,7 +635,7 @@ _NODE_SCHEMA: dict[str, Any] = {
             "minLength": 1,
             "pattern": r"^\S(?:.*\S)?$",
             "description": (
-                "Optional handle: nodes sharing it run in sequence. Only on a [stateful] subagent; omitted, its nodes get one automatically, reported and continuable; others get none. A handle never stands in for the agent: every node still names its subagent."
+                "Optional handle: nodes sharing it run in sequence. Only on a [stateful] subagent; omitted, its nodes get one automatically, reported and continuable; others get none. A handle never stands in for the agent: name the same subagent, or omit it / pass 'auto' when specialist auto-routing is on to keep the handle's bound agent."
             ),
         },
         "routes": {
@@ -1420,6 +1420,13 @@ class SubAgentDagTool(Tool):
                 names = "the roster at the end of the `spawn` tool's description"
             else:
                 names = roster or "(none configured)"
+        auto_note = ""
+        if not table and self._active_decision_binding() is not None:
+            auto_note = (
+                " Specialist auto-routing is on: omit a node's `subagent` (or pass 'auto') and the "
+                "decision model picks the specialist. Name one only when the user asked for that "
+                "agent or the node resumes an existing `instance`."
+            )
         guide = ""
         if self._guide_skill_id:
             guide = (
@@ -1450,8 +1457,8 @@ class SubAgentDagTool(Tool):
             "whole graph -- do not issue a separate call per node. The graph runs in the "
             "background and its result is announced to you when it finishes, so do not poll it and do "
             "not re-submit it. "
-            f"{guide}{capture_note}"
-            f"Available subagents for the `subagent` field: {names}."
+            f"{guide}{capture_note}{auto_note}"
+            f"{'Agents you may name in' if auto_note else 'Available subagents for'} the `subagent` field: {names}."
         )
 
     @property
@@ -1532,7 +1539,27 @@ class SubAgentDagTool(Tool):
             return None
         return self._decision_binding()
 
-    async def _resolve_auto_subagents(self, nodes: list[dict], task_summary: str = "") -> list[dict]:
+    def _pinned_node_agent(self, conversation: str, instance: object) -> str | None:
+        """The agent an existing ``instance`` handle is bound to, so resuming never switches agents."""
+        from raven.agent.subagent.instances import get_registry
+
+        if not isinstance(instance, str) or not instance.strip():
+            return None
+        try:
+            records = get_registry().list_instances(conversation)
+        except Exception:  # noqa: BLE001
+            return None
+        enabled = set(self._registry.names())
+        for rec in records:
+            if rec.get("handle") == instance.strip() and rec.get("kind") != "dag-node":
+                agent = rec.get("agent")
+                if isinstance(agent, str) and (not enabled or agent in enabled):
+                    return agent
+        return None
+
+    async def _resolve_auto_subagents(
+        self, nodes: list[dict], task_summary: str = "", conversation: str = "",
+    ) -> list[dict]:
         binding = self._active_decision_binding()
         if binding is None:
             return nodes
@@ -1550,6 +1577,10 @@ class SubAgentDagTool(Tool):
                 val = val.strip()
             if val is not None and val != "" and val != "auto":
                 resolved.append(raw)
+                continue
+            pinned = self._pinned_node_agent(conversation, raw.get("instance"))
+            if pinned is not None:
+                resolved.append({**raw, "subagent": pinned})
                 continue
             summary = str(raw.get("node_summary") or raw.get("nodeSummary") or "").strip()
             prompt = str(raw.get("prompt_template") or raw.get("promptTemplate") or "").strip()
@@ -1904,7 +1935,10 @@ class SubAgentDagTool(Tool):
         # enough for the model to just fix and re-submit. Backgrounding must not
         # turn a malformed graph into an announcement that arrives a turn later.
         try:
-            nodes = await self._resolve_auto_subagents(nodes, task_summary=task_summary)
+            nodes = await self._resolve_auto_subagents(
+                nodes, task_summary=task_summary,
+                conversation=(origin or self._origin.get() or self._default_origin).conversation,
+            )
             submitted = parse_dag_spec({"task_summary": task_summary, "nodes": nodes, "confirm": confirm})
             spec = submitted
             # A dependency on a node an earlier run completed is checked against
@@ -2213,6 +2247,9 @@ class SubAgentDagTool(Tool):
         submitted = admission.submission.submitted
         authored = admission.authored()
         try:
+            nodes = await self._resolve_auto_subagents(
+                nodes, task_summary=submitted.task_summary, conversation=session_key or "",
+            )
             listed = parse_dag_spec(
                 {"task_summary": submitted.task_summary, "nodes": nodes, "confirm": submitted.confirm}
             ).nodes
