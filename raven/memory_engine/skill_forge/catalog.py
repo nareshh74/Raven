@@ -395,14 +395,28 @@ class LocalSkillCatalog:
             )
         return kept
 
+    _UNIVERSAL_PACK_MARKERS: tuple[str, ...] = (
+        ".universal-skills",
+        ".universal-coding-skills",
+    )
+
     @classmethod
-    def _always_sort_key(cls, meta: SkillMeta) -> tuple[int, int, str, str]:
-        """``(source rank, -priority, source, canonical id/name)`` -- deterministic and scan-order independent."""
+    def _is_universal_mandatory_pack(cls, meta: SkillMeta) -> bool:
+        path = getattr(meta, "path", None)
+        if path is None:
+            return False
+        parts = {p.lower() for p in Path(path).parts}
+        return any(marker in parts for marker in cls._UNIVERSAL_PACK_MARKERS)
+
+    @classmethod
+    def _always_sort_key(cls, meta: SkillMeta) -> tuple[int, int, int, str, str]:
+        """``(source rank, universal-pack rank, -priority, source, canonical id/name)`` -- deterministic and scan-order independent."""
         source = meta.source or ""
         rank = cls._ALWAYS_SOURCE_RANK.get(source, cls._ALWAYS_SOURCE_RANK_OTHER)
+        universal_rank = 0 if cls._is_universal_mandatory_pack(meta) else 1
         priority = int(getattr(meta, "priority", 0) or 0)
         canonical = getattr(meta, "id", "") or meta.name
-        return (rank, -priority, source, canonical)
+        return (rank, universal_rank, -priority, source, canonical)
 
     @staticmethod
     def _estimate_tokens(text: str) -> int:
@@ -534,11 +548,11 @@ class LocalSkillCatalog:
         """
         cfg = getattr(self, "_config", None)
         if full_body_max_tokens is None:
-            full_body_max_tokens = getattr(cfg, "bootstrap_full_body_max_tokens", 3_072) or 3_072
+            full_body_max_tokens = getattr(cfg, "bootstrap_full_body_max_tokens", 6_144) or 6_144
         if static_index_max_rows is None:
-            static_index_max_rows = getattr(cfg, "static_index_max_rows", 20) or 20
+            static_index_max_rows = getattr(cfg, "static_index_max_rows", 64) or 64
         if static_index_max_tokens is None:
-            static_index_max_tokens = getattr(cfg, "static_index_max_tokens", 1_500) or 1_500
+            static_index_max_tokens = getattr(cfg, "static_index_max_tokens", 4_096) or 4_096
         ordered = sorted(skills, key=self._always_sort_key)
         digest_metas = [m for m in ordered if getattr(m, "inject", "full") == "description"]
         full_metas = [m for m in ordered if getattr(m, "inject", "full") != "description"]

@@ -1376,13 +1376,13 @@ class SkillForgeConfig(_Base):
     skill_router_enabled: bool = True
     """Enable the zero-dependency local hybrid BM25F turn skill router."""
 
-    bootstrap_full_body_max_tokens: int = 3_072
-    """Token cap (~12 KiB) for full-body always/always_apply skills in # Active Skills."""
+    bootstrap_full_body_max_tokens: int = 6_144
+    """Token cap (~24 KiB) for full-body always/always_apply skills in # Active Skills."""
 
-    static_index_max_rows: int = 20
+    static_index_max_rows: int = 64
     """Max compact description-only rows rendered in # Active Skills before router overflow footer."""
 
-    static_index_max_tokens: int = 1_500
+    static_index_max_tokens: int = 4_096
     """Token cap for static description-only index rows in # Active Skills."""
 
     # --- Producer refresh trigger (optional, zero-config via .refresh_endpoint sentinel) ---

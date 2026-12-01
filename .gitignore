@@ -168,3 +168,4 @@ agents/*/config.migrations.json
 # agent's workspace, and the bytes are the turn's, not the repository's. A
 # `git add -A` next to a live workspace would otherwise commit them.
 tool-output/
+tools/raven-skillpack/target/
