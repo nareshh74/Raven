@@ -149,7 +149,7 @@ class AutopilotPolicy:
 # Hard gates (all modes)
 # ---------------------------------------------------------------------------
 
-_DANGEROUS = re.compile(r"\b(git|gh|rm|rmdir|del|erase|rd|remove-item|ri)(\.exe)?\b", re.I)
+_DANGEROUS = re.compile(r"\b(git|rm|rmdir|del|erase|rd|remove-item|ri)(\.exe)?\b", re.I)
 _SUBSHELL = ("$(", "`", "<(", ">(")
 _SHELLS = {"bash", "sh", "zsh", "dash", "pwsh", "powershell", "cmd"}
 _DEL_HEADS = {"del", "erase", "rd", "rmdir"}

@@ -75,6 +75,12 @@ def test_new_gate_cases_blocked(cmd, repo_on_feature):
     assert ap.check_command(cmd, repo_on_feature) is not None
 
 
+def test_git_push_in_subshell_fails_closed():
+    gate = ap.check_command("echo $(git push origin main)")
+    assert gate is not None
+    assert gate.reason == "unparseable_command"
+
+
 def test_head_push_on_main_blocked_but_not_on_feature(repo_on_main, repo_on_feature):
     assert ap.check_command("git push origin HEAD", repo_on_main) is not None
     assert ap.check_command("git push origin HEAD", repo_on_feature) is None
@@ -184,6 +190,8 @@ async def test_spawn_keeps_policy_when_origin_session_changes(tmp_path):
         "gh pr create --repo https://github.com/Upstream/repo",
         "gh pr create --repo ssh://git@github.com/upstream/repo.git",
         "gh pr create --title t --body b",
+        "gh pr create --body 'Updated `foo()`'",
+        'gh pr create --body "$(cat pr.md)"',
     ],
 )
 def test_pr_creation_is_not_owner_gated(command, repo_on_feature):
