@@ -68,10 +68,6 @@ def test_guard_scope_resets_on_error():
         "del /s /q C:\\x",
         "rd /s /q C:\\x",
         'powershell -Command "Remove-Item -Recurse -Force C:\\x"',
-        "gh.exe pr create --repo other/repo",
-        "gh pr create --title t -R other/repo",
-        "gh pr create --repo=other/repo",
-        'gh pr create --repo="other/repo"',
         r'echo \"safe\"; git push origin main',
     ],
 )
@@ -177,11 +173,21 @@ async def test_spawn_keeps_policy_when_origin_session_changes(tmp_path):
 
 
 @pytest.mark.parametrize(
-    "target",
-    ["NareshH74/Raven", "https://github.com/nareshh74/Raven.git", "ssh://git@github.com/nareshh74/raven.git"],
+    "command",
+    [
+        "gh.exe pr create --repo other/repo",
+        "gh pr create --title t -R other/repo",
+        "gh.exe -R upstream/repo pr create",
+        "gh -Rupstream/repo pr create",
+        "gh pr create --repo=other/repo",
+        'gh pr create --repo="other/repo"',
+        "gh pr create --repo https://github.com/Upstream/repo",
+        "gh pr create --repo ssh://git@github.com/upstream/repo.git",
+        "gh pr create --title t --body b",
+    ],
 )
-def test_owner_match_case_insensitive_and_normalized(target, repo_on_feature):
-    assert ap.check_command(f"gh pr create --repo {target}", repo_on_feature) is None
+def test_pr_creation_is_not_owner_gated(command, repo_on_feature):
+    assert ap.check_command(command, repo_on_feature) is None
 
 
 def test_breaker_counts_tool_output_ok_false():

@@ -23,7 +23,6 @@ from typing import Any, Literal
 
 AUTOPILOT_MODES = ("manual", "balanced", "auto")
 DEFAULT_MODE = "balanced"
-OWNER_PREFIX = "nareshh74/"
 SHARED_BRANCHES = ("main", "master", "develop", "release")
 
 GateReason = Literal["hard_gate", "missing_required_input", "operational_blocker"]
@@ -236,10 +235,6 @@ def current_branch(cwd: str | None) -> str:
     return _run_git(["rev-parse", "--abbrev-ref", "HEAD"], cwd)
 
 
-def _remote_url(cwd: str | None, name: str = "origin") -> str:
-    return _run_git(["remote", "get-url", name], cwd)
-
-
 def _ref_name(ref: str) -> str:
     return ref.lstrip("+").split(":")[-1].removeprefix("refs/heads/")
 
@@ -247,13 +242,6 @@ def _ref_name(ref: str) -> str:
 def _is_shared(ref: str) -> bool:
     r = _ref_name(ref)
     return r in SHARED_BRANCHES or r.startswith("release")
-
-
-def _owner_of(target: str) -> str:
-    t = target.strip().lower()
-    for pre in ("https://github.com/", "http://github.com/", "ssh://git@github.com/", "git@github.com:", "github.com/"):
-        t = t.removeprefix(pre)
-    return t.removesuffix(".git")
 
 
 def _gate_git(name: str, args: list[str], cwd: str | None) -> PendingGate | None:
@@ -295,25 +283,6 @@ def _gate_delete(head: str, toks: list[str]) -> PendingGate | None:
     return None
 
 
-def _gate_gh(toks: list[str], cwd: str | None) -> PendingGate | None:
-    if "pr" not in toks or "create" not in toks:
-        return None
-    repo = ""
-    for i, t in enumerate(toks):
-        if t in {"--repo", "-R"} and i + 1 < len(toks):
-            repo = toks[i + 1]
-        elif t.startswith("--repo="):
-            repo = t.split("=", 1)[1]
-        elif t.startswith("-R") and len(t) > 2:
-            repo = t[2:]
-    target = repo or _remote_url(cwd)
-    if not _owner_of(target).startswith(OWNER_PREFIX):
-        return PendingGate(
-            "external_pr", target or "(unknown remote)", f"`gh pr create` outside {OWNER_PREFIX}* needs explicit confirmation."
-        )
-    return None
-
-
 def _check_tokens(toks: list[str], cwd: str | None) -> PendingGate | None:
     if not toks:
         return None
@@ -325,8 +294,6 @@ def _check_tokens(toks: list[str], cwd: str | None) -> PendingGate | None:
                 if len(inner) > 1 and inner[0] == inner[-1] and inner[0] in "\"'":
                     inner = inner[1:-1]
                 return check_command(inner, cwd)
-    if head == "gh":
-        return _gate_gh(toks, cwd)
     if (g := _gate_delete(head, toks)) is not None:
         return g
     sub = _git_sub(toks, cwd)

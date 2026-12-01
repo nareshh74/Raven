@@ -33,9 +33,12 @@ def test_safe_commands_pass(cmd):
     assert ap.check_command(cmd) is None
 
 
-def test_gh_pr_create_non_owner_blocked():
-    assert ap.check_command("gh pr create --repo someoneelse/raven") is not None
-    assert ap.check_command("gh pr create --repo nareshh74/raven") is None
+def test_gh_pr_create_does_not_bypass_other_gates(tmp_path):
+    command = "gh pr create --repo upstream-org/repo --title t --body b"
+    assert ap.check_command(command, str(tmp_path)) is None
+    gate = ap.check_command(f"{command} && git push origin main", str(tmp_path))
+    assert gate is not None
+    assert gate.reason == "shared_branch_write"
 
 
 def test_pending_gate_structured():
@@ -154,19 +157,10 @@ async def test_ask_user_description_mode_aware():
         "ri -r -fo C:\\temp\\x",
         "del /s /q C:\\temp\\x",
         "rd /s /q C:\\temp\\x",
-        "gh.exe -R upstream/raven pr create --title x --body y",
-        "gh -Rupstream/raven pr create --title x --body y",
-        "gh pr create --repo ssh://git@github.com/upstream/raven.git",
     ],
 )
 def test_hard_gate_edge_cases_and_windows_commands(cmd):
     assert ap.check_command(cmd) is not None
-
-
-def test_hard_gate_gh_owner_case_insensitive_and_urls():
-    assert ap.check_command("gh.exe -R NareshH74/raven.git pr create") is None
-    assert ap.check_command("gh pr create --repo ssh://git@github.com/NareshH74/raven.git") is None
-    assert ap.check_command("gh pr create --repo https://github.com/NARESHH74/raven") is None
 
 
 def test_hard_gate_git_c_dir_and_head_on_main(monkeypatch):
