@@ -136,8 +136,14 @@ def _jsonify(obj: Any) -> Any:
     return obj
 
 
+def _format_exc(exc: BaseException) -> str:
+    msg = str(exc)
+    return f"{type(exc).__name__}: {msg}" if msg else type(exc).__name__
+
+
 _DEFAULT_HTTP_TIMEOUT_S: float = 60.0
 _MEMORIZE_TIMEOUT_S: float = 360.0
+_MAX_ADD_MESSAGES: int = 500
 
 # Per-operation budgets. One flat 60s covered both reads and writes, which made
 # every turn hostage to a service that answers slowly or not at all. These are
@@ -333,7 +339,7 @@ class _HttpEverosAdapter:
             r.raise_for_status()
             payload = r.json()
         except Exception as exc:
-            logger.warning("everos health probe failed (%s); leaving search parameters untouched", exc)
+            logger.warning("everos health probe failed (%s); leaving search parameters untouched", _format_exc(exc))
             return {}
         return parse_capabilities(payload)
 
@@ -407,17 +413,19 @@ class _HttpEverosAdapter:
         project_id: str | None = None,
     ) -> None:
         if payload_messages:
-            body: dict[str, Any] = {
-                "session_id": session_id,
-                "messages": payload_messages,
-            }
-            if app_id is not None:
-                body["app_id"] = app_id
-            if project_id is not None:
-                body["project_id"] = project_id
             url = f"{self._base_url}/api/v2/memory/add"
-            r = await self._client.post(url, json=body, headers=self._headers(), timeout=_MEMORIZE_TIMEOUT_S)
-            r.raise_for_status()
+            headers = self._headers()
+            for start in range(0, len(payload_messages), _MAX_ADD_MESSAGES):
+                body: dict[str, Any] = {
+                    "session_id": session_id,
+                    "messages": payload_messages[start : start + _MAX_ADD_MESSAGES],
+                }
+                if app_id is not None:
+                    body["app_id"] = app_id
+                if project_id is not None:
+                    body["project_id"] = project_id
+                r = await self._client.post(url, json=body, headers=headers, timeout=_MEMORIZE_TIMEOUT_S)
+                r.raise_for_status()
         elif not is_final:
             return
         # An empty slice with is_final is a flush-only call: everos rejects an
@@ -745,7 +753,7 @@ class EverosBackend:
         except Exception as e:  # noqa: BLE001 - the state machine keeps probing
             self._state = self._state_from_child()
             self._logger.warning(
-                "EverosBackend: could not restart the memory service (%s); state=%s", e, self._state.value
+                "EverosBackend: could not restart the memory service (%s); state=%s", _format_exc(e), self._state.value
             )
             return
         self._state = ServiceState.READY
@@ -1025,7 +1033,7 @@ class EverosBackend:
                 self._state = self._state_from_child()
                 self._logger.error(
                     "EverosBackend: failed to start EverOS server (%s); state=%s",
-                    e,
+                    _format_exc(e),
                     self._state.value,
                 )
                 self.notify(
@@ -1300,7 +1308,7 @@ class EverosBackend:
                     self._logger.warning(
                         "EverosBackend.stop: final flush failed for session %s: %s",
                         session_id,
-                        e,
+                        _format_exc(e),
                     )
                 pending.pop(0)
 
@@ -1367,7 +1375,7 @@ class EverosBackend:
             self._demote_from_exception(e)
             self._logger.warning(
                 "EverosBackend.recall failed (%s); state=%s; returning empty",
-                e,
+                _format_exc(e),
                 self._state.value,
             )
             return []
@@ -1501,7 +1509,7 @@ class EverosBackend:
             self._demote_from_exception(e)
             self._logger.warning(
                 "EverosBackend.store failed (%s); state=%s; this turn was not indexed",
-                e,
+                _format_exc(e),
                 self._state.value,
             )
             return False
@@ -1541,7 +1549,7 @@ class EverosBackend:
             self._demote_from_exception(e)
             self._logger.warning(
                 "EverosBackend.recall_session failed (%s); state=%s; returning empty",
-                e,
+                _format_exc(e),
                 self._state.value,
             )
             return []
