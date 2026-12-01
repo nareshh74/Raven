@@ -323,7 +323,6 @@ fn upsert_claude_style_hooks_json(
     for ev in events {
         let cmd = format_hook_command(harness, ev, binary, &rel_str, &db_str, use_ps_prefix);
         let matcher_val = if *ev == "SessionStart" { "compact" } else { "" };
-        let event_needle = format!("hook {} {}", harness, ev);
         let arr = hooks_obj
             .as_object_mut()
             .unwrap()
@@ -343,7 +342,7 @@ fn upsert_claude_style_hooks_json(
             if let Some(inner_hooks) = entry.get_mut("hooks").and_then(|v| v.as_array_mut()) {
                 for h in inner_hooks.iter_mut() {
                     if let Some(c) = h.get("command").and_then(|v| v.as_str()) {
-                        if c.contains(&event_needle) || c.contains("raven-skillpack") {
+                        if c.contains("raven-skillpack") {
                             h["command"] = json!(cmd);
                             matched_entry = true;
                             updated_existing = true;

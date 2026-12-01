@@ -1091,3 +1091,96 @@ fn test_parse_frontmatter_multiline_yaml_triggers_and_tags() {
         ]
     );
 }
+
+#[test]
+fn test_sync_preserves_third_party_hooks_sharing_hook_event_args() {
+    let tmp = tempdir().unwrap();
+    let (rel_dir, db_path) = build_fixture_release(tmp.path());
+    let fake_home = tmp.path().join("fake_home");
+    fs::create_dir_all(fake_home.join(".claude")).unwrap();
+    fs::create_dir_all(fake_home.join(".codex")).unwrap();
+
+    let everos_claude = json!({
+        "hooks": {
+            "SessionStart": [{
+                "hooks": [{
+                    "type": "command",
+                    "command": "python everos_mcp.py hook claude SessionStart",
+                    "timeout": 16
+                }]
+            }],
+            "UserPromptSubmit": [{
+                "hooks": [{
+                    "type": "command",
+                    "command": "python everos_mcp.py hook claude UserPromptSubmit",
+                    "timeout": 18
+                }]
+            }]
+        }
+    });
+    fs::write(
+        fake_home.join(".claude/settings.json"),
+        serde_json::to_string_pretty(&everos_claude).unwrap(),
+    )
+    .unwrap();
+
+    let everos_codex = json!({
+        "hooks": {
+            "SessionStart": [{
+                "hooks": [{
+                    "type": "command",
+                    "command": "python everos_mcp.py hook codex SessionStart",
+                    "timeout": 16
+                }]
+            }],
+            "UserPromptSubmit": [{
+                "hooks": [{
+                    "type": "command",
+                    "command": "python everos_mcp.py hook codex UserPromptSubmit",
+                    "timeout": 18
+                }]
+            }]
+        }
+    });
+    fs::write(
+        fake_home.join(".codex/hooks.json"),
+        serde_json::to_string_pretty(&everos_codex).unwrap(),
+    )
+    .unwrap();
+
+    run_sync(&rel_dir, &fake_home, &db_path, "raven-skillpack", &[], true).unwrap();
+
+    let claude_after: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(fake_home.join(".claude/settings.json")).unwrap())
+            .unwrap();
+    for ev in ["SessionStart", "UserPromptSubmit"] {
+        let arr = claude_after["hooks"][ev].as_array().unwrap();
+        assert_eq!(arr.len(), 2, "expected everos + raven-skillpack in claude {}", ev);
+        let cmds: Vec<&str> = arr
+            .iter()
+            .filter_map(|e| e["hooks"][0]["command"].as_str())
+            .collect();
+        assert!(cmds.iter().any(|c| c.contains("everos_mcp.py")));
+        assert!(cmds.iter().any(|c| c.contains("raven-skillpack")));
+    }
+
+    let codex_after: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(fake_home.join(".codex/hooks.json")).unwrap())
+            .unwrap();
+    for ev in ["SessionStart", "UserPromptSubmit"] {
+        let arr = codex_after["hooks"][ev].as_array().unwrap();
+        assert_eq!(arr.len(), 2, "expected everos + raven-skillpack in codex {}", ev);
+        let cmds: Vec<&str> = arr
+            .iter()
+            .filter_map(|e| e["hooks"][0]["command"].as_str())
+            .collect();
+        assert!(cmds.iter().any(|c| c.contains("everos_mcp.py")));
+        assert!(cmds.iter().any(|c| c.contains("raven-skillpack")));
+    }
+
+    let second = run_sync(&rel_dir, &fake_home, &db_path, "raven-skillpack", &[], true).unwrap();
+    assert!(second
+        .actions
+        .iter()
+        .all(|a| !a.applied && a.status == "unchanged"));
+}
