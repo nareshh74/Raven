@@ -158,6 +158,7 @@ from raven.permissions.turn import set_current_tool_call_id
 from raven.providers import usage_record
 from raven.providers.base import bound_llm_detail, canonical_llm_error, llm_error_summary, parse_llm_error
 from raven.providers.first_byte import first_byte_budget
+from raven.providers.relay import RelayFaultError
 from raven.providers.tool_calls import openai_tool_call
 from raven.session.manager import BUDGET_STOP_TURN_AT, OUTPUT_LIMIT_TURN_AT, SessionWriterConflictError
 from raven.session.refs import cap_tool_result, tool_result_view
@@ -1242,19 +1243,27 @@ class TurnPathMixin:
         own.
         """
         limits = self._recovery_limits
-        return await stream_llm_call(
-            self.provider,
-            messages=messages,
-            tools=tools,
-            model=model,
-            on_token_delta=on_token_delta,
-            on_reasoning_delta=on_reasoning_delta,
-            max_reconnects=self._MAX_STREAM_RECONNECTS,
-            retry_delays=tuple(limits.llm_error_retry_delays),
-            retry_after_output=bool(limits.llm_retry_after_output),
-            hand_back_partial=hand_back_partial,
-            **generation,
-        )
+        try:
+            return await stream_llm_call(
+                self.provider,
+                messages=messages,
+                tools=tools,
+                model=model,
+                on_token_delta=on_token_delta,
+                on_reasoning_delta=on_reasoning_delta,
+                max_reconnects=self._MAX_STREAM_RECONNECTS,
+                retry_delays=tuple(limits.llm_error_retry_delays),
+                retry_after_output=bool(limits.llm_retry_after_output),
+                hand_back_partial=hand_back_partial,
+                **generation,
+            )
+        except Exception as exc:
+            # Whatever the provider raised here came from the model call, not the sandbox.
+            # Stamped (not matched by class) so raw litellm/httpx errors qualify without
+            # importing them, and a non-LLM TimeoutError never does.
+            if not isinstance(exc, RelayFaultError):  # a malformed-request bug, not the model's failure
+                exc._upstream_llm_error = True
+            raise
 
     async def _synthesize_final_on_exhaustion(
         self,
@@ -5735,11 +5744,15 @@ class TurnPathMixin:
                         silence=silence,
                         reply_awaited=reply_awaited,
                     )
-                except AnswerlessTurnError:
+                except (AnswerlessTurnError, LLMDeadlineExceeded):
                     # A turn the loop gave up on is not a crash: the executor and
                     # the servers it holds are fine, and the next turn needs them.
                     raise
-                except Exception:
+                except Exception as exc:
+                    if getattr(exc, "_upstream_llm_error", False):
+                        # A failed model call says nothing about the sandbox: keep the
+                        # executor and the stdio servers it holds for the next turn.
+                        raise
                     # Before the executor goes: the prewarm this turn started is
                     # still running, and a stdio handshake inside it is spawned
                     # into that executor. Closing under it lands the server in
