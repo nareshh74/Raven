@@ -175,8 +175,12 @@ def build_context_engine(
     # read_skill / use_skill enforce them again on the detail metadata. With
     # the router off there is nothing to advertise, so the engine carries no
     # menu either.
+    # With the turn SkillRouter on it owns passive skill injection: a second
+    # catalog menu (and its decision-model rerank) would double-inject and add
+    # hot-path latency. find_skill still searches through ``router``.
     scent = None
-    if router is not None:
+    turn_router_on = bool(getattr(skill_forge_config, "skill_router_enabled", True))
+    if router is not None and not turn_router_on:
         scent = ScentMenu(
             router,
             policy=SkillPolicy.create(

@@ -54,7 +54,10 @@ impl Ledger {
         }
         let conn = Connection::open(path)
             .with_context(|| format!("opening sqlite db {}", path.display()))?;
-        conn.busy_timeout(Duration::from_millis(5000))?;
+        conn.busy_timeout(Duration::from_millis(50))?;
+        if conn.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))? == 1 {
+            return Ok(Self { conn });
+        }
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.execute_batch(
@@ -128,7 +131,39 @@ impl Ledger {
                  );",
             )?;
         }
+        conn.execute_batch(crate::catalog::SCHEMA)?;
+        conn.pragma_update(None, "user_version", 1)?;
         Ok(Self { conn })
+    }
+
+    pub fn open_hook(path: &Path) -> Result<Self> {
+        let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        conn.busy_timeout(Duration::from_millis(50))?;
+        if conn.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))? != 1 {
+            anyhow::bail!("skillpack database needs an explicit sync/reindex migration");
+        }
+        Ok(Self { conn })
+    }
+
+    pub fn telemetry(
+        &self,
+        runtime: &str,
+        session: &str,
+        turn: &str,
+        event: &str,
+        skill: &str,
+        decision: &str,
+        score: Option<f64>,
+        latency: f64,
+        status: &str,
+    ) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO skill_telemetry
+            (runtime,session_id,turn_id,event_name,skill_id,decision,score,latency_ms,status)
+            VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+            params![runtime, session, turn, event, skill, decision, score, latency, status],
+        )?;
+        Ok(())
     }
 
     pub fn current_epoch(&self, runtime: &str, session_id: &str) -> Result<i64> {
@@ -141,6 +176,29 @@ impl Ledger {
             )
             .optional()?;
         Ok(ep.unwrap_or(0))
+    }
+
+    pub fn inherit_session(&mut self, runtime: &str, old: &str, new: &str) -> Result<()> {
+        if old.is_empty() || old == new {
+            return Ok(());
+        }
+        let tx = self.conn.transaction()?;
+        tx.execute("INSERT OR IGNORE INTO session_state
+            (runtime,session_id,context_epoch,last_turn_id,pending_restore_payload,pending_restore_epoch)
+            SELECT runtime,?3,context_epoch,last_turn_id,pending_restore_payload,pending_restore_epoch
+            FROM session_state WHERE runtime=?1 AND session_id=?2", params![runtime,old,new])?;
+        tx.execute("INSERT OR IGNORE INTO skill_residency
+            (runtime,session_id,pack_digest,skill_id,content_digest,state,context_epoch,turn_id,refs_read,updated_at)
+            SELECT runtime,?3,pack_digest,skill_id,content_digest,state,context_epoch,turn_id,refs_read,updated_at
+            FROM skill_residency WHERE runtime=?1 AND session_id=?2", params![runtime,old,new])?;
+        tx.execute(
+            "INSERT OR IGNORE INTO skill_required_refs
+            SELECT runtime,?3,skill_id,ref_path,ref_sha256
+            FROM skill_required_refs WHERE runtime=?1 AND session_id=?2",
+            params![runtime, old, new],
+        )?;
+        tx.commit()?;
+        Ok(())
     }
 
     pub fn get_cached_turn(

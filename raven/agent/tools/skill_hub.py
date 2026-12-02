@@ -41,7 +41,6 @@ import logging
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
-from raven.agent.decision_model import select_skills_with_decision_model
 from raven.contracts.tool import Tool
 from raven.skill_hub.audit import record_install, write_install_meta
 from raven.skill_hub.policy import SkillPolicy, is_blocked, lint_external_paths, refuses_low_safety
@@ -241,11 +240,31 @@ class ReadSkillTool(Tool):
                         "'hub/my-skill')."
                     ),
                 },
+                "section": {
+                    "type": "string",
+                    "description": (
+                        "Optional '## Heading' text to read only that section (with its "
+                        "subsections), e.g. from a preview outline. Omit for the whole body."
+                    ),
+                },
             },
             "required": ["skill_id"],
         }
 
-    async def execute(self, skill_id: Any = None, **_: Any) -> str:
+    async def execute(self, skill_id: Any = None, section: Any = None, **_: Any) -> str:
+        full = await self._read_full(skill_id)
+        if not section or not isinstance(section, str) or not section.strip() or full.startswith("Error:"):
+            return full
+        from raven.agent.skills.sections import extract_section, outline
+
+        found = extract_section(full, section)
+        if found is not None:
+            return found
+        names = outline(full)[:40]
+        listing = "\n".join(f"- {n}" for n in names) or "(no '## ' sections)"
+        return f"Error: no section {section.strip()!r} in {skill_id}. Available '##' sections:\n{listing}"
+
+    async def _read_full(self, skill_id: Any) -> str:
         if not skill_id or not isinstance(skill_id, str):
             return "Error: 'skill_id' is required — a skill's qualified id like 'local/<name>' or 'hub/<slug>'."
         source, native = split_qualified_id(skill_id)
@@ -302,7 +321,7 @@ class ReadSkillTool(Tool):
         name = meta.get("name") or native
         version = meta.get("version") or ""
         tags = meta.get("tags") or meta.get("scenario_tags") or []
-        head = f"## {name}" + (f" ({version})" if version else "")
+        head = f"# {name}" + (f" ({version})" if version else "")
         if tags:
             head += f"\ntags: {', '.join(str(t) for t in tags)}"
         flagged = lint_external_paths(body)
@@ -609,7 +628,7 @@ class FindSkillTool(Tool):
                 "no results; read a skill you already hold with read_skill(id)."
             )
         searched = self._hub_wired and (self._enabled_reader is None or self._enabled_reader())
-        scope = f"{_LIBRARY_BLURB} " if searched else "It searches the locally installed skill pool. "
+        scope = f"{_LIBRARY_BLURB} " if searched else "It searches the locally installed skill pool, plus remote hub/everos catalogs when enabled. "
         return (
             f"Search the skill library for reusable methodology. {scope}"
             "Facing an unfamiliar kind of task, search before improvising -- "
@@ -641,7 +660,10 @@ class FindSkillTool(Tool):
         if router is None:
             return "Error: skill retrieval is not available in this deployment."
         try:
-            hits = await router.select(query.strip(), history=[], k=8)
+            if hasattr(router, "select_with_status"):
+                hits, unavailable = await router.select_with_status(query.strip(), history=[], k=8)
+            else:
+                hits, unavailable = await router.select(query.strip(), history=[], k=8), []
         except Exception as exc:  # noqa: BLE001 - a search failure must not kill the turn
             return f"Error: skill search failed ({exc})."
         entries: list[tuple[str, str]] = []
@@ -657,19 +679,11 @@ class FindSkillTool(Tool):
                 continue
             desc = ((meta.get("description") or h.content or "").strip().splitlines() or [""])[0][:120]
             entries.append((h.qualified_id, desc))
-        if entries and self._decision_binding is not None:
-            binding = self._decision_binding()
-            if binding is not None:
-                chosen = await select_skills_with_decision_model(
-                    binding,
-                    query.strip(),
-                    entries,
-                    max_skills=len(entries),
-                )
-                if chosen:
-                    by_id = dict(entries)
-                    entries = [(skill_id, by_id[skill_id]) for skill_id in chosen if skill_id in by_id]
         lines = [f"- {skill_id}: {desc}" for skill_id, desc in entries]
+        gap = f"{', '.join(unavailable)} timed out or failed" if unavailable else ""
         if not lines:
-            return "No matching skills found. Try different wording, or proceed without one."
-        return "Matching skills (read one with read_skill(id)):\n" + "\n".join(lines)
+            if gap:
+                return f"source_unavailable: {gap}; no results. Retry shortly."
+            return "no_match: no matching skills found. Try different wording, or proceed without one."
+        tail = f"\nsource_unavailable: {gap}; results may be incomplete." if gap else ""
+        return "Matching skills (read one with read_skill(id)):\n" + "\n".join(lines) + tail

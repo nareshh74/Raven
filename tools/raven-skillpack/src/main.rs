@@ -6,19 +6,22 @@ use raven_skillpack::builder::{build_release, run_doctor};
 use raven_skillpack::hook::{handle_hook, HookOptions};
 use raven_skillpack::ledger::Ledger;
 use raven_skillpack::router::{load_release_manifest, route_turn};
-use raven_skillpack::sync::{default_home_dir, default_skillpack_dir, run_sync};
+use raven_skillpack::sync::{default_home_dir, run_sync_with_options};
 use raven_skillpack::types::{build_manifest_from_dirs, RouteRequest};
 use serde_json::json;
 use std::fs;
 use std::io::{self, Read};
 use std::path::PathBuf;
 
-fn default_release_dir() -> PathBuf {
-    default_skillpack_dir().join("releases").join("current")
+fn default_release_dir_for_home(home: &std::path::Path) -> PathBuf {
+    home.join(".raven")
+        .join("skillpack")
+        .join("releases")
+        .join("current")
 }
 
-fn default_db_path() -> PathBuf {
-    default_skillpack_dir().join("state.sqlite3")
+fn default_db_path_for_home(home: &std::path::Path) -> PathBuf {
+    home.join(".raven").join("skillpack").join("state.sqlite3")
 }
 
 #[derive(Parser)]
@@ -52,6 +55,10 @@ enum Commands {
         release: Option<PathBuf>,
         #[arg(long)]
         targets: PathBuf,
+        #[arg(long)]
+        db: Option<PathBuf>,
+        #[arg(long)]
+        home: Option<PathBuf>,
     },
     /// Route a turn from RouteRequest JSON on stdin.
     Route {
@@ -59,6 +66,8 @@ enum Commands {
         release: Option<PathBuf>,
         #[arg(long)]
         db: Option<PathBuf>,
+        #[arg(long)]
+        home: Option<PathBuf>,
         #[arg(long, default_value_t = false)]
         live_stage_c: bool,
         #[arg(long)]
@@ -76,6 +85,8 @@ enum Commands {
         release: Option<PathBuf>,
         #[arg(long)]
         db: Option<PathBuf>,
+        #[arg(long)]
+        home: Option<PathBuf>,
         #[arg(long, default_value = "coding")]
         profile: String,
         #[arg(long, default_value_t = false)]
@@ -95,8 +106,8 @@ enum Commands {
         db: Option<PathBuf>,
         #[arg(long)]
         home: Option<PathBuf>,
-        #[arg(long, default_value = "raven-skillpack")]
-        binary: String,
+        #[arg(long)]
+        binary: Option<String>,
         /// Explicit dry-run flag (default behavior unless --apply is set).
         #[arg(long, default_value_t = false)]
         dry_run: bool,
@@ -106,11 +117,38 @@ enum Commands {
         /// Comma-separated or repeated targets: claude,codex,copilot,dsh,hermes
         #[arg(long, value_delimiter = ',')]
         targets: Vec<String>,
+        /// Explicitly trust only Raven-owned Codex command hooks.
+        #[arg(long)]
+        trust_codex_hooks: bool,
+        #[arg(long = "extra-dir")]
+        extra_dirs: Vec<String>,
+    },
+    /// Incrementally index installed skill roots (hooks never crawl the filesystem).
+    Reindex {
+        #[arg(long)]
+        db: Option<PathBuf>,
+        #[arg(long)]
+        home: Option<PathBuf>,
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+        #[arg(long, default_value = "copilot")]
+        runtime: String,
+        #[arg(long = "extra-dir")]
+        extra_dirs: Vec<String>,
+    },
+    /// Safely replace a deployed executable, including an in-use Windows binary.
+    DeployBin {
+        #[arg(long)]
+        source: PathBuf,
+        #[arg(long)]
+        dest: PathBuf,
     },
     /// Increment context_epoch and emit <raven-restored-skills> recovery payload.
     Compact {
         #[arg(long)]
         db: Option<PathBuf>,
+        #[arg(long)]
+        home: Option<PathBuf>,
         #[arg(long)]
         runtime: String,
         #[arg(long)]
@@ -120,6 +158,8 @@ enum Commands {
     MarkRefRead {
         #[arg(long)]
         db: Option<PathBuf>,
+        #[arg(long)]
+        home: Option<PathBuf>,
         #[arg(long)]
         runtime: String,
         #[arg(long)]
@@ -137,6 +177,8 @@ enum Commands {
         release: Option<PathBuf>,
         #[arg(long)]
         db: Option<PathBuf>,
+        #[arg(long)]
+        home: Option<PathBuf>,
         #[arg(long)]
         runtime: String,
         #[arg(long)]
@@ -174,23 +216,41 @@ fn main() -> Result<()> {
             let report = build_release(&manifest, &out)?;
             println!("{}", serde_json::to_string_pretty(&report)?);
         }
-        Commands::Doctor { release, targets } => {
-            let rel_path = release.unwrap_or_else(default_release_dir);
+        Commands::Doctor {
+            release,
+            targets,
+            db,
+            home,
+        } => {
+            let home_dir = home.unwrap_or_else(default_home_dir);
+            let rel_path = release.unwrap_or_else(|| default_release_dir_for_home(&home_dir));
+            let db_path = db.unwrap_or_else(|| default_db_path_for_home(&home_dir));
             let report = run_doctor(&rel_path, &targets)?;
-            println!("{}", serde_json::to_string_pretty(&report)?);
-            if !report.ok {
+            let mut output = serde_json::to_value(&report)?;
+            let checks = raven_skillpack::install::installation_health(
+                &home_dir,
+                &db_path,
+                &rel_path,
+            )?;
+            let ok = report.ok && checks["ok"].as_bool().unwrap_or(false);
+            output["installation"] = checks;
+            output["ok"] = json!(ok);
+            println!("{}", serde_json::to_string_pretty(&output)?);
+            if !ok {
                 std::process::exit(2);
             }
         }
         Commands::Route {
             release,
             db,
+            home,
             live_stage_c,
             stage_c_endpoint,
             stage_c_timeout_ms,
         } => {
-            let rel_path = release.unwrap_or_else(default_release_dir);
-            let db_path = db.unwrap_or_else(default_db_path);
+            let home_dir = home.unwrap_or_else(default_home_dir);
+            let rel_path = release.unwrap_or_else(|| default_release_dir_for_home(&home_dir));
+            let db_path = db.unwrap_or_else(|| default_db_path_for_home(&home_dir));
             let mut buf = String::new();
             io::stdin()
                 .read_to_string(&mut buf)
@@ -212,18 +272,20 @@ fn main() -> Result<()> {
             event,
             release,
             db,
+            home,
             profile,
             live_stage_c,
             stage_c_endpoint,
             stage_c_timeout_ms,
             extra_dirs,
         } => {
-            let rel_path = release.unwrap_or_else(default_release_dir);
-            let db_path = db.unwrap_or_else(default_db_path);
+            let home_dir = home.unwrap_or_else(default_home_dir);
+            let rel_path = release.unwrap_or_else(|| default_release_dir_for_home(&home_dir));
+            let db_path = db.unwrap_or_else(|| default_db_path_for_home(&home_dir));
             let mut buf = String::new();
-            io::stdin()
-                .read_to_string(&mut buf)
-                .context("reading hook event JSON from stdin")?;
+            if io::stdin().read_to_string(&mut buf).is_err() {
+                return Ok(());
+            }
             let opts = HookOptions {
                 profile,
                 live_stage_c,
@@ -232,7 +294,9 @@ fn main() -> Result<()> {
                 extra_dirs,
             };
             let out = handle_hook(&harness, &event, &buf, &rel_path, &db_path, &opts)?;
-            println!("{}", serde_json::to_string(&out)?);
+            if !out.is_null() && out != json!({}) {
+                println!("{}", serde_json::to_string(&out)?);
+            }
         }
         Commands::Sync {
             release,
@@ -242,33 +306,83 @@ fn main() -> Result<()> {
             dry_run,
             apply,
             targets,
+            trust_codex_hooks,
+            extra_dirs,
         } => {
-            let rel_path = release.unwrap_or_else(default_release_dir);
-            let db_path = db.unwrap_or_else(default_db_path);
             let home_dir = home.unwrap_or_else(default_home_dir);
+            let rel_path = release.unwrap_or_else(|| default_release_dir_for_home(&home_dir));
+            let db_path = db.unwrap_or_else(|| default_db_path_for_home(&home_dir));
+            let binary = binary.unwrap_or_else(|| {
+                home_dir
+                    .join(".raven")
+                    .join("skillpack")
+                    .join("bin")
+                    .join(if cfg!(windows) {
+                        "raven-skillpack.exe"
+                    } else {
+                        "raven-skillpack"
+                    })
+                    .to_string_lossy()
+                    .into()
+            });
             let do_apply = apply && !dry_run;
-            let report = run_sync(&rel_path, &home_dir, &db_path, &binary, &targets, do_apply)?;
+            let report = run_sync_with_options(
+                &rel_path,
+                &home_dir,
+                &db_path,
+                &binary,
+                &targets,
+                do_apply,
+                trust_codex_hooks,
+                &extra_dirs,
+            )?;
             println!("{}", serde_json::to_string_pretty(&report)?);
+        }
+        Commands::Reindex {
+            db,
+            home,
+            workspace,
+            runtime,
+            extra_dirs,
+        } => {
+            let home_dir = home.unwrap_or_else(default_home_dir);
+            let db_path = db.unwrap_or_else(|| default_db_path_for_home(&home_dir));
+            let roots = raven_skillpack::catalog::default_roots(
+                &home_dir,
+                &workspace.unwrap_or(std::env::current_dir()?),
+                &runtime,
+                &extra_dirs,
+            );
+            let report = raven_skillpack::catalog::reindex(&db_path, &roots)?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        }
+        Commands::DeployBin { source, dest } => {
+            raven_skillpack::install::deploy_binary(&source, &dest)?;
+            println!("{}", json!({"status":"deployed","destination":dest}));
         }
         Commands::Compact {
             db,
+            home,
             runtime,
             session_id,
         } => {
-            let db_path = db.unwrap_or_else(default_db_path);
+            let home_dir = home.unwrap_or_else(default_home_dir);
+            let db_path = db.unwrap_or_else(|| default_db_path_for_home(&home_dir));
             let mut ledger = Ledger::open(&db_path)?;
             let out = ledger.compact(&runtime, &session_id)?;
             println!("{}", serde_json::to_string_pretty(&out)?);
         }
         Commands::MarkRefRead {
             db,
+            home,
             runtime,
             session_id,
             skill_id,
             ref_path,
             pack_digest,
         } => {
-            let db_path = db.unwrap_or_else(default_db_path);
+            let home_dir = home.unwrap_or_else(default_home_dir);
+            let db_path = db.unwrap_or_else(|| default_db_path_for_home(&home_dir));
             let mut ledger = Ledger::open(&db_path)?;
             let refs = ledger.mark_ref_read(
                 &runtime,
@@ -282,14 +396,17 @@ fn main() -> Result<()> {
         Commands::CheckToolGate {
             release,
             db,
+            home,
             runtime,
             session_id,
             tool_class,
         } => {
-            let rel_path = release.unwrap_or_else(default_release_dir);
-            let db_path = db.unwrap_or_else(default_db_path);
+            let home_dir = home.unwrap_or_else(default_home_dir);
+            let rel_path = release.unwrap_or_else(|| default_release_dir_for_home(&home_dir));
+            let db_path = db.unwrap_or_else(|| default_db_path_for_home(&home_dir));
             let rel = load_release_manifest(&rel_path)?;
             let ledger = Ledger::open(&db_path)?;
+            let residency = ledger.list_residency(&runtime, &session_id)?;
             let req_skills: Vec<String> = rel
                 .skills
                 .iter()
@@ -298,7 +415,18 @@ fn main() -> Result<()> {
                         .iter()
                         .any(|g| g.eq_ignore_ascii_case(&tool_class))
                 })
-                .map(|s| s.id.clone())
+                .map(|s| {
+                    residency
+                        .iter()
+                        .find(|r| {
+                            r.pack_digest == rel.pack_digest
+                                && r.content_digest == s.sha256
+                                && (r.skill_id == s.id
+                                    || r.skill_id.ends_with(&format!("/{}", s.id)))
+                        })
+                        .map(|r| r.skill_id.clone())
+                        .unwrap_or_else(|| s.id.clone())
+                })
                 .collect();
             let res = ledger.check_tool_gate_scoped(
                 &runtime,

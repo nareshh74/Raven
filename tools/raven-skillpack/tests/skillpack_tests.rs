@@ -381,6 +381,7 @@ fn build_fixture_release(root: &Path) -> (std::path::PathBuf, std::path::PathBuf
     let report = build_release(&mpath, &releases).unwrap();
     let rel_dir = std::path::PathBuf::from(report.release_dir);
     let db_path = root.join("ledger.sqlite3");
+    Ledger::open(&db_path).unwrap();
     (rel_dir, db_path)
 }
 
@@ -725,7 +726,17 @@ fn test_five_harness_hook_contracts() {
         &opts,
     )
     .unwrap();
-    assert!(hermes_compact["context"]
+    assert_eq!(hermes_compact, json!({}));
+    let restored = handle_hook(
+        "hermes",
+        "pre_llm_call",
+        &json!({"session_id":"s-hermes","extra":{"user_message":""}}).to_string(),
+        &rel_dir,
+        &db_path,
+        &opts,
+    )
+    .unwrap();
+    assert!(restored["context"]
         .as_str()
         .unwrap()
         .contains("<raven-restored-skills"));
@@ -753,7 +764,11 @@ fn test_sync_dry_run_and_idempotent_temp_home_apply() {
     // Apply writes marker-bounded blocks and hook configs atomically
     let applied = run_sync(&rel_dir, &fake_home, &db_path, "raven-skillpack", &[], true).unwrap();
     assert!(!applied.dry_run);
-    assert!(applied.actions.iter().all(|a| a.applied && a.status == "updated"));
+    assert!(applied
+        .actions
+        .iter()
+        .filter(|a| a.kind != "trust")
+        .all(|a| a.applied && a.status == "updated"));
 
     let md_after = fs::read_to_string(&claude_md).unwrap();
     assert!(md_after.contains("# User Custom Rules"));
@@ -769,7 +784,7 @@ fn test_sync_dry_run_and_idempotent_temp_home_apply() {
     assert!(second
         .actions
         .iter()
-        .all(|a| !a.applied && a.status == "unchanged"));
+        .all(|a| !a.applied && (a.status == "unchanged" || a.kind == "trust")));
 }
 
 #[test]
@@ -1182,5 +1197,944 @@ fn test_sync_preserves_third_party_hooks_sharing_hook_event_args() {
     assert!(second
         .actions
         .iter()
-        .all(|a| !a.applied && a.status == "unchanged"));
+        .all(|a| !a.applied && (a.status == "unchanged" || a.kind == "trust")));
 }
+#[test]
+fn test_track_b_fts_schema_and_fail_open() {
+    let tmp = tempdir().unwrap();
+    let db = tmp.path().join("state.sqlite3");
+    Ledger::open(&db).unwrap();
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    conn.execute_batch("CREATE VIRTUAL TABLE fts_probe USING fts5(body);")
+        .unwrap();
+    for table in [
+        "skill_catalog",
+        "skill_catalog_fts",
+        "catalog_roots",
+        "skill_telemetry",
+    ] {
+        conn.prepare(&format!("SELECT * FROM {table}")).unwrap();
+    }
+    let out = handle_hook(
+        "copilot",
+        "postToolUse",
+        "{}",
+        tmp.path(),
+        &db,
+        &HookOptions::default(),
+    )
+    .unwrap();
+    assert!(out.is_null() || out == json!({}));
+}
+
+#[test]
+fn test_track_b_sync_registers_verified_read_observers() {
+    let tmp = tempdir().unwrap();
+    let (release, db) = build_fixture_release(tmp.path());
+    let home = tmp.path().join("home");
+    run_sync(&release, &home, &db, "raven-skillpack", &[], true).unwrap();
+    for (path, events) in [
+        (home.join(".codex/hooks.json"), vec!["PostToolUse"]),
+        (home.join(".claude/settings.json"), vec!["PostToolUse"]),
+        (
+            home.join(".dsh/raven-skillpack-hooks.json"),
+            vec!["PostToolUse"],
+        ),
+        (
+            home.join(".copilot/hooks/raven-skillpack.json"),
+            vec!["postToolUse", "preCompact"],
+        ),
+    ] {
+        let value: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+        for event in events {
+            assert!(value["hooks"][event].is_array(), "missing {event}");
+        }
+    }
+    let hermes = fs::read_to_string(home.join(".hermes/config.yaml")).unwrap();
+    assert!(hermes.contains("post_tool_call:"));
+    assert!(hermes.contains("post_compaction:"));
+}
+
+#[test]
+fn test_track_b_catalog_incremental_scope_dedup_and_collisions() {
+    use raven_skillpack::catalog::{default_roots, reindex, search};
+    let tmp = tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let workspace = tmp.path().join("work");
+    let a = home.join(".agents/skills/novel");
+    let b = home.join(".copilot/skills/novel");
+    for path in [&a, &b] {
+        fs::create_dir_all(path).unwrap();
+        fs::write(path.join("SKILL.md"), "---\nname: novel\ndescription: quasar calibration\n---\n# Calibrate\nMeasure quasar flux.").unwrap();
+    }
+    let db = tmp.path().join("catalog.db");
+    let roots = default_roots(&home, &workspace, "copilot", &[]);
+    assert_eq!(reindex(&db, &roots).unwrap().indexed, 2);
+    assert_eq!(reindex(&db, &roots).unwrap().unchanged, 2);
+    let found = search(&db, &roots, "quasar").unwrap();
+    assert_eq!(found.len(), 1);
+    assert!(found[0].skill_md_path.contains(".copilot"));
+    fs::write(
+        b.join("SKILL.md"),
+        "---\nname: novel\ndescription: quasar spectroscopy\n---\nDifferent content.",
+    )
+    .unwrap();
+    reindex(&db, &roots).unwrap();
+    let found = search(&db, &roots, "quasar").unwrap();
+    assert_eq!(found.len(), 2);
+    assert!(found.iter().all(|s| s.id.contains("/novel")));
+    let other = default_roots(&tmp.path().join("other"), &workspace, "copilot", &[]);
+    assert!(search(&db, &other, "quasar").unwrap().is_empty());
+}
+
+#[test]
+fn test_track_b_post_success_only_marks_canonical_reads() {
+    let tmp = tempdir().unwrap();
+    let (release, db) = build_fixture_release(tmp.path());
+    Ledger::open(&db).unwrap();
+    let skill = tmp.path().join("coding/worktrunk/SKILL.md");
+    let opts = HookOptions::default();
+    let mut payload = json!({"sessionId":"read", "toolName":"view",
+        "toolArgs":serde_json::to_string(&json!({"path":skill})).unwrap(),
+        "toolResult":{"resultType":"failure","textResultForLlm":"error"}});
+    for event in ["preToolUse", "postToolUse"] {
+        handle_hook("copilot", event, &payload.to_string(), &release, &db, &opts).unwrap();
+        assert!(Ledger::open(&db)
+            .unwrap()
+            .list_residency("copilot", "read")
+            .unwrap()
+            .is_empty());
+    }
+    payload["toolResult"]["resultType"] = json!("success");
+    assert!(raven_skillpack::read_tracking::succeeded(
+        "copilot",
+        "postToolUse",
+        &payload
+    ));
+    let manifest = raven_skillpack::router::load_release_manifest(&release).unwrap();
+    handle_hook(
+        "copilot",
+        "postToolUse",
+        &payload.to_string(),
+        &release,
+        &db,
+        &opts,
+    )
+    .unwrap();
+    let rows = Ledger::open(&db)
+        .unwrap()
+        .list_residency("copilot", "read")
+        .unwrap();
+    assert_eq!(
+        rows.len(),
+        1,
+        "path={skill:?}, sources={:?}",
+        manifest
+            .skills
+            .iter()
+            .map(|s| &s.source_dir)
+            .collect::<Vec<_>>()
+    );
+    assert!(rows[0].refs_read.contains(&"SKILL.md".to_string()));
+}
+
+#[test]
+fn test_track_b_fts_prompt_hook_cache_and_turn_disambiguation() {
+    use raven_skillpack::catalog::{default_roots, reindex};
+    let tmp = tempdir().unwrap();
+    let (release, db) = build_fixture_release(tmp.path());
+    let extra = tmp.path().join("extra");
+    fs::create_dir_all(extra.join("quasar-calibrator")).unwrap();
+    fs::write(extra.join("quasar-calibrator/SKILL.md"),
+        "---\nname: quasar-calibrator\ndescription: quasar spectroscopy calibration\n---\n# Calibrate\nMeasure quasar flux.").unwrap();
+    let dirs = vec![extra.to_string_lossy().to_string()];
+    reindex(
+        &db,
+        &default_roots(&tmp.path().join("home"), tmp.path(), "copilot", &dirs),
+    )
+    .unwrap();
+    let opts = HookOptions {
+        extra_dirs: dirs,
+        ..HookOptions::default()
+    };
+    let mut payload = json!({"sessionId":"fts","timestamp":1793750400000_u64,
+        "cwd":tmp.path(),"prompt":"Use $quasar-calibrator for this quasar calibration"});
+    let first = handle_hook(
+        "copilot",
+        "userPromptSubmitted",
+        &payload.to_string(),
+        &release,
+        &db,
+        &opts,
+    )
+    .unwrap();
+    assert!(first["additionalContext"]
+        .as_str()
+        .unwrap()
+        .contains("quasar-calibrator"));
+    let retry = handle_hook(
+        "copilot",
+        "userPromptSubmitted",
+        &payload.to_string(),
+        &release,
+        &db,
+        &opts,
+    )
+    .unwrap();
+    assert_eq!(first, retry);
+    payload["timestamp"] = json!(1793750401000_u64);
+    handle_hook(
+        "copilot",
+        "userPromptSubmitted",
+        &payload.to_string(),
+        &release,
+        &db,
+        &opts,
+    )
+    .unwrap();
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    let turns: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM turn_route_cache WHERE session_id='fts'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(turns, 2);
+    let hits: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM skill_telemetry WHERE decision='cache_hit'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(hits, 1);
+}
+
+#[test]
+fn test_track_b_all_harnesses_verify_manual_and_reference_reads() {
+    let tmp = tempdir().unwrap();
+    let (release, db) = build_fixture_release(tmp.path());
+    for (runtime, event, result) in [
+        (
+            "claude",
+            "PostToolUse",
+            json!({"tool_response":{"file":{"content":"read"}}}),
+        ),
+        (
+            "codex",
+            "PostToolUse",
+            json!({"tool_response":{"exit_code":0}}),
+        ),
+        (
+            "dsh",
+            "PostToolUse",
+            json!({"tool_response":{"success":true}}),
+        ),
+        (
+            "copilot",
+            "postToolUse",
+            json!({"toolResult":{"resultType":"success"}}),
+        ),
+        (
+            "hermes",
+            "post_tool_call",
+            json!({"extra":{"status":"ok","result":"{\"exit_code\":0}"}}),
+        ),
+    ] {
+        for path in [
+            tmp.path().join("coding/ship/SKILL.md"),
+            tmp.path().join("coding/ship/references/pr-checklist.md"),
+        ] {
+            let mut payload =
+                json!({"session_id":runtime,"tool_name":"Read","tool_input":{"file_path":path}});
+            payload
+                .as_object_mut()
+                .unwrap()
+                .extend(result.as_object().unwrap().clone());
+            handle_hook(
+                runtime,
+                event,
+                &payload.to_string(),
+                &release,
+                &db,
+                &HookOptions::default(),
+            )
+            .unwrap();
+        }
+        let rows = Ledger::open(&db)
+            .unwrap()
+            .list_residency(runtime, runtime)
+            .unwrap();
+        assert_eq!(rows.len(), 1, "{runtime}");
+        assert!(
+            rows[0].refs_read.contains(&"SKILL.md".to_string()),
+            "{runtime}"
+        );
+        assert!(
+            rows[0]
+                .refs_read
+                .contains(&"references/pr-checklist.md".to_string()),
+            "{runtime}"
+        );
+    }
+}
+
+#[test]
+fn test_track_b_eight_readers_during_reindex_and_locked_cli_fail_open() {
+    use raven_skillpack::catalog::{default_roots, reindex};
+    use std::sync::{Arc, Barrier};
+    let tmp = tempdir().unwrap();
+    let (release, db) = build_fixture_release(tmp.path());
+    let extra = tmp.path().join("extra");
+    fs::create_dir_all(extra.join("burst")).unwrap();
+    fs::write(
+        extra.join("burst/SKILL.md"),
+        "---\ndescription: burst indexing\n---\n# Burst",
+    )
+    .unwrap();
+    let dirs = vec![extra.to_string_lossy().to_string()];
+    let roots = default_roots(&tmp.path().join("home"), tmp.path(), "copilot", &dirs);
+    reindex(&db, &roots).unwrap();
+    let barrier = Arc::new(Barrier::new(9));
+    std::thread::scope(|scope| {
+        let mut readers = Vec::new();
+        for n in 0..8 {
+            let barrier = barrier.clone();
+            let db = &db;
+            let release = &release;
+            let roots = &roots;
+            readers.push(scope.spawn(move || {
+                barrier.wait();
+                for i in 0..4 {
+                    let _ = raven_skillpack::catalog::search(db,roots,"burst").unwrap();
+                    let output = handle_hook("copilot","userPromptSubmitted",
+                        &json!({"sessionId":format!("burst-{n}"),"timestamp":i,"prompt":"Use $burst"}).to_string(),
+                        release,db,&HookOptions::default());
+                    assert!(output.is_ok());
+                }
+            }));
+        }
+        barrier.wait();
+        for i in 0..4 {
+            fs::write(
+                extra.join("burst/SKILL.md"),
+                format!("---\ndescription: burst indexing {i}\n---\n# Burst"),
+            )
+            .unwrap();
+            reindex(&db, &roots).unwrap();
+        }
+        for reader in readers {
+            reader.join().unwrap();
+        }
+    });
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    conn.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_raven-skillpack"))
+        .args(["hook", "copilot", "userPromptSubmitted", "--release"])
+        .arg(&release)
+        .arg("--db")
+        .arg(&db)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    use std::io::Write;
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(br#"{"sessionId":"locked","prompt":"Use $worktrunk"}"#)
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    assert!(
+        output.stdout.is_empty(),
+        "{:?}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert!(output.stderr.is_empty());
+    conn.execute_batch("ROLLBACK").unwrap();
+}
+
+#[test]
+fn test_track_b_hermes_new_session_compaction_restores_next_call() {
+    let tmp = tempdir().unwrap();
+    let (release, db) = build_fixture_release(tmp.path());
+    let opts = HookOptions::default();
+    handle_hook(
+        "hermes",
+        "pre_llm_call",
+        &json!({"session_id":"old",
+        "extra":{"turn_id":"t","user_message":"Use $worktrunk"}})
+        .to_string(),
+        &release,
+        &db,
+        &opts,
+    )
+    .unwrap();
+    let observed = handle_hook(
+        "hermes",
+        "post_compaction",
+        &json!({"session_id":"new",
+        "extra":{"old_session_id":"old"}})
+        .to_string(),
+        &release,
+        &db,
+        &opts,
+    )
+    .unwrap();
+    assert_eq!(observed, json!({}));
+    let restored = handle_hook(
+        "hermes",
+        "pre_llm_call",
+        &json!({"session_id":"new",
+        "extra":{"turn_id":"t2","user_message":""}})
+        .to_string(),
+        &release,
+        &db,
+        &opts,
+    )
+    .unwrap();
+    assert!(restored["context"].as_str().unwrap().contains("worktrunk"));
+}
+
+#[test]
+fn test_track_b_owned_sync_trust_release_upgrade_and_doctor() {
+    use raven_skillpack::sync::run_sync_with_options;
+    let tmp = tempdir().unwrap();
+    let (release, db) = build_fixture_release(tmp.path());
+    let home = tmp.path().join("home");
+    fs::create_dir_all(home.join(".codex")).unwrap();
+    fs::create_dir_all(home.join(".agents/skills/diagnose")).unwrap();
+    fs::write(
+        home.join(".agents/skills/diagnose/SKILL.md"),
+        "# Diagnose\nInspect errors.",
+    )
+    .unwrap();
+    let codex_config = "# preserve\n[features]\nhooks = true\n\n[hooks.state.'everos:pre_tool_use:0:0']\ntrusted_hash = 'modified' # keep\n\n[hooks.state.'everos:post_tool_use:0:0']\ntrusted_hash = 'modified'\n";
+    fs::write(home.join(".codex/config.toml"), codex_config).unwrap();
+    fs::create_dir_all(home.join(".hermes")).unwrap();
+    let everos = "    - command: 'python everos.py'\n      timeout: 7 # keep\n";
+    fs::write(
+        home.join(".hermes/config.yaml"),
+        format!("# preserve\nhooks_auto_accept: true\nhooks:\n  pre_llm_call:\n{everos}"),
+    )
+    .unwrap();
+    raven_skillpack::sync::run_sync_with_options(
+        &release,
+        &home,
+        &db,
+        "raven-skillpack",
+        &[],
+        true,
+        false,
+        &[],
+    )
+    .unwrap();
+    assert_eq!(
+        fs::read_to_string(home.join(".codex/config.toml")).unwrap(),
+        codex_config
+    );
+    raven_skillpack::sync::run_sync_with_options(
+        &release,
+        &home,
+        &db,
+        "raven-skillpack",
+        &[],
+        true,
+        true,
+        &[],
+    )
+    .unwrap();
+    let trusted = fs::read_to_string(home.join(".codex/config.toml")).unwrap();
+    assert!(trusted.starts_with(codex_config));
+    assert!(fs::read_to_string(home.join(".hermes/config.yaml"))
+        .unwrap()
+        .contains(everos));
+    let health = raven_skillpack::install::installation_health(&home, &db, &release).unwrap();
+    assert_eq!(health["ok"], true, "{health}");
+    let old_hooks = fs::read_to_string(home.join(".codex/hooks.json")).unwrap();
+    fs::write(
+        tmp.path().join("coding/worktrunk/SKILL.md"),
+        "---\nname: worktrunk\ndescription: Updated worktree guidance\n---\n# Worktrunk\nUse wt.",
+    )
+    .unwrap();
+    let manifest =
+        build_manifest_from_dirs(&tmp.path().join("univ"), &tmp.path().join("coding")).unwrap();
+    let mpath = tmp.path().join("updated.json");
+    fs::write(&mpath, serde_json::to_string(&manifest).unwrap()).unwrap();
+    let next = build_release(&mpath, &tmp.path().join("releases")).unwrap();
+    let report = run_sync_with_options(
+        Path::new(&next.release_dir),
+        &home,
+        &db,
+        "raven-skillpack",
+        &[],
+        true,
+        false,
+        &[],
+    )
+    .unwrap();
+    assert_eq!(
+        fs::read_to_string(home.join(".codex/hooks.json")).unwrap(),
+        old_hooks
+    );
+    assert_eq!(
+        fs::read_to_string(home.join(".codex/config.toml")).unwrap(),
+        trusted
+    );
+    assert!(report
+        .actions
+        .iter()
+        .any(|a| a.target == "codex-trust" && a.status == "trusted"));
+    let dry = run_sync_with_options(
+        Path::new(&next.release_dir),
+        &home,
+        &db,
+        "raven-skillpack",
+        &[],
+        false,
+        false,
+        &[],
+    )
+    .unwrap();
+    assert!(dry
+        .actions
+        .iter()
+        .all(|a| a.status == "unchanged" || a.status == "trusted"));
+    let ownership: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(tmp.path().join("install_manifest.json")).unwrap(),
+    )
+    .unwrap();
+    assert!(ownership
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|e| e["harness"] == "hermes"));
+    let hooks = home.join(".codex/hooks.json");
+    let altered = fs::read_to_string(&hooks)
+        .unwrap()
+        .replacen("\"timeout\":5", "\"timeout\":9", 1)
+        .replacen("\"timeout\": 5", "\"timeout\": 9", 1);
+    fs::write(&hooks, altered).unwrap();
+    assert!(run_sync_with_options(
+        Path::new(&next.release_dir),
+        &home,
+        &db,
+        "raven-skillpack",
+        &[],
+        true,
+        false,
+        &[]
+    )
+    .is_err());
+}
+
+#[test]
+fn test_track_b_safe_deploy_binary_and_unavailable_catalog_root() {
+    let tmp = tempdir().unwrap();
+    let source = tmp.path().join("source.exe");
+    let dest = tmp.path().join("bin/raven-skillpack.exe");
+    fs::write(&source, b"first").unwrap();
+    raven_skillpack::install::deploy_binary(&source, &dest).unwrap();
+    fs::write(&source, b"second").unwrap();
+    raven_skillpack::install::deploy_binary(&source, &dest).unwrap();
+    assert_eq!(fs::read(&dest).unwrap(), b"second");
+    assert!(raven_skillpack::install::deploy_binary(&dest, &dest).is_err());
+    use raven_skillpack::catalog::{default_roots, reindex};
+    let root = tmp.path().join("explicit");
+    fs::create_dir_all(root.join("retained")).unwrap();
+    fs::write(root.join("retained/SKILL.md"), "# Retained").unwrap();
+    let roots = default_roots(
+        tmp.path(),
+        tmp.path(),
+        "claude",
+        &[root.to_string_lossy().to_string()],
+    );
+    let db = tmp.path().join("state.db");
+    reindex(&db, &roots).unwrap();
+    fs::rename(&root, tmp.path().join("offline")).unwrap();
+    assert!(!reindex(&db, &roots).unwrap().unavailable_roots.is_empty());
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    assert_eq!(
+        conn.query_row::<i64, _, _>("SELECT count(*) FROM skill_catalog", [], |r| r.get(0))
+            .unwrap(),
+        1
+    );
+}
+
+#[test]
+fn test_track_b_catalog_and_verified_reads_reject_link_escapes() {
+    let tmp = tempdir().unwrap();
+    let (release, db) = build_fixture_release(tmp.path());
+    let approved = tmp.path().join("approved");
+    let outside = tmp.path().join("unapproved");
+    fs::create_dir_all(approved.join("safe/references")).unwrap();
+    fs::create_dir_all(&outside).unwrap();
+    fs::write(approved.join("safe/SKILL.md"), "# Safe\nSafe instructions.").unwrap();
+    fs::write(outside.join("SKILL.md"), "# Escape\nOutside instructions.").unwrap();
+    fs::write(outside.join("private.md"), "Do not record an outside read.").unwrap();
+    fn link(target: &Path, path: &Path) {
+        #[cfg(windows)]
+        {
+            let output = std::process::Command::new("cmd.exe")
+                .args(["/D", "/C", "mklink", "/J"])
+                .arg(path.to_string_lossy().replace('/', "\\"))
+                .arg(target.to_string_lossy().replace('/', "\\"))
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(target, path).unwrap();
+    }
+    link(&outside, &approved.join("escape"));
+    link(&outside, &approved.join("safe/references/escape"));
+    let dirs = vec![approved.to_string_lossy().to_string()];
+    let roots = raven_skillpack::catalog::default_roots(
+        &tmp.path().join("home"),
+        tmp.path(),
+        "copilot",
+        &dirs,
+    );
+    let report = raven_skillpack::catalog::reindex(&db, &roots).unwrap();
+    assert_eq!(report.indexed, 1);
+    assert!(raven_skillpack::catalog::search(&db, &roots, "Escape")
+        .unwrap()
+        .is_empty());
+    let opts = HookOptions {
+        extra_dirs: dirs,
+        ..HookOptions::default()
+    };
+    for path in [
+        approved.join("escape/SKILL.md"),
+        approved.join("safe/references/escape/private.md"),
+    ] {
+        let payload = json!({"sessionId":"escape","cwd":tmp.path(),"toolName":"view",
+            "toolArgs":{"path":path},"toolResult":{"resultType":"success"}});
+        handle_hook(
+            "copilot",
+            "postToolUse",
+            &payload.to_string(),
+            &release,
+            &db,
+            &opts,
+        )
+        .unwrap();
+    }
+    assert!(Ledger::open(&db)
+        .unwrap()
+        .list_residency("copilot", "escape")
+        .unwrap()
+        .is_empty());
+}
+#[test]
+fn test_review_unavailable_preferred_copy_keeps_available_duplicate() {
+    let tmp = tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let preferred = home.join(".copilot/skills/duplicate");
+    let fallback = home.join(".agents/skills/duplicate");
+    for path in [&preferred,&fallback] {
+        fs::create_dir_all(path).unwrap();
+        fs::write(path.join("SKILL.md"),"# Duplicate\nQuasar calibration.").unwrap();
+    }
+    let db = tmp.path().join("state.db");
+    let roots = raven_skillpack::catalog::default_roots(&home,tmp.path(),"copilot",&[]);
+    raven_skillpack::catalog::reindex(&db,&roots).unwrap();
+    fs::remove_file(preferred.join("SKILL.md")).unwrap();
+    let skills = raven_skillpack::catalog::search(&db,&roots,"Quasar").unwrap();
+    assert_eq!(skills.len(),1);
+    assert!(skills[0].skill_md_path.contains(".agents"));
+}
+
+#[test]
+fn test_review_commented_hermes_header_remains_owned() {
+    let tmp = tempdir().unwrap();
+    let (release,db) = build_fixture_release(tmp.path());
+    let home = tmp.path().join("home");
+    fs::create_dir_all(home.join(".hermes")).unwrap();
+    let yaml = home.join(".hermes/config.yaml");
+    fs::write(&yaml,"hooks: # user hooks\n  pre_llm_call:\n    - command: python-everos\n").unwrap();
+    run_sync(&release,&home,&db,"raven-skillpack",&["hermes".into()],true).unwrap();
+    let manifest:serde_json::Value = serde_json::from_str(&fs::read_to_string(tmp.path().join("install_manifest.json")).unwrap()).unwrap();
+    assert_eq!(manifest.as_array().unwrap().iter().filter(|e|e["harness"] == "hermes").count(),4);
+    let edited = fs::read_to_string(&yaml).unwrap().replacen("timeout: 5","timeout: 9",1);
+    fs::write(&yaml,edited).unwrap();
+    assert!(run_sync(&release,&home,&db,"raven-skillpack",&["hermes".into()],true).is_err());
+}
+
+#[test]
+fn test_review_custom_home_isolates_cli_default_database() {
+    for subcommand in ["reindex","sync"] {
+        let tmp = tempdir().unwrap();
+        let (release,_db) = build_fixture_release(tmp.path());
+        let home = tmp.path().join("home");
+        let sentinel = tmp.path().join("not-selected-home");
+        fs::create_dir_all(home.join(".agents/skills/local")).unwrap();
+        fs::write(home.join(".agents/skills/local/SKILL.md"),"# Local").unwrap();
+        let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_raven-skillpack"));
+        command.arg(subcommand).arg("--home").arg(&home)
+            .env("USERPROFILE",&sentinel).env("HOME",&sentinel);
+        if subcommand == "sync" {
+            command.arg("--release").arg(&release).args(["--targets","copilot","--apply"]);
+        } else {
+            command.arg("--workspace").arg(tmp.path());
+        }
+        let result = command.output().unwrap();
+        assert!(result.status.success(),"{}",String::from_utf8_lossy(&result.stderr));
+        assert!(home.join(".raven/skillpack/state.sqlite3").exists(),"{subcommand}");
+        assert!(!sentinel.join(".raven").exists(),"{subcommand}");
+    }
+}
+
+#[test]
+fn test_review_collision_reads_and_gates_use_routed_identity() {
+    let tmp = tempdir().unwrap();
+    let (release,db) = build_fixture_release(tmp.path());
+    let extras = tmp.path().join("extra");
+    fs::create_dir_all(extras.join("ship")).unwrap();
+    fs::write(extras.join("ship/SKILL.md"),"---\nname: ship\ndescription: Ocean ship navigation\n---\n# Ship\nNavigate oceans.").unwrap();
+    let dirs = vec![extras.to_string_lossy().to_string()];
+    let roots = raven_skillpack::catalog::default_roots(tmp.path(),tmp.path(),"copilot",&dirs);
+    raven_skillpack::catalog::reindex(&db,&roots).unwrap();
+    let opts = HookOptions { extra_dirs:dirs,..HookOptions::default() };
+    handle_hook("copilot","userPromptSubmitted",&json!({"sessionId":"collision","cwd":tmp.path(),
+        "prompt":"Ship changes via fork PR and open a fork PR"}).to_string(),&release,&db,&opts).unwrap();
+    let manifest = raven_skillpack::router::load_release_manifest(&release).unwrap();
+    let digest = &manifest.skills.iter().find(|s|s.id == "ship").unwrap().sha256;
+    let before = Ledger::open(&db).unwrap().list_residency("copilot","collision").unwrap();
+    let selected_id = before.iter().find(|s|&s.content_digest == digest).unwrap().skill_id.clone();
+    for path in [tmp.path().join("coding/ship/SKILL.md"),tmp.path().join("coding/ship/references/pr-checklist.md")] {
+        handle_hook("copilot","postToolUse",&json!({"sessionId":"collision","cwd":tmp.path(),
+            "toolName":"view","toolArgs":{"path":path},"toolResult":{"resultType":"success"}}).to_string(),
+            &release,&db,&opts).unwrap();
+    }
+    let after = Ledger::open(&db).unwrap().list_residency("copilot","collision").unwrap();
+    let row = after.iter().find(|s|s.skill_id == selected_id).unwrap();
+    assert!(row.refs_read.contains(&"SKILL.md".into()));
+    assert!(row.refs_read.contains(&"references/pr-checklist.md".into()));
+    assert!(!after.iter().any(|s|s.skill_id == "ship"));
+    let gate = handle_hook("copilot","preToolUse",&json!({"sessionId":"collision","cwd":tmp.path(),
+        "toolName":"bash","toolArgs":{"command":"git push origin feature"}}).to_string(),&release,&db,&opts).unwrap();
+    assert_ne!(gate["permissionDecision"],"deny");
+}
+
+#[test]
+fn test_home_flag_isolates_default_db_across_all_subcommands() {
+    let tmp = tempdir().unwrap();
+    let (release, _db) = build_fixture_release(tmp.path());
+    let home = tmp.path().join("custom-home");
+    let sentinel = tmp.path().join("sentinel-home");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&sentinel).unwrap();
+
+    let run_cli = |args: &[&str], stdin_data: Option<&str>| {
+        let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_raven-skillpack"));
+        cmd.args(args)
+            .env("USERPROFILE", &sentinel)
+            .env("HOME", &sentinel)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        if stdin_data.is_some() {
+            cmd.stdin(std::process::Stdio::piped());
+        }
+        let mut child = cmd.spawn().unwrap();
+        if let Some(data) = stdin_data {
+            use std::io::Write;
+            child.stdin.as_mut().unwrap().write_all(data.as_bytes()).unwrap();
+        }
+        let out = child.wait_with_output().unwrap();
+        assert!(
+            out.status.success(),
+            "args={args:?} stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+
+    let home_s = home.to_string_lossy().to_string();
+    let rel_s = release.to_string_lossy().to_string();
+    let route_req = json!({
+        "runtime": "claude",
+        "session_id": "s1",
+        "turn_id": "t1",
+        "prompt": "ship PR",
+        "profile": "coding"
+    })
+    .to_string();
+    run_cli(&["route", "--home", &home_s, "--release", &rel_s], Some(&route_req));
+    run_cli(&["hook", "claude", "UserPromptSubmit", "--home", &home_s, "--release", &rel_s], Some(r#"{"session_id":"s1","prompt":"hello"}"#));
+    run_cli(&["compact", "--home", &home_s, "--runtime", "claude", "--session-id", "s1"], None);
+    run_cli(&["mark-ref-read", "--home", &home_s, "--runtime", "claude", "--session-id", "s1", "--skill-id", "ship", "--ref-path", "SKILL.md"], None);
+    run_cli(&["check-tool-gate", "--home", &home_s, "--release", &rel_s, "--runtime", "claude", "--session-id", "s1", "--tool-class", "git_push"], None);
+
+    assert!(home.join(".raven").join("skillpack").join("state.sqlite3").exists());
+    assert!(!sentinel.join(".raven").exists());
+}
+
+#[test]
+fn test_deterministic_turn_id_distinct_prompts_and_stable_retry() {
+    let tmp = tempdir().unwrap();
+    let (release, db) = build_fixture_release(tmp.path());
+    let req1 = RouteRequest {
+        runtime: "claude".into(),
+        session_id: "det-sess".into(),
+        turn_id: String::new(),
+        prompt: "Ship changes via fork PR".into(),
+        profile: "coding".into(),
+        pack_digest: String::new(),
+        context_epoch: 0,
+        origin: "USER".into(),
+        explicit_ids: Vec::new(),
+        extra_catalog_dirs: Vec::new(),
+        confidence_threshold: None,
+    };
+    let req2 = RouteRequest {
+        prompt: "Draw architecture diagram for auth service".into(),
+        ..req1.clone()
+    };
+    let r1_first = route_turn(&release, &db, &req1, false, None, None).unwrap();
+    let r2 = route_turn(&release, &db, &req2, false, None, None).unwrap();
+    let r1_retry = route_turn(&release, &db, &req1, false, None, None).unwrap();
+    let ids = |r: &raven_skillpack::types::RouteResponse| -> Vec<String> {
+        r.selected_skills.iter().map(|s| s.id.clone()).collect()
+    };
+    assert_eq!(ids(&r1_first), ids(&r1_retry));
+    assert_ne!(ids(&r1_first), ids(&r2));
+    let id1 = raven_skillpack::router::deterministic_turn_id("det-sess", 0, &req1.prompt);
+    let id2 = raven_skillpack::router::deterministic_turn_id("det-sess", 0, &req2.prompt);
+    let id1_ws = raven_skillpack::router::deterministic_turn_id("det-sess", 0, "  Ship   changes via fork PR ");
+    assert_ne!(id1, id2);
+    assert_eq!(id1, id1_ws);
+}
+
+#[test]
+fn test_patch_codex_trust_fresh_config_and_windows_literal_key() {
+    let hooks_path = std::path::PathBuf::from(r"C:\Users\alice\.codex\hooks.json");
+    let hooks = json!({
+        "hooks": {
+            "UserPromptSubmit": [{
+                "hooks": [{
+                    "type": "command",
+                    "command": "raven-skillpack hook codex UserPromptSubmit --release C:/rel --db C:/db",
+                    "timeout": 5,
+                    "async": false
+                }]
+            }]
+        }
+    });
+    let (patched, keys) = raven_skillpack::install::patch_codex_trust("", &hooks_path, &hooks).unwrap();
+    assert_eq!(keys.len(), 1);
+    assert!(
+        patched.contains("[hooks.state.'C:\\Users\\alice\\.codex\\hooks.json:user_prompt_submit:0:0']"),
+        "expected literal single-quoted TOML key, got:\n{patched}"
+    );
+    let drift = raven_skillpack::install::codex_trust_drift(&patched, &hooks_path, &hooks).unwrap();
+    assert!(drift.is_empty(), "expected zero drift after patch, got {drift:?}");
+}
+
+#[test]
+fn test_sync_dry_run_codex_trust_and_invalid_config_preflight_abort() {
+    let tmp = tempdir().unwrap();
+    let (release, db) = build_fixture_release(tmp.path());
+    let home = tmp.path().join("home");
+    fs::create_dir_all(home.join(".codex")).unwrap();
+
+    // Dry-run when hooks.json does not yet exist must still report codex-trust pending & bytes_after > 0.
+    let dry = raven_skillpack::sync::run_sync_with_options(
+        &release,
+        &home,
+        &db,
+        "raven-skillpack",
+        &["codex".into()],
+        false,
+        true,
+        &[],
+    )
+    .unwrap();
+    let trust_action = dry.actions.iter().find(|a| a.target == "codex-trust").expect("codex-trust action in dry-run");
+    assert!(trust_action.status.starts_with("pending:"), "status={}", trust_action.status);
+    assert!(trust_action.bytes_after > 0);
+    assert!(!home.join(".codex").join("hooks.json").exists());
+
+    // Invalid config.toml must abort during preflight without writing hooks.json.
+    fs::write(home.join(".codex").join("config.toml"), "[hooks\nbroken = [").unwrap();
+    let err = raven_skillpack::sync::run_sync_with_options(
+        &release,
+        &home,
+        &db,
+        "raven-skillpack",
+        &["codex".into()],
+        true,
+        true,
+        &[],
+    );
+    assert!(err.is_err());
+    assert!(!home.join(".codex").join("hooks.json").exists(), "hooks.json must not be mutated on preflight failure");
+}
+
+#[test]
+fn test_hermes_yaml_inline_comments_quoted_merges_and_adjacent_comments() {
+    let yaml = "\
+hooks:
+  pre_llm_call: # inline header comment
+    - command: \"raven-skillpack hook hermes pre_llm_call --release /old --db /db\"
+      timeout: 5
+    # comment belonging to third-party hook
+    - command: 'sh -c \"cat <<:EOF && echo - *\"'
+      timeout: 10
+";
+    let mut cmds = std::collections::BTreeMap::new();
+    cmds.insert(
+        "pre_llm_call".to_string(),
+        "raven-skillpack hook hermes pre_llm_call --release /new --db /db".to_string(),
+    );
+    let patched = raven_skillpack::hermes_yaml::patch(yaml, &cmds).unwrap();
+    assert!(patched.contains("pre_llm_call: # inline header comment"));
+    assert!(patched.contains("# comment belonging to third-party hook"));
+    assert!(patched.contains("cat <<:EOF && echo - *"));
+    assert!(patched.contains("--release /new --db /db"));
+    assert!(!patched.contains("--release /old --db /db"));
+}
+
+#[test]
+fn test_doctor_hermes_event_ownership_and_slash_normalization() {
+    let tmp = tempdir().unwrap();
+    let (release, db) = build_fixture_release(tmp.path());
+    let home = tmp.path().join("home");
+    raven_skillpack::sync::run_sync_with_options(
+        &release,
+        &home,
+        &db,
+        "raven-skillpack",
+        &[],
+        true,
+        true,
+        &[],
+    )
+    .unwrap();
+    let ok_before = raven_skillpack::install::installation_health(&home, &db, &release).unwrap();
+    assert_eq!(ok_before["hermes"]["value"], true, "{ok_before}");
+
+    // Replace backslashes with forward slashes in Hermes config.yaml -> still healthy.
+    let hermes_cfg = home.join(".hermes").join("config.yaml");
+    let orig = fs::read_to_string(&hermes_cfg).unwrap();
+    let fwd = orig.replace("\\\\", "/");
+    fs::write(&hermes_cfg, &fwd).unwrap();
+    let ok_fwd = raven_skillpack::install::installation_health(&home, &db, &release).unwrap();
+    assert_eq!(ok_fwd["hermes"]["value"], true, "{ok_fwd}");
+
+    // Move pre_llm_call command under wrong event -> doctor must reject.
+    let wrong_event = orig.replace("hook hermes pre_llm_call ", "hook hermes post_compaction ");
+    fs::write(&hermes_cfg, &wrong_event).unwrap();
+    let bad = raven_skillpack::install::installation_health(&home, &db, &release).unwrap();
+    assert_eq!(bad["hermes"]["value"], false, "{bad}");
+}
+
+

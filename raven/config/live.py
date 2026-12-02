@@ -797,6 +797,22 @@ def disabled_tool_names(live: LiveConfig) -> frozenset[str]:
     return frozenset(names)
 
 
+def skill_forge_config(live: LiveConfig) -> Any:
+    """The typed ``SkillForgeConfig`` from either key spelling, defaults when absent or invalid."""
+    from raven.config.raven import SkillForgeConfig
+
+    raw = live.raw()
+    block = raw.get("skillForge") if isinstance(raw, dict) else None
+    if block is None and isinstance(raw, dict):
+        block = raw.get("skill_forge")
+    if isinstance(block, dict):
+        try:
+            return SkillForgeConfig.model_validate(block)
+        except Exception:  # noqa: BLE001 - a bad block must not take skills down
+            logger.warning("skillForge config invalid; using defaults")
+    return SkillForgeConfig()
+
+
 def skill_blocklist(live: LiveConfig) -> frozenset[str]:
     """The operator's skill off switches, read on every ask.
 

@@ -548,7 +548,12 @@ class LocalSkillCatalog:
         """
         cfg = getattr(self, "_config", None)
         if full_body_max_tokens is None:
-            full_body_max_tokens = getattr(cfg, "bootstrap_full_body_max_tokens", 6_144) or 6_144
+            from raven.config.raven import DEFAULT_BOOTSTRAP_FULL_BODY_MAX_TOKENS
+
+            full_body_max_tokens = (
+                getattr(cfg, "bootstrap_full_body_max_tokens", DEFAULT_BOOTSTRAP_FULL_BODY_MAX_TOKENS)
+                or DEFAULT_BOOTSTRAP_FULL_BODY_MAX_TOKENS
+            )
         if static_index_max_rows is None:
             static_index_max_rows = getattr(cfg, "static_index_max_rows", 64) or 64
         if static_index_max_tokens is None:

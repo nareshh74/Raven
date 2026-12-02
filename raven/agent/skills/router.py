@@ -22,6 +22,9 @@ from xml.sax.saxutils import escape as _xml_escape
 
 from loguru import logger
 
+from raven.agent.skills.sections import outline
+from raven.config.raven import DEFAULT_BOOTSTRAP_FULL_BODY_MAX_TOKENS
+
 _FORGED_TAG_RE = re.compile(
     r"</\s*(skill|raven-skill-context|raven-restored-skills)\b",
     re.IGNORECASE,
@@ -36,8 +39,9 @@ def _sanitize_skill_body(body: str) -> str:
     """Neutralize closing harness tags inside untrusted SKILL.md bodies."""
     return _FORGED_TAG_RE.sub(lambda m: f"&lt;/{m.group(1)}", body)
 
-DEFAULT_SINGLE_BODY_MAX_TOKENS = 2_048
-DEFAULT_TURN_BODY_MAX_TOKENS = 3_072
+DEFAULT_SINGLE_BODY_MAX_TOKENS = DEFAULT_BOOTSTRAP_FULL_BODY_MAX_TOKENS
+DEFAULT_TURN_BODY_MAX_TOKENS = 16_384
+_PREVIEW_MAX_HEADINGS = 40
 DEFAULT_SHORTLIST_MAX_TOKENS = 256
 DEFAULT_MAX_AUTO_LOAD = 2
 DEFAULT_MAX_SHORTLIST = 3
@@ -57,6 +61,11 @@ SKILL_CONTEXT_CLOSE_TAG = "</raven-skill-context>"
 SKILL_RESTORED_OPEN_TAG = '<raven-restored-skills source="harness">'
 SKILL_RESTORED_CLOSE_TAG = "</raven-restored-skills>"
 
+_CODE_FENCE_RE = re.compile(
+    r"^ {0,3}(`{3,}|~{3,})[^\n]*\n.*?(?:^ {0,3}\1[`~]*[ \t]*$|\Z)", re.DOTALL | re.MULTILINE
+)
+_INLINE_CODE_RE = re.compile(r"`[^`\n]*`")
+_QUOTED_RE = re.compile(r"\"(?:\\.|[^\"\\\n])*\"|“[^”\n]*”|(?<![A-Za-z0-9])'[^'\n]*'(?![A-Za-z0-9])")
 _TOKEN_RE = re.compile(r"[a-z0-9]+")
 _EXPLICIT_REF_RE = re.compile(r"(?:^|(?<=[\s(\[{,:;]))([/$])([a-zA-Z0-9][a-zA-Z0-9._-]{0,80})\b")
 _PATH_CANDIDATE_RE = re.compile(
@@ -89,7 +98,6 @@ class MatchTier(IntEnum):
     NONE = 0
     LEXICAL_SHORTLIST = 1
     PATH_SHORTLIST = 2
-    UNSCOPED_LEXICAL_AUTO = 3
     PATH_AND_LEXICAL_AUTO = 4
     TRIGGER_OR_NAME_AUTO = 5
     EXPLICIT = 6
@@ -265,10 +273,18 @@ def extract_workspace_paths(
     return tuple(found)
 
 
+def strip_quoted_regions(text: str) -> str:
+    """``text`` with fenced code, inline code and quoted spans blanked out."""
+    text = _CODE_FENCE_RE.sub(" ", text)
+    text = _INLINE_CODE_RE.sub(" ", text)
+    return _QUOTED_RE.sub(" ", text)
+
+
 def extract_explicit_skill_refs(text: str) -> tuple[str, ...]:
     """Extract explicit ``/skill-name`` or ``$skill-name`` selections in order."""
     if not text:
         return ()
+    text = strip_quoted_regions(text)
     refs: list[str] = []
     seen: set[str] = set()
     for match in _EXPLICIT_REF_RE.finditer(text):
@@ -422,6 +438,7 @@ class RoutedSkillHit:
     matched_paths: tuple[str, ...] = ()
     matched_trigger: str = ""
     budget_deferred: bool = False
+    ambiguous_with: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -431,17 +448,19 @@ class RoutingPlan:
     auto_loaded: tuple[RoutedSkillHit, ...] = ()
     shortlisted: tuple[RoutedSkillHit, ...] = ()
     budget_deferred: tuple[str, ...] = ()
+    previews: tuple[RoutedSkillHit, ...] = ()
     extracted_paths: tuple[str, ...] = ()
     explicit_refs: tuple[str, ...] = ()
 
     @property
     def empty(self) -> bool:
-        return not self.auto_loaded and not self.shortlisted
+        return not self.auto_loaded and not self.shortlisted and not self.previews
 
     def telemetry_dict(self) -> dict[str, Any]:
         return {
-            "routed_ids": [h.skill.canonical_id for h in (*self.auto_loaded, *self.shortlisted)],
+            "routed_ids": [h.skill.canonical_id for h in (*self.auto_loaded, *self.previews, *self.shortlisted)],
             "auto_loaded": [h.skill.canonical_id for h in self.auto_loaded],
+            "previews": [h.skill.canonical_id for h in self.previews],
             "shortlisted": [h.skill.canonical_id for h in self.shortlisted],
             "budget_deferred": list(self.budget_deferred),
             "extracted_paths": list(self.extracted_paths),
@@ -580,8 +599,14 @@ class SkillRouter:
         explicit_paths: Sequence[str] = (),
         resident_keys: Collection[tuple[str, str]] = (),
         resident_names: Collection[str] = (),
+        session_touched_paths: Sequence[str] = (),
     ) -> RoutingPlan:
-        """Produce a deterministic :class:`RoutingPlan` for one user turn."""
+        """Produce a deterministic :class:`RoutingPlan` for one user turn.
+
+        Auto-load needs evidence in the current turn: an explicit ``/skill``, a
+        concrete ``paths:`` match, or an exact multi-word trigger. Past file
+        touches and lexical scores only nominate.
+        """
         if not user_message or not self.snapshot.skills:
             return RoutingPlan()
 
@@ -613,15 +638,31 @@ class SkillRouter:
                 extracted.append(norm)
         rel_paths = tuple(extracted)
 
-        norm_query = _normalize_phrase(user_message)
+        touched: list[str] = []
+        for tp in session_touched_paths:
+            norm = normalize_rel_path(tp, workspace=workspace, case_insensitive=self._ci)
+            if norm and norm not in touched and norm not in rel_paths:
+                touched.append(norm)
+        norm_query = _normalize_phrase(strip_quoted_regions(user_message))
         query_terms = tokenize(user_message, drop_stopwords=True)
 
         # 1. Explicit selections (/skill-name or $skill-name) bypass path scope & disable_model_invocation.
         explicit_hits: list[RoutedSkillHit] = []
         chosen_cids: set[str] = set()
+        ambiguous: list[RoutedSkillHit] = []
         for ref in explicit_refs:
             skill = self.snapshot.by_name.get(ref)
             if skill is None:
+                continue
+            same_name = [x for x in self.snapshot.skills if x.name.lower() == ref]
+            if len(same_name) > 1:
+                # Ambiguous bare id: nominate every owner, auto-load none.
+                for dup in same_name:
+                    ambiguous.append(
+                        RoutedSkillHit(skill=dup, tier=MatchTier.LEXICAL_SHORTLIST, score=50.0, matched_trigger=ref,
+                                       ambiguous_with=tuple(sorted(x.canonical_id for x in same_name)))
+                    )
+                    chosen_cids.add(dup.canonical_id)
                 continue
             if skill.canonical_id in chosen_cids:
                 continue
@@ -636,7 +677,7 @@ class SkillRouter:
             )
 
         # 2. Score implicit candidates.
-        scored_rows: list[tuple[int, IndexedSkill, float, float, int, float, tuple[str, ...], str]] = []
+        scored_rows: list[tuple[int, IndexedSkill, float, float, int, float, tuple[str, ...], str, bool]] = []
         for idx, skill in enumerate(self.snapshot.skills):
             if skill.canonical_id in chosen_cids:
                 continue
@@ -646,8 +687,9 @@ class SkillRouter:
                 continue
 
             matched_paths = self._match_skill_paths(skill, rel_paths)
+            touched_paths = self._match_skill_paths(skill, touched) if not matched_paths else ()
             # If a skill declares paths and concrete paths are present, require path match.
-            if skill.paths and rel_paths and not matched_paths:
+            if skill.paths and rel_paths and not matched_paths and not touched_paths:
                 continue
 
             matched_trigger = self._match_exact_trigger_or_name(skill, norm_query)
@@ -657,19 +699,18 @@ class SkillRouter:
                 score += 4.0
             if matched_paths:
                 score += 2.0
+            elif touched_paths:
+                score += 1.0
 
             scored_rows.append(
-                (idx, skill, raw_bm25, score, distinct_hits, idf_ratio, matched_paths, matched_trigger)
+                (idx, skill, raw_bm25, score, distinct_hits, idf_ratio, matched_paths or touched_paths,
+                 matched_trigger, bool(matched_paths))
             )
-
-        # Determine runner-up raw BM25F score for the 1.5x unscoped lexical margin rule.
-        lexical_scores = sorted((r[2] for r in scored_rows if r[2] > 0.0), reverse=True)
-        top_score = lexical_scores[0] if lexical_scores else 0.0
-        runner_up = lexical_scores[1] if len(lexical_scores) > 1 else 0.0
 
         # Check trigger/name uniqueness across implicit candidates.
         trigger_counts: dict[str, int] = {}
-        for _, _, _, _, _, _, _, trig in scored_rows:
+        for row in scored_rows:
+            trig = row[7]
             if trig:
                 key = trig.lower()
                 trigger_counts[key] = trigger_counts.get(key, 0) + 1
@@ -677,55 +718,31 @@ class SkillRouter:
         auto_candidates: list[RoutedSkillHit] = []
         shortlist_candidates: list[RoutedSkillHit] = []
 
-        for _, skill, raw_bm25, score, distinct_hits, idf_ratio, matched_paths, matched_trigger in scored_rows:
+        for _, skill, raw_bm25, score, distinct_hits, idf_ratio, matched_paths, matched_trigger, path_in_turn in scored_rows:
             # Path-scoped skill with no concrete paths in prompt: shortlist only, never auto-load.
-            path_blocks_autoload = bool(skill.paths) and not bool(rel_paths)
+            path_blocks_autoload = bool(skill.paths) and not path_in_turn
+            trigger_auto = (
+                bool(matched_trigger)
+                and trigger_counts.get(matched_trigger.lower(), 0) == 1
+                and len(_normalize_phrase(matched_trigger).split()) >= 2
+            )
 
             tier = MatchTier.NONE
             if not path_blocks_autoload:
-                if matched_trigger and trigger_counts.get(matched_trigger.lower(), 0) == 1:
+                if trigger_auto:
                     tier = MatchTier.TRIGGER_OR_NAME_AUTO
-                elif matched_paths and distinct_hits >= 1:
+                elif matched_paths and path_in_turn:
                     tier = MatchTier.PATH_AND_LEXICAL_AUTO
-                elif (
-                    not skill.paths
-                    and distinct_hits >= 2
-                    and idf_ratio >= 0.50
-                    and raw_bm25 >= self._min_score
-                    and (runner_up <= 0.0 or (raw_bm25 == top_score and raw_bm25 >= 1.5 * runner_up))
-                ):
-                    tier = MatchTier.UNSCOPED_LEXICAL_AUTO
 
-            if tier >= MatchTier.UNSCOPED_LEXICAL_AUTO:
-                auto_candidates.append(
-                    RoutedSkillHit(
-                        skill=skill,
-                        tier=tier,
-                        score=score,
-                        matched_paths=matched_paths,
-                        matched_trigger=matched_trigger,
-                    )
-                )
+            hit = RoutedSkillHit(
+                skill=skill, tier=tier, score=score, matched_paths=matched_paths, matched_trigger=matched_trigger
+            )
+            if tier >= MatchTier.PATH_AND_LEXICAL_AUTO:
+                auto_candidates.append(hit)
             elif matched_paths:
-                shortlist_candidates.append(
-                    RoutedSkillHit(
-                        skill=skill,
-                        tier=MatchTier.PATH_SHORTLIST,
-                        score=score,
-                        matched_paths=matched_paths,
-                        matched_trigger=matched_trigger,
-                    )
-                )
+                shortlist_candidates.append(RoutedSkillHit(**{**hit.__dict__, "tier": MatchTier.PATH_SHORTLIST}))
             elif score >= self._min_score and (distinct_hits >= 1 or matched_trigger):
-                shortlist_candidates.append(
-                    RoutedSkillHit(
-                        skill=skill,
-                        tier=MatchTier.LEXICAL_SHORTLIST,
-                        score=score,
-                        matched_paths=matched_paths,
-                        matched_trigger=matched_trigger,
-                    )
-                )
+                shortlist_candidates.append(RoutedSkillHit(**{**hit.__dict__, "tier": MatchTier.LEXICAL_SHORTLIST}))
 
         auto_candidates.sort(key=lambda h: (-int(h.tier), -h.score, -h.skill.priority, h.skill.canonical_id))
         shortlist_candidates.sort(key=lambda h: (-int(h.tier), -h.score, -h.skill.priority, h.skill.canonical_id))
@@ -737,7 +754,7 @@ class SkillRouter:
 
         # Enforce whole-body token budgets; never silently truncate — demote over-budget to shortlist.
         final_auto: list[RoutedSkillHit] = []
-        deferred_shortlist: list[RoutedSkillHit] = []
+        previews: list[RoutedSkillHit] = []
         budget_deferred_ids: list[str] = []
         used_body_tokens = 0
 
@@ -747,7 +764,7 @@ class SkillRouter:
             turn_over = (used_body_tokens + body_tokens) > self._turn_body_max_tokens
             if single_over or turn_over:
                 budget_deferred_ids.append(hit.skill.canonical_id)
-                deferred_shortlist.append(
+                previews.append(
                     RoutedSkillHit(
                         skill=hit.skill,
                         tier=hit.tier,
@@ -762,18 +779,18 @@ class SkillRouter:
             used_body_tokens += body_tokens
 
         # Combine shortlist: budget-deferred + overflow auto + shortlist candidates, capped at max_shortlist & token cap.
-        combined_shortlist = [*deferred_shortlist, *overflow_auto, *shortlist_candidates]
+        combined_shortlist = [*ambiguous, *overflow_auto, *shortlist_candidates]
         final_shortlist: list[RoutedSkillHit] = []
-        seen_shortlist: set[str] = {h.skill.canonical_id for h in final_auto}
+        seen_shortlist: set[str] = {h.skill.canonical_id for h in (*final_auto, *previews)}
         used_shortlist_tokens = 0
 
         for hit in combined_shortlist:
-            if len(final_shortlist) >= self._max_shortlist:
+            if len(final_shortlist) >= self._max_shortlist and not hit.ambiguous_with:
                 break
             if hit.skill.canonical_id in seen_shortlist:
                 continue
             row_cost = estimate_tokens(f"- {hit.skill.name}: {hit.skill.description[:120]}")
-            if final_shortlist and (used_shortlist_tokens + row_cost) > self._shortlist_max_tokens:
+            if final_shortlist and not hit.ambiguous_with and (used_shortlist_tokens + row_cost) > self._shortlist_max_tokens:
                 break
             seen_shortlist.add(hit.skill.canonical_id)
             final_shortlist.append(hit)
@@ -783,6 +800,7 @@ class SkillRouter:
             auto_loaded=tuple(final_auto),
             shortlisted=tuple(final_shortlist),
             budget_deferred=tuple(budget_deferred_ids),
+            previews=tuple(previews),
             extracted_paths=rel_paths,
             explicit_refs=explicit_refs,
         )
@@ -840,6 +858,25 @@ def render_skill_context_block(plan: RoutingPlan) -> str:
             )
             lines.append(_sanitize_skill_body(skill.body.strip()))
             lines.append("</skill>")
+    if plan.previews:
+        lines.append("## Skill Previews (body_not_inlined)")
+        for hit in plan.previews:
+            skill = hit.skill
+            desc = _sanitize_skill_body(skill.description.strip())
+            if len(desc) > 200:
+                desc = desc[:197].rstrip() + "..."
+            lines.append(
+                f'<skill id="{_escape_attr(skill.canonical_id)}" name="{_escape_attr(skill.name)}" '
+                f'digest="{_escape_attr(skill.content_digest[:12])}" preview="true" body_not_inlined="true">'
+            )
+            lines.append(f"summary: {desc}")
+            lines.append(f"[preview — call read_skill(id, section=...) with id local/{skill.name}]")
+            heads = outline(skill.body)
+            for heading in heads[:_PREVIEW_MAX_HEADINGS]:
+                lines.append(f"- ## {_sanitize_skill_body(heading)}")
+            if len(heads) > _PREVIEW_MAX_HEADINGS:
+                lines.append(f"... (+{len(heads) - _PREVIEW_MAX_HEADINGS} more)")
+            lines.append("</skill>")
     if plan.shortlisted:
         lines.append("## Candidate Skills (call read_skill to load)")
         for hit in plan.shortlisted:
@@ -848,6 +885,8 @@ def render_skill_context_block(plan: RoutingPlan) -> str:
             if len(desc) > 120:
                 desc = desc[:117].rstrip() + "..."
             note = " [over turn body budget - call read_skill]" if hit.budget_deferred else ""
+            if hit.ambiguous_with:
+                note += f" [ambiguous /{hit.matched_trigger}: matches {', '.join(hit.ambiguous_with)}; pick one id]"
             lines.append(f'- `local/{skill.name}` ({skill.canonical_id}): {desc}{note}')
     lines.append(SKILL_CONTEXT_CLOSE_TAG)
     return "\n".join(lines)
