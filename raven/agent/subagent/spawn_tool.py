@@ -1,5 +1,6 @@
 """Spawn tool for creating background subagents."""
 
+import asyncio
 import json
 import re
 import time
@@ -11,6 +12,7 @@ from typing import TYPE_CHECKING, Any
 from raven.agent import workdir
 from raven.agent.decision_model import select_specialist_with_decision_model
 from raven.agent.subagent.builtin_agents import GENERIC_AGENT
+from raven.agent.subagent.coding_scoreboard import CODING_AGENTS, classify_coding_task, select_coding_agent
 from raven.agent.subagent.dag_graph import check_node_refs
 from raven.agent.subagent.dag_store import (
     claim_node,
@@ -398,7 +400,13 @@ class SpawnTool(Tool):
             enabled_names,
         )
         if chosen is not None and chosen in enabled_names:
-            return chosen, None
+            if chosen not in CODING_AGENTS or classify_coding_task(task_text) is None:
+                return chosen, None
+            try:
+                routed = await asyncio.to_thread(select_coding_agent, task_text, enabled_names)
+            except (OSError, ValueError, TypeError, AttributeError):
+                routed = None
+            return routed or chosen, None
         if GENERIC_AGENT in enabled_names:
             return GENERIC_AGENT, None
         return None, (

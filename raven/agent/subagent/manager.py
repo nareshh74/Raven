@@ -31,6 +31,7 @@ from raven.agent.subagent.backends import (
 from raven.agent.subagent.backends.base import llm_error_reply, optional_keyword
 from raven.agent.subagent.backends.routing import TargetReady
 from raven.agent.subagent.builtin_agents import GENERIC_AGENT
+from raven.agent.subagent.coding_scoreboard import CODING_AGENTS, record_coding_outcome
 from raven.agent.subagent.dag_store import ensure_node_claimed, index_guard, record_node_outcome
 from raven.agent.subagent.direct_chat import (
     DirectChatCreation,
@@ -2462,6 +2463,15 @@ Result:
         # none, and the field is a bare optional string on the wire (no null).
         if origin.get("node_id"):
             mark["node_id"] = origin["node_id"]
+        agent = origin.get("agent")
+        if agent in CODING_AGENTS and status in {"ok", "error"} and not origin.get("coding_outcome_recorded"):
+            try:
+                await asyncio.to_thread(
+                    record_coding_outcome, agent, f"{task_summary}\n\n{asked}", status == "ok", result
+                )
+                origin["coding_outcome_recorded"] = True
+            except Exception as exc:
+                logger.warning("Could not record coding outcome for subagent [{}]: {}", task_id, exc)
         # The delivered marker draws the seam where a result re-entered its
         # conversation; a refused inject re-entered nothing, so there is none.
         if not self._inject(announce_content, origin, mark, dispatch_link=dispatch_link):

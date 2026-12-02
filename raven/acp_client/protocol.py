@@ -186,11 +186,11 @@ class AcpRemoteError(AcpError):
     """The agent answered a request with a JSON-RPC error object."""
 
     def __init__(self, method: str, code: int, message: str, data: Any = None) -> None:
-        super().__init__(f"{method} failed: [{code}] {message}")
         self.method = method
         self.code = code
         self.message = message
         self.data = data
+        super().__init__(f"{method} failed: [{code}] {reason_of(self)}")
 
 
 def remote_error_in(exc: BaseException) -> AcpRemoteError | None:
@@ -214,8 +214,7 @@ def remote_error_in(exc: BaseException) -> AcpRemoteError | None:
 def reason_of(error: AcpRemoteError) -> str:
     """What the agent said went wrong: its message, plus the reason it put in ``data``.
 
-    ``str()`` of the error carries the code and message only, and for the refusals
-    that matter most the message is a placeholder. Both ACP SDKs wrap an
+    ``str()`` includes this reason after the method and code. Both ACP SDKs wrap an
     unhandled exception as ``Internal error`` with the exception's own text in
     ``data.details`` (the Python one in ``acp/connection.py``, the JS one in
     ``errorToResult``); codex-acp builds its turn failures by hand and puts the
@@ -225,8 +224,7 @@ def reason_of(error: AcpRemoteError) -> str:
 
     Only those string fields are read. The other shape the SDKs send is machine
     data -- invalid params arrive as a validator's error list -- with nothing in
-    it a reader can act on. Not ``__str__``: that string reaches every surface
-    that reports an agent failure, and this is for the ones that classify one.
+    it a reader can act on.
     """
     data = error.data
     if isinstance(data, dict):
