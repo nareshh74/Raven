@@ -266,6 +266,7 @@ class AgentLoop(TurnPathMixin, WiringMixin, McpGlueMixin, OrganGlueMixin):
         self._image_tool_result_ok: dict[str, bool] = {}
         self._vision_ok: dict[str, bool] = {}
         self._default_max_iterations = max_iterations
+        self._llm_deadline_seconds = engine.llm_deadline_seconds
         # Empty-response recovery budgets. None → enabled defaults.
         self._recovery_limits = empty_recovery if empty_recovery is not None else RecoveryLimits()
         self.search_api_key = search_api_key
@@ -609,6 +610,7 @@ class AgentLoop(TurnPathMixin, WiringMixin, McpGlueMixin, OrganGlueMixin):
             control_reachable=self.subagent_control_reachable,
             live_config=self._live_config,
             max_iterations_fallback=lambda: self._default_max_iterations,
+            llm_deadline_seconds=self._llm_deadline_seconds,
         )
         # Reads the live direct chats through a lambda for the reason the identity
         # segment does: the manager is rebuilt on a hot config apply.

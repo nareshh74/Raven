@@ -205,6 +205,7 @@ def _bind_synth(provider, max_iterations: int = 40, reply_room: int | None = Non
     fake_self = SimpleNamespace(
         provider=provider,
         max_iterations=max_iterations,
+        _llm_deadline_seconds=None,
         _strip_think=AgentLoop._strip_think,
         # Room for the whole ceiling: the wrap-up goes out unsized, as it did.
         _reply_room=lambda messages, tools, model: reply_room,
@@ -379,6 +380,7 @@ async def test_synthesis_stream_retries_once_without_reasoning_effort_after_empt
     fake_self = SimpleNamespace(
         provider=_RecordingProvider(),
         max_iterations=40,
+        _llm_deadline_seconds=None,
         _strip_think=AgentLoop._strip_think,
         _reply_room=lambda messages, tools, model: 4096,
         _llm_call_stream=fake_stream,

@@ -25,6 +25,7 @@ from raven.providers.base import (
     send_max_tokens,
 )
 from raven.providers.call_timeout import bounded_stream
+from raven.providers.deadline import LLMDeadlineExceeded, wait_for_deadline
 from raven.providers.first_byte import (
     BOUND_NAME,
     FirstByteTimeoutError,
@@ -490,8 +491,10 @@ class LiteLLMProvider(LiteLLMShape):
             # provider failure instead of escaping to the caller as an exception.
             if not self.tls_verify:
                 kwargs["client"] = self._verify_off_client_for_route()
-            response = await asyncio.wait_for(self._acompletion(kwargs), self.generation.timeout)
+            response = await wait_for_deadline(self._acompletion(kwargs), self.generation.timeout)
             return self._parse_response(response, sent_chars=prompt_chars(messages))
+        except LLMDeadlineExceeded:
+            raise
         except Exception as e:
             # Return error as content for graceful handling, but classify the
             # live exception here (status_code + type) before it's lost to a
@@ -662,11 +665,13 @@ class LiteLLMProvider(LiteLLMShape):
             started = loop.time()
             phase = "opening the stream"
             try:
-                stream = (await asyncio.wait_for(acompletion(**kwargs), first_byte)).__aiter__()
+                stream = (await wait_for_deadline(acompletion(**kwargs), first_byte)).__aiter__()
                 phase = "waiting for the first chunk"
-                return await asyncio.wait_for(stream.__anext__(), max(0.0, started + first_byte - loop.time()))
+                return await wait_for_deadline(stream.__anext__(), max(0.0, started + first_byte - loop.time()))
             except StopAsyncIteration:
                 return done
+            except LLMDeadlineExceeded:
+                raise
             except TimeoutError as exc:
                 waited = loop.time() - started
                 logger.warning(
@@ -769,7 +774,9 @@ class LiteLLMProvider(LiteLLMShape):
                         record_sent = True
                     yield delta
                 try:
-                    chunk = await asyncio.wait_for(stream.__anext__(), self.generation.stream_idle_timeout)
+                    chunk = await wait_for_deadline(stream.__anext__(), self.generation.stream_idle_timeout)
+                except LLMDeadlineExceeded:
+                    raise
                 except TimeoutError as exc:
                     raise StreamIdleTimeoutError(idle=float(self.generation.stream_idle_timeout)) from exc
                 except StopAsyncIteration:

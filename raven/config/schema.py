@@ -230,6 +230,8 @@ class AgentDefaults(Base):
     # sub-agents). Bounds a stalled backend that trickles bytes without ever
     # finishing, which an httpx per-read timeout never catches.
     llm_call_timeout: int = 600
+    # Optional end-to-end budget for one LLM decision, including retries.
+    llm_deadline_seconds: float | None = Field(default=None, gt=0, allow_inf_nan=False)
     # Max seconds a STREAMING call may go without one new chunk before the
     # stream is given up as silent and the error raised for retry. Honoured by
     # every adapter that consumes a stream: litellm, Codex, OpenAI Responses and
@@ -1133,6 +1135,11 @@ class GatewayConfig(Base):
     # Seconds an in-flight turn may finish within on shutdown; 0.0 restores
     # cancel-immediately.
     shutdown_grace: float = 5.0
+    watchdog_interval: float = Field(default=0.5, gt=0, allow_inf_nan=False)
+    watchdog_poll_interval: float = Field(default=1.0, gt=0, allow_inf_nan=False)
+    watchdog_warn_threshold: float = Field(default=5.0, gt=0, allow_inf_nan=False)
+    watchdog_threshold: float = Field(default=15.0, gt=0, allow_inf_nan=False)
+    watchdog_dump_interval: float = Field(default=60.0, gt=0, allow_inf_nan=False)
     heartbeat: HeartbeatConfig = Field(default_factory=HeartbeatConfig)
     log: GatewayLogConfig = Field(default_factory=GatewayLogConfig)
     page: GatewayPageConfig = Field(default_factory=GatewayPageConfig)

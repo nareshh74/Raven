@@ -32,6 +32,7 @@ from raven.providers.base import (
     format_llm_error,
     send_max_tokens,
 )
+from raven.providers.deadline import LLMDeadlineExceeded, current_deadline, deadline_sleep, llm_deadline
 from raven.providers.reasoning import split_orphan_think
 from raven.providers.tool_names import normalized_tool_name
 from raven.providers.transport_failure import (
@@ -332,6 +333,7 @@ async def stream_llm_call(
     retry_delays: Sequence[float] = (),
     retry_after_output: bool = False,
     hand_back_partial: bool = False,
+    deadline: float | None = None,
     **stream_kwargs: Any,
 ) -> LLMResponse:
     """Stream an LLM response via ``provider.chat_stream`` + accumulate to LLMResponse.
@@ -380,413 +382,422 @@ async def stream_llm_call(
     ``strip_images`` verdict, whose recovery is a change to the messages that
     only the loop can make.
 
+    ``deadline`` is an absolute monotonic timestamp covering the entire call.
     ``stream_kwargs`` reaches ``chat_stream`` unchanged. It exists because that
     signature carries *literal* generation defaults rather than the provider's
     own ``generation`` settings, so a caller whose non-streaming path went
     through ``chat_with_retry`` has to pass them explicitly to keep the two
     paths answering under the same budget.
     """
-    content_buf: list[str] = []
-    reasoning_buf: list[str] = []
-    tool_call_slots: list[dict[str, Any]] = []
-    # How long the model thought, measured here because this is the only layer
-    # that sees the deltas arrive. A browser clock cannot stand in for it: it
-    # only exists while the page that watched the stream is open, so a reload
-    # or a session switch has nothing left to read.
-    think_t0: float | None = None
-    reasoning_ms: int | None = None
-    # Whether this attempt's content has gone out through ``on_token_delta``.
-    # Until it has, ``content_buf`` is the part held back.
-    content_released = False
-
-    def stop_thinking() -> int | None:
-        """Close the thinking clock at the first output that is not a thought."""
-        nonlocal reasoning_ms
-        if think_t0 is not None and reasoning_ms is None:
-            reasoning_ms = int((time.monotonic() - think_t0) * 1000)
-        return reasoning_ms
-
-    def rendered() -> bool:
-        """Whether asking again would show a watcher the same words twice.
-
-        Only what went out through a delta callback counts. A thought reaches a
-        watcher solely when the caller wired ``on_reasoning_delta``, and the
-        fragments of a tool call are never rendered as the reply at all -- a
-        second attempt replaces them. Counting either as output made a stall
-        during a long silent think, or midway through a large tool argument,
-        unretryable for a turn that had put nothing on screen.
-        """
-        return bool(content_buf) or bool(reasoning_buf and on_reasoning_delta is not None)
-
-    def reset_attempt() -> None:
-        """Drop what the attempt that just failed left behind, before asking again.
-
-        Every retry path goes through here. While `rendered()` was the same test as
-        `any buffer is non-empty`, a path that did not clear could not be reached
-        with anything in them; now that a silent think retries, a slot left behind
-        merges with the next attempt's fragments into a call the model never made,
-        and a thinking block keeps a signature belonging to a generation that no
-        longer exists.
-        """
-        nonlocal final_usage, thinking_blocks, record, upstream_finish_reason, upstream_truncation_reason
-        nonlocal think_t0, reasoning_ms, content_released
-        content_buf.clear()
+    async with llm_deadline(deadline):
+        content_buf: list[str] = []
+        reasoning_buf: list[str] = []
+        tool_call_slots: list[dict[str, Any]] = []
+        # How long the model thought, measured here because this is the only layer
+        # that sees the deltas arrive. A browser clock cannot stand in for it: it
+        # only exists while the page that watched the stream is open, so a reload
+        # or a session switch has nothing left to read.
+        think_t0: float | None = None
+        reasoning_ms: int | None = None
+        # Whether this attempt's content has gone out through ``on_token_delta``.
+        # Until it has, ``content_buf`` is the part held back.
         content_released = False
-        reasoning_buf.clear()
-        tool_call_slots.clear()
-        final_usage = None
-        thinking_blocks = None
-        record = None
-        upstream_finish_reason = None
-        upstream_truncation_reason = None
-        # Left standing, the clock spans the ladder's waits and reports a minute
-        # of sleep as a minute of thought -- the only evidence of how long a
-        # round that showed nothing actually thought for.
-        think_t0 = None
-        reasoning_ms = None
 
-    final_usage: dict[str, Any] | None = None
-    thinking_blocks: list[dict[str, Any]] | None = None
-    # The transport facts of the stream currently open. Latest wins: the provider
-    # sends them once when the stream opens, and again with the retained chunks
-    # attached when the stream turns out to have delivered nothing.
-    record: CallRecord | None = None
-    had_error = False
-    error_content: str | None = None
-    error_classification: ErrorClassification | None = None
-    upstream_finish_reason: str | None = None
-    upstream_truncation_reason: str | None = None
-    transport_evidence: str | None = None
+        def stop_thinking() -> int | None:
+            """Close the thinking clock at the first output that is not a thought."""
+            nonlocal reasoning_ms
+            if think_t0 is not None and reasoning_ms is None:
+                reasoning_ms = int((time.monotonic() - think_t0) * 1000)
+            return reasoning_ms
 
-    def produced() -> _Produced:
-        """The attempt that is ending, as the exits that hand its answer back read it."""
-        return _Produced(
-            provider,
-            content_buf,
-            reasoning_buf,
-            tool_call_slots,
-            on_token_delta,
-            content_released,
-            final_usage,
-            thinking_blocks,
-            record,
-            reasoning_ms,
-            hand_back_partial,
-            upstream_finish_reason,
-        )
+        def rendered() -> bool:
+            """Whether asking again would show a watcher the same words twice.
 
-    for attempt in range(max_reconnects + len(retry_delays) + 1):
-        attempt_t0 = time.monotonic()
-        finish_made_up = False
-        # aclosing() guarantees the async generator (and its underlying stream)
-        # is closed when an error from the per-chunk idle cap or the provider
-        # unwinds the loop, so a stalled or broken stream never hangs or leaks
-        # the connection - and a reconnect starts from a closed socket.
-        try:
-            async with aclosing(
-                provider.chat_stream(messages=messages, tools=tools, model=model, **stream_kwargs)
-            ) as stream:
-                async for delta in stream:
-                    if delta.finish_reason == "error":
-                        # A non-streaming provider's chat() error, replayed
-                        # through the fallback as its single terminal delta.
-                        # Its content is the error text, not a token to render
-                        # or accumulate -- surface it via error_classification
-                        # instead of the normal success collation below.
-                        had_error = True
-                        error_content = delta.content
-                        error_classification = delta.error_classification
+            Only what went out through a delta callback counts. A thought reaches a
+            watcher solely when the caller wired ``on_reasoning_delta``, and the
+            fragments of a tool call are never rendered as the reply at all -- a
+            second attempt replaces them. Counting either as output made a stall
+            during a long silent think, or midway through a large tool argument,
+            unretryable for a turn that had put nothing on screen.
+            """
+            return bool(content_buf) or bool(reasoning_buf and on_reasoning_delta is not None)
+
+        def reset_attempt() -> None:
+            """Drop what the attempt that just failed left behind, before asking again.
+
+            Every retry path goes through here. While `rendered()` was the same test as
+            `any buffer is non-empty`, a path that did not clear could not be reached
+            with anything in them; now that a silent think retries, a slot left behind
+            merges with the next attempt's fragments into a call the model never made,
+            and a thinking block keeps a signature belonging to a generation that no
+            longer exists.
+            """
+            nonlocal final_usage, thinking_blocks, record, upstream_finish_reason, upstream_truncation_reason
+            nonlocal think_t0, reasoning_ms, content_released
+            content_buf.clear()
+            content_released = False
+            reasoning_buf.clear()
+            tool_call_slots.clear()
+            final_usage = None
+            thinking_blocks = None
+            record = None
+            upstream_finish_reason = None
+            upstream_truncation_reason = None
+            # Left standing, the clock spans the ladder's waits and reports a minute
+            # of sleep as a minute of thought -- the only evidence of how long a
+            # round that showed nothing actually thought for.
+            think_t0 = None
+            reasoning_ms = None
+
+        final_usage: dict[str, Any] | None = None
+        thinking_blocks: list[dict[str, Any]] | None = None
+        # The transport facts of the stream currently open. Latest wins: the provider
+        # sends them once when the stream opens, and again with the retained chunks
+        # attached when the stream turns out to have delivered nothing.
+        record: CallRecord | None = None
+        had_error = False
+        error_content: str | None = None
+        error_classification: ErrorClassification | None = None
+        upstream_finish_reason: str | None = None
+        upstream_truncation_reason: str | None = None
+        transport_evidence: str | None = None
+
+        def produced() -> _Produced:
+            """The attempt that is ending, as the exits that hand its answer back read it."""
+            return _Produced(
+                provider,
+                content_buf,
+                reasoning_buf,
+                tool_call_slots,
+                on_token_delta,
+                content_released,
+                final_usage,
+                thinking_blocks,
+                record,
+                reasoning_ms,
+                hand_back_partial,
+                upstream_finish_reason,
+            )
+
+        for attempt in range(max_reconnects + len(retry_delays) + 1):
+            attempt_t0 = time.monotonic()
+            finish_made_up = False
+            # aclosing() guarantees the async generator (and its underlying stream)
+            # is closed when an error from the per-chunk idle cap or the provider
+            # unwinds the loop, so a stalled or broken stream never hangs or leaks
+            # the connection - and a reconnect starts from a closed socket.
+            try:
+                async with aclosing(
+                    provider.chat_stream(messages=messages, tools=tools, model=model, **stream_kwargs)
+                ) as stream:
+                    async for delta in stream:
+                        if delta.finish_reason == "error":
+                            # A non-streaming provider's chat() error, replayed
+                            # through the fallback as its single terminal delta.
+                            # Its content is the error text, not a token to render
+                            # or accumulate -- surface it via error_classification
+                            # instead of the normal success collation below.
+                            had_error = True
+                            error_content = delta.content
+                            error_classification = delta.error_classification
+                            if getattr(delta, "call_record", None) is not None:
+                                record = delta.call_record
+                            if delta.usage is not None:
+                                final_usage = {
+                                    **(final_usage or {}),
+                                    **{k: v for k, v in delta.usage.items() if v is not None},
+                                }
+                            # No reconnect for it: the fallback already spent
+                            # chat()'s own retries, so the stream ends here and
+                            # ``had_error`` answers for the call.
+                            continue
+                        if delta.finish_reason:
+                            if getattr(delta, "finish_synthesized", False):
+                                finish_made_up = True
+                            else:
+                                upstream_finish_reason = _finish_after(upstream_finish_reason, delta.finish_reason)
+                                upstream_truncation_reason = (
+                                    getattr(delta, "truncation_reason", None) or upstream_truncation_reason
+                                )
+                        reasoning_delta = getattr(delta, "reasoning_content", None)
+                        if reasoning_delta:
+                            if think_t0 is None:
+                                think_t0 = time.monotonic()
+                            reasoning_buf.append(reasoning_delta)
+                            if on_reasoning_delta is not None:
+                                await on_reasoning_delta(reasoning_delta)
+                        if delta.content:
+                            stop_thinking()
+                            content_buf.append(delta.content)
+                            if on_token_delta is not None:
+                                if content_released:
+                                    await on_token_delta(delta.content)
+                                else:
+                                    held = "".join(content_buf)
+                                    if not may_fold_to_nothing(held):
+                                        content_released = True
+                                        await on_token_delta(held)
+                        if delta.tool_call_delta:
+                            stop_thinking()
+                            _merge_tool_call_fragments(
+                                tool_call_slots,
+                                delta.tool_call_delta,
+                            )
+                        if delta.usage is not None:
+                            final_usage = merge_usage(final_usage, delta.usage)
+                        if getattr(delta, "thinking_blocks", None):
+                            thinking_blocks = delta.thinking_blocks
+                        # getattr for the same reason thinking_blocks uses one: a
+                        # duck-typed provider need not carry the field at all.
                         if getattr(delta, "call_record", None) is not None:
                             record = delta.call_record
-                        if delta.usage is not None:
-                            final_usage = {
-                                **(final_usage or {}),
-                                **{k: v for k, v in delta.usage.items() if v is not None},
-                            }
-                        # No reconnect for it: the fallback already spent
-                        # chat()'s own retries, so the stream ends here and
-                        # ``had_error`` answers for the call.
-                        continue
-                    if delta.finish_reason:
-                        if getattr(delta, "finish_synthesized", False):
-                            finish_made_up = True
-                        else:
-                            upstream_finish_reason = _finish_after(upstream_finish_reason, delta.finish_reason)
-                            upstream_truncation_reason = (
-                                getattr(delta, "truncation_reason", None) or upstream_truncation_reason
-                            )
-                    reasoning_delta = getattr(delta, "reasoning_content", None)
-                    if reasoning_delta:
-                        if think_t0 is None:
-                            think_t0 = time.monotonic()
-                        reasoning_buf.append(reasoning_delta)
-                        if on_reasoning_delta is not None:
-                            await on_reasoning_delta(reasoning_delta)
-                    if delta.content:
-                        stop_thinking()
-                        content_buf.append(delta.content)
-                        if on_token_delta is not None:
-                            if content_released:
-                                await on_token_delta(delta.content)
-                            else:
-                                held = "".join(content_buf)
-                                if not may_fold_to_nothing(held):
-                                    content_released = True
-                                    await on_token_delta(held)
-                    if delta.tool_call_delta:
-                        stop_thinking()
-                        _merge_tool_call_fragments(
-                            tool_call_slots,
-                            delta.tool_call_delta,
-                        )
-                    if delta.usage is not None:
-                        final_usage = merge_usage(final_usage, delta.usage)
-                    if getattr(delta, "thinking_blocks", None):
-                        thinking_blocks = delta.thinking_blocks
-                    # getattr for the same reason thinking_blocks uses one: a
-                    # duck-typed provider need not carry the field at all.
-                    if getattr(delta, "call_record", None) is not None:
-                        record = delta.call_record
-            # The upstream closed the stream before its terminal chunk and nothing
-            # deliverable had arrived: a reply cut mid-thought, not an empty reply
-            # the model finished. Measured on 2026-09-06: nine deck-build calls
-            # ended this way at 307-314 s each with 11-15k reasoning tokens and no
-            # content, and the empty-reply recovery re-sent the same request
-            # five more times because the cut looked like a finished reply. Handed
-            # back as a retryable network error instead, so the loop's error
-            # ladder owns it and the log says what happened. The exception is the
-            # stream a document answered, which is deterministic and is not
-            # retried. Content that did arrive is delivered as it is, with the
-            # finish reason left unknown.
-            if finish_made_up and not content_buf and not tool_call_slots and not had_error:
-                elapsed = time.monotonic() - attempt_t0
-                reasoning_chars = sum(len(part) for part in reasoning_buf)
-                # A cut is worth asking again: the connection may come back. A
-                # document answer is not -- the protocol it showed is the one the
-                # provider will send next time too, so a retry spends a ladder of
-                # waits to be refused identically, and tells the reader about the
-                # retry before it ever tells them what to check. Same family as
-                # ``auth`` and ``billing``, which are not retried either. Both
-                # keep ``should_fallback``: another model may speak the endpoint.
-                answered_document = _answered_with_a_document(record)
-                cut_category, cut_detail = _cut_account(answered_document, elapsed, reasoning_chars)
-                stop_thinking()
-                cut_verdict: ErrorClassification | None = ErrorClassification(
-                    cut_category,
-                    retryable=answered_document is None,
-                    should_fallback=True,
+                # The upstream closed the stream before its terminal chunk and nothing
+                # deliverable had arrived: a reply cut mid-thought, not an empty reply
+                # the model finished. Measured on 2026-09-06: nine deck-build calls
+                # ended this way at 307-314 s each with 11-15k reasoning tokens and no
+                # content, and the empty-reply recovery re-sent the same request
+                # five more times because the cut looked like a finished reply. Handed
+                # back as a retryable network error instead, so the loop's error
+                # ladder owns it and the log says what happened. The exception is the
+                # stream a document answered, which is deterministic and is not
+                # retried. Content that did arrive is delivered as it is, with the
+                # finish reason left unknown.
+                if finish_made_up and not content_buf and not tool_call_slots and not had_error:
+                    elapsed = time.monotonic() - attempt_t0
+                    reasoning_chars = sum(len(part) for part in reasoning_buf)
+                    # A cut is worth asking again: the connection may come back. A
+                    # document answer is not -- the protocol it showed is the one the
+                    # provider will send next time too, so a retry spends a ladder of
+                    # waits to be refused identically, and tells the reader about the
+                    # retry before it ever tells them what to check. Same family as
+                    # ``auth`` and ``billing``, which are not retried either. Both
+                    # keep ``should_fallback``: another model may speak the endpoint.
+                    answered_document = _answered_with_a_document(record)
+                    cut_category, cut_detail = _cut_account(answered_document, elapsed, reasoning_chars)
+                    stop_thinking()
+                    cut_verdict: ErrorClassification | None = ErrorClassification(
+                        cut_category,
+                        retryable=answered_document is None,
+                        should_fallback=True,
+                    )
+                    if rendered() and not retry_after_output:
+                        # The thought is already on the watcher's screen, so the
+                        # caller's ladder asking again would draw a second one. The
+                        # same rule the raising exits below hold, spent here because
+                        # this exit hands the failure back rather than raising.
+                        cut_verdict = _spent(cut_verdict, provider, None)
+                        logger.warning("the cut stream had already rendered its reasoning; not asking again")
+                    # In the canonical error shape, so the readers of that shape (the
+                    # loop's failure report, the CLI's diagnosis) keep this account.
+                    # The provider's own name goes in with it: the advice says to
+                    # check a provider's settings, and a reader running more than one
+                    # needs to know which.
+                    return LLMResponse(
+                        content=canonical_llm_error(cut_category, getattr(provider, "provider_name", None), cut_detail),
+                        finish_reason="error",
+                        error_classification=cut_verdict,
+                        usage=final_usage or {},
+                        reasoning_ms=reasoning_ms,
+                        call_record=record,
+                    )
+                # Asked inside the attempt loop so the answer can be acted on. The
+                # verdict requires that nothing was emitted, so a second attempt
+                # duplicates no rendered output -- the same condition the reconnect
+                # below already tests before retrying a mid-stream error. A
+                # reconnect is the cheap answer and is tried while attempts remain;
+                # once they are spent the verdict is handed back as a retryable
+                # error response, which the loop waits out on its own ladder, or
+                # answers with a fallback model, before it gives the turn up.
+                transport_evidence = _transport_failed(
+                    upstream_finish_reason, content_buf, reasoning_buf, tool_call_slots, final_usage, messages
                 )
-                if rendered() and not retry_after_output:
-                    # The thought is already on the watcher's screen, so the
-                    # caller's ladder asking again would draw a second one. The
-                    # same rule the raising exits below hold, spent here because
-                    # this exit hands the failure back rather than raising.
-                    cut_verdict = _spent(cut_verdict, provider, None)
-                    logger.warning("the cut stream had already rendered its reasoning; not asking again")
-                # In the canonical error shape, so the readers of that shape (the
-                # loop's failure report, the CLI's diagnosis) keep this account.
-                # The provider's own name goes in with it: the advice says to
-                # check a provider's settings, and a reader running more than one
-                # needs to know which.
-                return LLMResponse(
-                    content=canonical_llm_error(cut_category, getattr(provider, "provider_name", None), cut_detail),
-                    finish_reason="error",
-                    error_classification=cut_verdict,
-                    usage=final_usage or {},
-                    reasoning_ms=reasoning_ms,
-                    call_record=record,
-                )
-            # Asked inside the attempt loop so the answer can be acted on. The
-            # verdict requires that nothing was emitted, so a second attempt
-            # duplicates no rendered output -- the same condition the reconnect
-            # below already tests before retrying a mid-stream error. A
-            # reconnect is the cheap answer and is tried while attempts remain;
-            # once they are spent the verdict is handed back as a retryable
-            # error response, which the loop waits out on its own ladder, or
-            # answers with a fallback model, before it gives the turn up.
-            transport_evidence = _transport_failed(
-                upstream_finish_reason, content_buf, reasoning_buf, tool_call_slots, final_usage, messages
-            )
-            if attempt < max_reconnects and transport_evidence:
-                logger.warning(
-                    "upstream reported a failed call as a normal end (attempt {}/{}), reconnecting",
-                    attempt + 1,
-                    max_reconnects + 1,
-                )
-                reset_attempt()
-                continue
-            break
-        except TimeoutError as exc:
-            # The idle cap already waited the full timeout; reconnecting would
-            # double an already-long stall, so a stall ends the call. After output
-            # it is not asked again either, unless the caller asked for a retry:
-            # handed back as a retryable response, the loop's own ladder asked again
-            # and a person watching the stream saw the words twice, which is the rule
-            # the branch below holds and this one did not. What the reader saw is
-            # handed back as the answer so far, or the stall raised when it is not one.
-            if rendered() and not retry_after_output:
-                return await _cut_or_raise(exc, produced())
-            # Classified from the live exception rather than a fresh
-            # TimeoutError: a first-byte timeout says which bound it was and how
-            # long it waited, and throwing that away left the loop logging an
-            # error whose message was the empty string, which is how fifteen
-            # minutes of silence came to be recorded as nothing at all. The words
-            # that had streamed are not the content here -- a failed call's
-            # content is the account of the failure, and the caller keeps its own
-            # copy of what the reader already saw.
-            classification = provider.classify_error(exc)
-            return LLMResponse(
-                content=format_llm_error(exc, classification),
-                finish_reason="error",
-                error_classification=classification,
-                usage=final_usage or {},
-                call_record=record,
-            )
-        except Exception as exc:
-            # Every path out of here but two leaves the provider's own exception to
-            # reach the caller unchanged: per N-TURNFAILED the turn must fail (the
-            # lane emits TurnFailed) rather than resolve into a "Sorry" text reply.
-            # The two are the error response `strip_images` asks for below, and the
-            # answer the reader already saw, which a caller that can continue it is
-            # handed instead.
-            emitted = rendered()
-            if emitted and not retry_after_output:
-                return await _cut_or_raise(exc, produced())
-            # Duck-typed providers need not implement classify_error; treat a
-            # missing classifier as fatal so the real error surfaces instead of
-            # an AttributeError raised from inside this handler.
-            classify = getattr(provider, "classify_error", None)
-            classification = classify(exc) if classify is not None else None
-            if classification is None:
+                if attempt < max_reconnects and transport_evidence:
+                    logger.warning(
+                        "upstream reported a failed call as a normal end (attempt {}/{}), reconnecting",
+                        attempt + 1,
+                        max_reconnects + 1,
+                    )
+                    reset_attempt()
+                    continue
+                break
+            except (asyncio.CancelledError, LLMDeadlineExceeded) as exc:
+                budget = current_deadline()
+                if budget is not None and budget.expired():
+                    partial = await _hand_back(produced(), "LLM deadline exceeded")
+                    if partial is not None:
+                        raise LLMDeadlineExceeded(partial_response=partial) from exc
                 raise
-            if emitted and classification.retryable:
-                # Asked for by an unattended caller: the words already streamed are
-                # produced again, which its machine client does not mind, against a
-                # turn with hours of work behind it ending on a dropped connection.
-                logger.warning(
-                    "Stream LLM error [{}] after {} chars of output; the caller asked to retry anyway: {}",
-                    classification.category,
-                    sum(len(part) for part in content_buf),
-                    exc,
-                )
-                reset_attempt()
-            if classification.strip_images or (classification.should_compress and not emitted):
-                # The recoveries this function cannot make: the picture has to
-                # come out of the messages it only reads, and so does the history
-                # a too-long prompt carries. Handed back as the error response the
-                # loop's shrink-and-retry acts on; raising ended a deck build on
-                # the first render an endpoint refused for its size, and ended a
-                # long streamed turn on its first context overflow, and waiting
-                # would have shrunk neither.
+            except TimeoutError as exc:
+                # The idle cap already waited the full timeout; reconnecting would
+                # double an already-long stall, so a stall ends the call. After output
+                # it is not asked again either, unless the caller asked for a retry:
+                # handed back as a retryable response, the loop's own ladder asked again
+                # and a person watching the stream saw the words twice, which is the rule
+                # the branch below holds and this one did not. What the reader saw is
+                # handed back as the answer so far, or the stall raised when it is not one.
+                if rendered() and not retry_after_output:
+                    return await _cut_or_raise(exc, produced())
+                # Classified from the live exception rather than a fresh
+                # TimeoutError: a first-byte timeout says which bound it was and how
+                # long it waited, and throwing that away left the loop logging an
+                # error whose message was the empty string, which is how fifteen
+                # minutes of silence came to be recorded as nothing at all. The words
+                # that had streamed are not the content here -- a failed call's
+                # content is the account of the failure, and the caller keeps its own
+                # copy of what the reader already saw.
+                classification = provider.classify_error(exc)
                 return LLMResponse(
-                    content=canonical_llm_error(classification.category, None, str(exc)),
+                    content=format_llm_error(exc, classification),
                     finish_reason="error",
                     error_classification=classification,
                     usage=final_usage or {},
                     call_record=record,
                 )
-            if not classification.retryable:
-                raise
-            if attempt < max_reconnects:
+            except Exception as exc:
+                # Every path out of here but two leaves the provider's own exception to
+                # reach the caller unchanged: per N-TURNFAILED the turn must fail (the
+                # lane emits TurnFailed) rather than resolve into a "Sorry" text reply.
+                # The two are the error response `strip_images` asks for below, and the
+                # answer the reader already saw, which a caller that can continue it is
+                # handed instead.
+                emitted = rendered()
+                if emitted and not retry_after_output:
+                    return await _cut_or_raise(exc, produced())
+                # Duck-typed providers need not implement classify_error; treat a
+                # missing classifier as fatal so the real error surfaces instead of
+                # an AttributeError raised from inside this handler.
+                classify = getattr(provider, "classify_error", None)
+                classification = classify(exc) if classify is not None else None
+                if classification is None:
+                    raise
+                if emitted and classification.retryable:
+                    # Asked for by an unattended caller: the words already streamed are
+                    # produced again, which its machine client does not mind, against a
+                    # turn with hours of work behind it ending on a dropped connection.
+                    logger.warning(
+                        "Stream LLM error [{}] after {} chars of output; the caller asked to retry anyway: {}",
+                        classification.category,
+                        sum(len(part) for part in content_buf),
+                        exc,
+                    )
+                    reset_attempt()
+                if classification.strip_images or (classification.should_compress and not emitted):
+                    # The recoveries this function cannot make: the picture has to
+                    # come out of the messages it only reads, and so does the history
+                    # a too-long prompt carries. Handed back as the error response the
+                    # loop's shrink-and-retry acts on; raising ended a deck build on
+                    # the first render an endpoint refused for its size, and ended a
+                    # long streamed turn on its first context overflow, and waiting
+                    # would have shrunk neither.
+                    return LLMResponse(
+                        content=canonical_llm_error(classification.category, None, str(exc)),
+                        finish_reason="error",
+                        error_classification=classification,
+                        usage=final_usage or {},
+                        call_record=record,
+                    )
+                if not classification.retryable:
+                    raise
+                if attempt < max_reconnects:
+                    logger.warning(
+                        "Stream LLM error [{}] before first delta (attempt {}/{}), reconnecting: {}",
+                        classification.category,
+                        attempt + 1,
+                        max_reconnects + 1,
+                        exc,
+                    )
+                    reset_attempt()
+                    continue
+                # The reconnects were spent on a failure that is still transient. The
+                # provider's ladder is seconds long and right for a dropped connection;
+                # a gateway serving error pages for a few minutes outlasts it, and one
+                # measured deck build lost 62 minutes of work to a 40-second outage
+                # here. So the loop's longer ladder is waited out before the turn fails.
+                waited = attempt - max_reconnects
+                if waited >= len(retry_delays):
+                    raise
+                delay = retry_delays[waited]
                 logger.warning(
-                    "Stream LLM error [{}] before first delta (attempt {}/{}), reconnecting: {}",
+                    "Stream LLM error [{}] outlasted the reconnects; asking again in {:.0f}s (wait {}/{}): {}",
                     classification.category,
-                    attempt + 1,
-                    max_reconnects + 1,
+                    delay,
+                    waited + 1,
+                    len(retry_delays),
                     exc,
                 )
                 reset_attempt()
-                continue
-            # The reconnects were spent on a failure that is still transient. The
-            # provider's ladder is seconds long and right for a dropped connection;
-            # a gateway serving error pages for a few minutes outlasts it, and one
-            # measured deck build lost 62 minutes of work to a 40-second outage
-            # here. So the loop's longer ladder is waited out before the turn fails.
-            waited = attempt - max_reconnects
-            if waited >= len(retry_delays):
-                raise
-            delay = retry_delays[waited]
-            logger.warning(
-                "Stream LLM error [{}] outlasted the reconnects; asking again in {:.0f}s (wait {}/{}): {}",
-                classification.category,
-                delay,
-                waited + 1,
-                len(retry_delays),
-                exc,
-            )
-            reset_attempt()
-            await asyncio.sleep(delay)
+                await deadline_sleep(delay)
 
-    if had_error:
-        return await _answer_to_error_delta(
-            produced(),
-            error_content=error_content,
-            error_classification=error_classification,
-            after_output=rendered() and not retry_after_output,
+        if had_error:
+            return await _answer_to_error_delta(
+                produced(),
+                error_content=error_content,
+                error_classification=error_classification,
+                after_output=rendered() and not retry_after_output,
+            )
+
+        if transport_evidence:
+            # The reconnects are spent and the verdict still stands. Reported the way
+            # the non-streaming exit reports it: handed back as an empty reply it
+            # would read as the model's own, when the evidence says the request was
+            # never processed.
+            logger.warning("upstream reported a failed call as a normal end: {}", transport_evidence)
+            return transport_failure_response(transport_evidence, usage=final_usage or {}, call_record=record)
+
+        tool_calls = _finalize_tool_calls(tool_call_slots)
+
+        # Asked of the same owner the request body asks, rather than passed in: the
+        # loop calls chat_stream with no ceiling, and the provider resolves its own
+        # from this function. Two calls to one owner agree by construction, which is
+        # why ``send_max_tokens`` exists; leaving it out is what made every one of a
+        # deck run's truncation lines read ``max_tokens=None``.
+        sent_max_tokens, truncated = flag_truncation(
+            finish_reason=upstream_finish_reason,
+            usage=final_usage,
+            tool_calls=tool_calls,
+            sent=stream_kwargs.get("max_tokens")
+            or send_max_tokens(
+                getattr(provider, "generation", None),
+                getattr(provider, "wire_model_id", lambda m: m)(model or getattr(provider, "default_model", "") or ""),
+            ),
+            truncation_reason=upstream_truncation_reason,
         )
 
-    if transport_evidence:
-        # The reconnects are spent and the verdict still stands. Reported the way
-        # the non-streaming exit reports it: handed back as an empty reply it
-        # would read as the model's own, when the evidence says the request was
-        # never processed.
-        logger.warning("upstream reported a failed call as a normal end: {}", transport_evidence)
-        return transport_failure_response(transport_evidence, usage=final_usage or {}, call_record=record)
+        # No terminal reason arrived means none may be fabricated: a reply that died
+        # mid-stream has to stay distinguishable from one that finished.
+        finish_reason = upstream_finish_reason or "unknown"
 
-    tool_calls = _finalize_tool_calls(tool_call_slots)
+        # A call that emitted nothing but thought still thought for a measurable
+        # time; the end of the stream is where that thought stopped.
+        stop_thinking()
 
-    # Asked of the same owner the request body asks, rather than passed in: the
-    # loop calls chat_stream with no ceiling, and the provider resolves its own
-    # from this function. Two calls to one owner agree by construction, which is
-    # why ``send_max_tokens`` exists; leaving it out is what made every one of a
-    # deck run's truncation lines read ``max_tokens=None``.
-    sent_max_tokens, truncated = flag_truncation(
-        finish_reason=upstream_finish_reason,
-        usage=final_usage,
-        tool_calls=tool_calls,
-        sent=stream_kwargs.get("max_tokens")
-        or send_max_tokens(
-            getattr(provider, "generation", None),
-            getattr(provider, "wire_model_id", lambda m: m)(model or getattr(provider, "default_model", "") or ""),
-        ),
-        truncation_reason=upstream_truncation_reason,
-    )
+        content = "".join(content_buf)
+        # A held opening that the end of the stream shows was not a sentinel after
+        # all -- a reply of `<`, say -- is an answer, and goes out as one.
+        if on_token_delta is not None and not content_released and without_sentinels(content):
+            await on_token_delta(content)
+        content, reasoning_content = _split_unparsed_thought(provider, content, "".join(reasoning_buf) or None)
+        # The same fold as the non-streaming exit: a reply that is only a sentinel
+        # reaches the loop empty on both paths.
+        content = without_sentinels(content)
 
-    # No terminal reason arrived means none may be fabricated: a reply that died
-    # mid-stream has to stay distinguishable from one that finished.
-    finish_reason = upstream_finish_reason or "unknown"
-
-    # A call that emitted nothing but thought still thought for a measurable
-    # time; the end of the stream is where that thought stopped.
-    stop_thinking()
-
-    content = "".join(content_buf)
-    # A held opening that the end of the stream shows was not a sentinel after
-    # all -- a reply of `<`, say -- is an answer, and goes out as one.
-    if on_token_delta is not None and not content_released and without_sentinels(content):
-        await on_token_delta(content)
-    content, reasoning_content = _split_unparsed_thought(provider, content, "".join(reasoning_buf) or None)
-    # The same fold as the non-streaming exit: a reply that is only a sentinel
-    # reaches the loop empty on both paths.
-    content = without_sentinels(content)
-
-    # The verdict was asked inside the attempt loop, where a reconnect was still
-    # possible, and a standing one was returned above. What reaches here has no
-    # transport evidence, so an empty response is the model's own and the loop's
-    # empty-response recovery owns it rather than being pre-empted by an error.
-    return LLMResponse(
-        content=content,
-        tool_calls=tool_calls,
-        finish_reason=finish_reason,
-        usage=final_usage or {},
-        reasoning_content=reasoning_content,
-        thinking_blocks=thinking_blocks,
-        truncated=truncated,
-        truncation_reason=upstream_truncation_reason,
-        max_tokens=sent_max_tokens,
-        reasoning_ms=reasoning_ms,
-        call_record=record,
-    )
+        # The verdict was asked inside the attempt loop, where a reconnect was still
+        # possible, and a standing one was returned above. What reaches here has no
+        # transport evidence, so an empty response is the model's own and the loop's
+        # empty-response recovery owns it rather than being pre-empted by an error.
+        return LLMResponse(
+            content=content,
+            tool_calls=tool_calls,
+            finish_reason=finish_reason,
+            usage=final_usage or {},
+            reasoning_content=reasoning_content,
+            thinking_blocks=thinking_blocks,
+            truncated=truncated,
+            truncation_reason=upstream_truncation_reason,
+            max_tokens=sent_max_tokens,
+            reasoning_ms=reasoning_ms,
+            call_record=record,
+        )
 
 
 def generation_kwargs(provider: Any) -> dict[str, Any]:

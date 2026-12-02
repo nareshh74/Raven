@@ -37,7 +37,7 @@ from __future__ import annotations
 
 import json
 import os
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -97,6 +97,7 @@ def _header(*, session_key: str, agent: str, handle: str, kind: str, title: str 
         meta["title"] = title
     return {
         "_type": "metadata",
+        "ts": datetime.now(timezone.utc).isoformat(),
         "key": f"{session_key}#{agent}/{handle}",
         "created_at": now,
         "updated_at": now,
@@ -147,6 +148,9 @@ def build_turn(
     hands this turn to everos. Sharing the recipe is the point -- if the two
     drifted, the extracted memory would describe a conversation that no log on
     disk agrees with, and nothing would notice.
+
+    Every row gains a UTC ISO8601 ``ts`` if absent; legacy ``timestamp`` fields
+    and producer-supplied timestamps are retained.
     """
     turn: list[dict[str, Any]] = []
     if prompt is not None:
@@ -156,7 +160,7 @@ def build_turn(
         turn.append({"role": "assistant", "content": answer, "timestamp": datetime.now().isoformat()})
     if error is not None:
         turn.append({"role": "assistant", "content": f"[failed] {error}", "timestamp": datetime.now().isoformat()})
-    return turn
+    return [{**row, "ts": row.get("ts") or datetime.now(timezone.utc).isoformat()} for row in turn]
 
 
 def open_instance_log(

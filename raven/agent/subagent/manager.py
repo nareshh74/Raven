@@ -286,6 +286,7 @@ class SubagentManager:
         control_reachable: Callable[[], bool] | None = None,
         live_config: "LiveConfig | None" = None,
         max_iterations_fallback: "Callable[[], int | None] | None" = None,
+        llm_deadline_seconds: float | None = None,
     ):
         from raven.config.schema import LLM_ERROR_RETRY_DELAYS_DEFAULT, ExecToolConfig
 
@@ -304,6 +305,7 @@ class SubagentManager:
             LLM_ERROR_RETRY_DELAYS_DEFAULT if retry_delays is None else tuple(retry_delays)
         )
         self.retry_after_output = retry_after_output
+        self.llm_deadline_seconds = llm_deadline_seconds
         # SessionManager.session_dir, so a call record lands beside the
         # transcript of the session that made it -- including the sessions
         # whose group only the manager can resolve (raven/agent/subagent/history.py).
@@ -554,7 +556,9 @@ class SubagentManager:
             mcp_allow=getattr(row.config, "mcps", None),
             retry_delays=self.retry_delays,
             retry_after_output=self.retry_after_output,
+            llm_deadline_seconds=self.llm_deadline_seconds,
             max_iterations=self._builtin_max_iterations,
+            timeout=getattr(row.config, "timeout", None),
         )
 
     def build_role_backend(self, build: Any = None) -> "RavenLoopBackend":
@@ -582,6 +586,7 @@ class SubagentManager:
             skills_allow=getattr(build, "skills_allow", None),
             retry_delays=self.retry_delays,
             retry_after_output=self.retry_after_output,
+            llm_deadline_seconds=self.llm_deadline_seconds,
             max_iterations=self._builtin_max_iterations,
         )
 

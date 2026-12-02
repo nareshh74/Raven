@@ -60,6 +60,7 @@ class EngineWiring:
     context_config: Any = None
     runtime_config: Any = None
     context_window_tokens: int | None = None
+    llm_deadline_seconds: float | None = None
     strategies: Any = None
     skill_forge_config: Any = None
     skill_forge_router_config: Any = None

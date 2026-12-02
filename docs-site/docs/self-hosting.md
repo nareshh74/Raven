@@ -61,12 +61,33 @@ Model request timeouts live under `agents.defaults` in `config.json`:
 - `llmFirstByteTimeout` (default 120 seconds) limits the wait for the first
   response, and `streamIdleTimeout` (default 180 seconds) limits silence after
   streaming starts. These may end a request before its total budget expires.
+- `llmDeadlineSeconds` (unset by default) adds one monotonic budget for an LLM
+  decision, including provider retries, fallback models, reconnects and retry
+  waits. Tool execution starts a new decision budget. Without this setting,
+  existing per-request timeout behavior is unchanged.
 
 The call deadline applies to the native Chat Completions, Anthropic Messages,
 OpenAI Responses and Codex transports. A timeout closes the request; it does
 not guarantee that a remote model server stops its computation. Retry and
 partial-answer recovery follow the caller's existing policy, so this is a
 per-request limit rather than a limit on the whole multi-agent workflow.
+
+Async timeouts cannot interrupt synchronous code that freezes the event loop.
+The gateway updates an event-loop heartbeat every 0.5 seconds. A daemon thread
+polls it every second, warns after 5 seconds and dumps all thread stacks after
+15 seconds to `gateway-hangs.log` beside `gateway.log`, at most once per 60
+seconds. Configure these positive second values under `gateway` with
+`watchdogInterval`, `watchdogPollInterval`, `watchdogWarnThreshold`,
+`watchdogThreshold` and `watchdogDumpInterval`, respectively.
+
+In-process subagents default to a 900-second wall-clock cap. Set `timeout` on
+the matching `subagents.agents` builtin entry to change it; a task charter can
+tighten the cap. Cancellation cleans up the run, transcript rows carry UTC
+`ts` timestamps, and gateway lifecycle logs include elapsed time.
+
+EverOS recall failures open a readiness breaker for 10, 30, 60 and then 300
+seconds between attempts. A successful health check alone cannot close it:
+one successful recall canary must demonstrate that retrieval has recovered.
 
 ## <span class="em-section-icon em-section-icon--build" aria-hidden="true"></span>Build a Docker image
 

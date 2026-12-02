@@ -20,7 +20,7 @@ import tempfile
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import pytest
 from pydantic import ValidationError
@@ -3238,6 +3238,267 @@ async def test_a_builtin_run_records_what_it_did_on_the_way(tmp_path) -> None:
     roles = [m.get("role") for m in did.transcript]
     assert roles == ["assistant", "tool"], "the tool call and its result, which is what was missing"
     assert not [m for m in did.transcript if str(m.get("content") or "") == "do it"], "the reader adds the prompt"
+
+
+def test_builtin_timeout_config_reaches_backend(tmp_path) -> None:
+    mgr = SubagentManager(
+        provider=_StubProvider(), workspace=tmp_path,
+        agents=[BuiltinAgentConfig(name=GENERIC_AGENT, timeout=13)],
+    )
+    assert mgr.registry.backend(GENERIC_AGENT).timeout == 13
+
+
+async def test_builtin_deadline_reaps_and_logs(tmp_path, monkeypatch) -> None:
+    from loguru import logger
+    from raven.agent.subagent import activity
+    from raven.agent.subagent.backends import raven_loop
+    from raven.agent.subagent.backends.base import IN_SUBAGENT_RUN
+    from raven.agent.subagent.live_control import LiveDelegation
+
+    backend = raven_loop.RavenLoopBackend(provider=_StubProvider(), model="stub", agent_home=tmp_path, timeout=0.02)
+    cancelled = asyncio.Event()
+    reaped = []
+    logs = []
+
+    async def blocked(*args, **kwargs):
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cancelled.set()
+
+    async def reap(session, execution):
+        reaped.append((session, execution))
+        return ""
+
+    monkeypatch.setattr(backend, "_run", blocked)
+    monkeypatch.setattr(raven_loop, "reap_execution", reap)
+    control = LiveDelegation(call_id="call", agent="Coder", instance="x", interrupt=lambda: None)
+    sink = logger.add(lambda message: logs.append(str(message)))
+    try:
+        with activity.collecting() as did:
+            did.control = control
+            with pytest.raises(TimeoutError, match="Subagent id timed out after 0.02s"):
+                await backend.run("task", task_id="id", workspace=tmp_path, executor=None, session_key="session")
+            assert control.report_now is None
+    finally:
+        logger.remove(sink)
+    assert cancelled.is_set()
+    assert len(reaped) == 1 and reaped[0][0] == "session" and reaped[0][1] == did.uid
+    assert not IN_SUBAGENT_RUN.get()
+    assert any("Subagent [id] started" in line for line in logs)
+    assert any("Subagent [id] timed out after" in line for line in logs)
+
+
+async def test_builtin_cap_when_worker_suppresses_cancellation(tmp_path, monkeypatch) -> None:
+    from raven.agent.subagent.backends import raven_loop
+
+    backend = raven_loop.RavenLoopBackend(provider=_StubProvider(), model="stub", agent_home=tmp_path, timeout=0.01)
+    async def suppress(*args, **kwargs):
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            return "late result"
+    monkeypatch.setattr(backend, "_run", suppress)
+    monkeypatch.setattr(raven_loop, "reap_execution", AsyncMock())
+    with pytest.raises(TimeoutError, match="Subagent id timed out"):
+        await backend.run("task", task_id="id", workspace=tmp_path, executor=None)
+
+
+async def test_builtin_external_cancel_and_provider_timeout(tmp_path, monkeypatch) -> None:
+    from raven.agent.subagent.backends import raven_loop
+
+    backend = raven_loop.RavenLoopBackend(provider=_StubProvider(), model="stub", agent_home=tmp_path, timeout=30)
+    entered = asyncio.Event()
+    reaped = []
+
+    async def blocked(*args, **kwargs):
+        entered.set()
+        await asyncio.Event().wait()
+
+    async def reap(session, execution):
+        reaped.append((session, execution))
+        return ""
+
+    monkeypatch.setattr(backend, "_run", blocked)
+    monkeypatch.setattr(raven_loop, "reap_execution", reap)
+    task = asyncio.create_task(backend.run("task", task_id="id", workspace=tmp_path, executor=None))
+    await entered.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert len(reaped) == 1 and reaped[0][1]
+
+    async def fail(*args, **kwargs):
+        raise TimeoutError("provider timeout")
+
+    monkeypatch.setattr(backend, "_run", fail)
+    with pytest.raises(TimeoutError, match="^provider timeout$"):
+        await backend.run("task", task_id="id", workspace=tmp_path, executor=None)
+    assert len(reaped) == 1
+
+
+@pytest.mark.parametrize("stage", ["provider", "tool"])
+@pytest.mark.parametrize("ending", ["timeout", "cancel"])
+async def test_builtin_cap_cancels_inflight_work_without_leaking_tasks(
+    tmp_path, monkeypatch, stage, ending,
+) -> None:
+    from raven.agent.subagent.backends import raven_loop
+    from raven.agent.subagent.backends.base import IN_SUBAGENT_RUN
+    from raven.agent.tools.filesystem import ListDirTool
+
+    entered = asyncio.Event()
+    cleaned = asyncio.Event()
+
+    async def blocked():
+        entered.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            await asyncio.sleep(0)
+            cleaned.set()
+
+    class BlockingProvider(_ToolThenAnswerProvider):
+        async def chat(self, messages, tools=None, model=None, **kwargs):
+            if stage == "provider":
+                await blocked()
+            return await super().chat(messages, tools=tools, model=model, **kwargs)
+
+    async def blocked_tool(self, **kwargs):
+        await blocked()
+
+    monkeypatch.setattr(ListDirTool, "execute", blocked_tool)
+    reap = AsyncMock()
+    monkeypatch.setattr(raven_loop, "reap_execution", reap)
+    backend = raven_loop.RavenLoopBackend(
+        provider=BlockingProvider(), model="stub", agent_home=tmp_path,
+        timeout=0.1 if ending == "timeout" else 30,
+    )
+    before = asyncio.all_tasks()
+    task = asyncio.create_task(backend.run("task", task_id="id", workspace=tmp_path, executor=None))
+    try:
+        await asyncio.wait_for(entered.wait(), 2)
+        if ending == "cancel":
+            task.cancel()
+        with pytest.raises(
+            TimeoutError if ending == "timeout" else asyncio.CancelledError,
+            match="Subagent id timed out" if ending == "timeout" else None,
+        ):
+            await task
+        assert cleaned.is_set()
+        reap.assert_awaited_once()
+        assert reap.await_args.args[0] == "id"
+        assert reap.await_args.args[1]
+        assert not IN_SUBAGENT_RUN.get()
+        assert not (asyncio.all_tasks() - before)
+    finally:
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.parametrize("failure", [None, RuntimeError("provider unavailable")])
+async def test_builtin_terminal_lifecycle_logs_include_elapsed(tmp_path, monkeypatch, failure) -> None:
+    from loguru import logger
+    from raven.agent.subagent.backends import raven_loop
+
+    backend = raven_loop.RavenLoopBackend(provider=_StubProvider(), model="stub", agent_home=tmp_path)
+
+    async def finish(*args, **kwargs):
+        if failure is not None:
+            raise failure
+        return "done"
+
+    monkeypatch.setattr(backend, "_run", finish)
+    logs = []
+    sink = logger.add(lambda message: logs.append(message.record["message"]))
+    try:
+        if failure is not None:
+            with pytest.raises(RuntimeError, match="provider unavailable"):
+                await backend.run("task", task_id="id", workspace=tmp_path, executor=None)
+        else:
+            assert await backend.run("task", task_id="id", workspace=tmp_path, executor=None) == "done"
+    finally:
+        logger.remove(sink)
+    terminal = "failed" if failure is not None else "completed"
+    assert logs[0] == "Subagent [id] started"
+    assert any(re.match(rf"Subagent \[id\] {terminal} after \d+\.\d{{3}}s", line) for line in logs)
+    assert not any(("completed" if failure else "failed") in line for line in logs)
+
+
+async def test_builtin_timeout_finishes_spawn_and_removes_live_controls(tmp_path, monkeypatch) -> None:
+    from raven.agent.subagent.backends import raven_loop
+
+    cancelled = asyncio.Event()
+
+    class BlockingProvider(_ToolThenAnswerProvider):
+        async def chat(self, messages, tools=None, model=None, **kwargs):
+            try:
+                await asyncio.Event().wait()
+            finally:
+                cancelled.set()
+
+    provider = BlockingProvider()
+    backend = raven_loop.RavenLoopBackend(
+        provider=provider, model="stub", agent_home=tmp_path, timeout=0.1,
+    )
+    monkeypatch.setattr(manager_mod, "build_executor", lambda *a, **k: _RecordingExecutor())
+    manager = SubagentManager(provider=provider, workspace=tmp_path)
+    manager._resolve_backend = lambda agent: backend
+    submitted = []
+    manager.set_submit(submitted.append)
+    before = asyncio.all_tasks()
+    task_id = await _spawn(manager)
+    await asyncio.wait_for(_drain(manager), 3)
+    await _drain_record_tasks(manager)
+
+    assert cancelled.is_set()
+    assert not manager._running_tasks
+    assert len(submitted) == 1
+    assert f"Subagent {task_id} timed out after 0.1s" in submitted[0].text
+    assert not (asyncio.all_tasks() - before)
+
+
+async def test_builtin_transcript_utc_and_no_provider_pollution(tmp_path, monkeypatch) -> None:
+    from datetime import datetime, timedelta
+    from raven.agent.subagent import activity
+    from raven.agent.subagent.backends.raven_loop import RavenLoopBackend
+
+    class InspectProvider(_ToolThenAnswerProvider):
+        async def chat(self, messages, tools=None, model=None, **kwargs):
+            assert all("ts" not in row for row in messages)
+            return await super().chat(messages, tools=tools, model=model, **kwargs)
+
+    publications = []
+    original = activity.note_transcript
+
+    def observe(rows):
+        publications.append([dict(row) for row in rows])
+        original(rows)
+
+    monkeypatch.setattr(activity, "note_transcript", observe)
+    histories = []
+    backend = RavenLoopBackend(provider=InspectProvider(), model="stub", agent_home=tmp_path)
+    assert backend.timeout == 900
+    with activity.collecting() as did:
+        result = await backend.run("do it", task_id="id", workspace=tmp_path, executor=None, on_messages=histories.append)
+    assert result == "final answer"
+    assert [row["role"] for row in publications[0]] == ["assistant"]
+    assert [row["role"] for row in did.transcript] == ["assistant", "tool"]
+    assert all(datetime.fromisoformat(row["ts"]).utcoffset() == timedelta(0) for row in did.transcript)
+    assert publications[0][0]["ts"] == did.transcript[0]["ts"]
+    assert histories and all("ts" not in row for history in histories for row in history)
+
+
+def test_instance_log_all_rows_have_utc_ts(tmp_path) -> None:
+    from datetime import datetime, timedelta
+    from raven.agent.subagent.instance_log import append_turn, transcript_path
+
+    event = {"role": "tool", "content": "ok", "ts": "2025-01-01T00:00:00+00:00"}
+    turn = append_turn(tmp_path, agent="Coder", handle="h", session_key="s", kind="spawn", prompt="task", messages=[event], answer="done")
+    rows = [json.loads(line) for line in transcript_path(tmp_path, "Coder", "h").read_text(encoding="utf-8").splitlines()]
+    assert rows[1:] == turn
+    assert all(datetime.fromisoformat(row["ts"]).utcoffset() == timedelta(0) for row in rows)
+    assert rows[2]["ts"] == event["ts"]
 
 
 async def test_a_resumed_builtin_run_records_only_its_own_turns(tmp_path) -> None:

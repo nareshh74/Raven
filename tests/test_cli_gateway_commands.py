@@ -18,6 +18,62 @@ from raven.config.loader import set_config_path
 runner = CliRunner()
 
 
+@pytest.mark.parametrize("outcome", ["success", "failure", "cancel", "start_failure"])
+def test_watchdog_wraps_gateway_and_stops_on_every_exit(tmp_path, monkeypatch, outcome):
+    import ast
+    import asyncio
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from raven.cli import gateway_commands
+    from raven.config.schema import GatewayConfig
+    from raven.gateway import watchdog
+
+    tree = ast.parse(Path(gateway_commands.__file__).read_text(encoding="utf-8"))
+    wrapper = next(n for n in ast.walk(tree) if isinstance(n, ast.AsyncFunctionDef) and n.name == "run_with_watchdog")
+    owner = next(
+        n for n in ast.walk(tree)
+        if isinstance(n, ast.FunctionDef) and wrapper in n.body
+    )
+    start = next(
+        i for i, n in enumerate(owner.body)
+        if isinstance(n, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "watchdog" for t in n.targets)
+    )
+    factory = Mock()
+    monkeypatch.setattr(watchdog, "LoopWatchdog", factory)
+    if outcome == "start_failure":
+        factory.return_value.start.side_effect = RuntimeError("start failed")
+
+    async def run():
+        factory.return_value.start.assert_called_once()
+        if outcome == "failure":
+            raise RuntimeError("gateway failed")
+        if outcome == "cancel":
+            raise asyncio.CancelledError
+
+    namespace = {
+        "asyncio": asyncio,
+        "bounded_asyncio": SimpleNamespace(run=asyncio.run),
+        "config": SimpleNamespace(gateway=GatewayConfig()),
+        "log_path": tmp_path / "gateway.log",
+        "run": run,
+    }
+    harness = ast.FunctionDef(
+        name="harness",
+        args=ast.arguments(posonlyargs=[], args=[], kwonlyargs=[], kw_defaults=[], defaults=[]),
+        body=owner.body[start:],
+        decorator_list=[],
+    )
+    exec(compile(ast.fix_missing_locations(ast.Module(body=[harness], type_ignores=[])), "<watchdog>", "exec"), namespace)
+    if outcome == "success":
+        namespace["harness"]()
+    else:
+        with pytest.raises(asyncio.CancelledError if outcome == "cancel" else RuntimeError):
+            namespace["harness"]()
+    factory.return_value.stop.assert_called_once()
+    assert factory.call_args.args[1] == tmp_path / "gateway-hangs.log"
+
+
 def _binding_namespace(tmp_path):
     import ast
     from types import SimpleNamespace
