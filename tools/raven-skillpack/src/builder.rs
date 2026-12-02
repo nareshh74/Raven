@@ -47,6 +47,59 @@ pub struct DoctorReport {
     pub targets: Vec<DoctorTargetStatus>,
 }
 
+pub fn resolve_release_dir(path: &Path) -> Result<PathBuf> {
+    let pointer = path.join("release_pointer.json");
+    if !pointer.exists() {
+        return Ok(path.to_path_buf());
+    }
+    let digest: String = serde_json::from_str(&fs::read_to_string(pointer)?)?;
+    if digest.len() != 16 || !digest.bytes().all(|c| c.is_ascii_hexdigit()) {
+        bail!("invalid current release pointer");
+    }
+    let target = path
+        .parent()
+        .context("current pointer needs a parent")?
+        .join(&digest);
+    let rel: ReleaseManifest =
+        serde_json::from_str(&fs::read_to_string(target.join("release_manifest.json"))?)?;
+    if rel.pack_digest != digest {
+        bail!("current pointer digest mismatch");
+    }
+    Ok(target)
+}
+
+pub fn update_current_pointer(release_dir: &Path) -> Result<PathBuf> {
+    let resolved = resolve_release_dir(release_dir)?;
+    let manifest = crate::router::load_release_manifest(&resolved)?;
+    let parent = resolved.parent().context("release has no parent")?;
+    if resolved.file_name().and_then(|s| s.to_str()) != Some(&manifest.pack_digest) {
+        bail!("stable current pointer requires a content-addressed release directory");
+    }
+    let current = parent.join("current");
+    if current.exists() {
+        let metadata = fs::symlink_metadata(&current)?;
+        #[cfg(windows)]
+        let linked = {
+            use std::os::windows::fs::MetadataExt;
+            metadata.file_attributes() & 0x400 != 0
+        };
+        #[cfg(not(windows))]
+        let linked = metadata.file_type().is_symlink();
+        if linked {
+            if fs::canonicalize(&current)? == fs::canonicalize(&resolved)? {
+                return Ok(current);
+            }
+            bail!("existing current symlink/junction must be migrated explicitly");
+        }
+    }
+    fs::create_dir_all(&current)?;
+    crate::sync::atomic_write_string(
+        &current.join("release_pointer.json"),
+        &serde_json::to_string(&manifest.pack_digest)?,
+    )?;
+    Ok(current)
+}
+
 pub fn render_startup_block(skills: &[ManifestSkill], include_coding: bool) -> Result<String> {
     let mut tier0: Vec<&ManifestSkill> = skills
         .iter()
@@ -274,6 +327,9 @@ pub fn build_release(manifest_path: &Path, out_root: &Path) -> Result<BuildRepor
 }
 
 pub fn run_doctor(release_dir: &Path, targets_path: &Path) -> Result<DoctorReport> {
+    crate::catalog::fts_self_test()?;
+    let resolved = resolve_release_dir(release_dir)?;
+    let release_dir = resolved.as_path();
     let manifest_raw = fs::read_to_string(release_dir.join("release_manifest.json"))
         .with_context(|| format!("reading release_manifest.json in {}", release_dir.display()))?;
     let rel: ReleaseManifest = serde_json::from_str(&manifest_raw)?;

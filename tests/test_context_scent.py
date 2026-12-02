@@ -251,7 +251,7 @@ async def test_find_skill_handles_missing_query_router_and_errors():
     out = await FindSkillTool(lambda: _Router(raise_=True)).execute(query="x")
     assert out.startswith("Error")
     out = await FindSkillTool(lambda: _Router([])).execute(query="x")
-    assert "No matching skills" in out
+    assert "no_match" in out
 
 
 def test_find_skill_description_matches_what_is_wired():

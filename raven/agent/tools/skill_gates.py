@@ -19,6 +19,7 @@ import asyncio
 import contextlib
 import inspect
 import os
+import posixpath
 import re
 import shlex
 import subprocess
@@ -34,6 +35,8 @@ from raven.utils.text import parse_frontmatter
 
 DISABLE_ENV_VAR = "RAVEN_DISABLE_SKILL_GATES"
 DEFAULT_SESSION_KEY = "_default"
+TOUCHED_PATHS_MAX = 32
+_TOUCH_TOOLS = frozenset({"read_file", "edit_file", "write_file"})
 
 _GH_PREFIX = (
     r"(?:^|[\s;|&(])"
@@ -120,6 +123,7 @@ class SkillReadTracker:
         self._read_by_session: dict[str, set[str]] = {}
         self._records_by_session: dict[str, dict[str, SkillResidencyRecord]] = {}
         self._pending_batch_reads: dict[str, set[str]] = {}
+        self._touched_by_session: dict[str, dict[str, None]] = {}
         self._seq: int = 0
         self._session_key_provider = session_key_provider
 
@@ -312,10 +316,31 @@ class SkillReadTracker:
                 self._read_by_session.clear()
                 self._records_by_session.clear()
                 self._pending_batch_reads.clear()
+                self._touched_by_session.clear()
             else:
                 self._read_by_session.pop(session_key, None)
                 self._records_by_session.pop(session_key, None)
                 self._pending_batch_reads.pop(session_key, None)
+                self._touched_by_session.pop(session_key, None)
+
+    def touched_paths(self, *, session_key: str | None = None) -> tuple[str, ...]:
+        """Files this session successfully read or wrote, oldest first (cap ``TOUCHED_PATHS_MAX``)."""
+        key = self._resolve_session_key(session_key)
+        with self._lock:
+            return tuple(self._touched_by_session.get(key, ()))
+
+    def _touch(self, raw_path: str, key: str) -> None:
+        path = posixpath.normpath(raw_path.strip().replace("\\", "/"))
+        if path in ("", "."):
+            return
+        if os.name == "nt":
+            path = path.lower()
+        with self._lock:
+            lru = self._touched_by_session.setdefault(key, {})
+            lru.pop(path, None)
+            lru[path] = None
+            while len(lru) > TOUCHED_PATHS_MAX:
+                lru.pop(next(iter(lru)))
 
     def observe_tool_call(
         self,
@@ -328,6 +353,10 @@ class SkillReadTracker:
     ) -> str | None:
         """Record a skill read from a succeeded ``read_skill``, ``use_skill``, or ``read_file`` call."""
         extracted_name: str | None = None
+        if tool_name in _TOUCH_TOOLS:
+            touched = params.get("path") or params.get("file_path")
+            if isinstance(touched, str):
+                self._touch(touched, self._resolve_session_key(session_key))
         if tool_name in {"read_skill", "use_skill"}:
             raw = params.get("skill_id") or params.get("name")
             if isinstance(raw, str) and raw.strip():

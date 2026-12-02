@@ -4,9 +4,9 @@ use crate::bm25f::Bm25fIndex;
 use crate::ledger::{xml_escape, Ledger};
 use crate::stage_c::call_stage_c;
 use crate::types::{
-    estimate_tokens, scan_extra_catalog_dir, ManifestSkill, PackCategory, ReleaseManifest,
-    RequiredRef, RouteRequest, RouteResponse, SelectedSkillSummary, OVERSIZED_SKILL_TOKENS,
-    STAGE_C_CONFIDENCE_THRESHOLD, STAGE_C_TIMEOUT_MS, TURN_MAX_SKILLS, TURN_MAX_TOKENS,
+    estimate_tokens, ManifestSkill, PackCategory, ReleaseManifest, RequiredRef, RouteRequest,
+    RouteResponse, SelectedSkillSummary, OVERSIZED_SKILL_TOKENS, STAGE_C_CONFIDENCE_THRESHOLD,
+    STAGE_C_TIMEOUT_MS, TURN_MAX_SKILLS, TURN_MAX_TOKENS,
 };
 use anyhow::{Context, Result};
 use regex::Regex;
@@ -192,7 +192,7 @@ pub fn extract_explicit_skill_ids(prompt: &str, valid_ids: &HashSet<String>) -> 
 fn explicit_ref_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"(?:^|[\s(\[{,:;])([/$])([a-zA-Z0-9][a-zA-Z0-9._-]{0,80})\b").unwrap()
+        Regex::new(r"(?:^|[\s(\[{,:;])([/$])([a-zA-Z0-9][a-zA-Z0-9._-]{0,80}(?:/[a-zA-Z0-9][a-zA-Z0-9._-]{0,80})?)\b").unwrap()
     })
 }
 
@@ -436,7 +436,7 @@ fn simple_oneliner_re() -> &'static Regex {
 }
 
 pub fn load_release_manifest(release_dir: &Path) -> Result<ReleaseManifest> {
-    let p = release_dir.join("release_manifest.json");
+    let p = crate::builder::resolve_release_dir(release_dir)?.join("release_manifest.json");
     let raw = fs::read_to_string(&p).with_context(|| format!("reading {}", p.display()))?;
     serde_json::from_str(&raw).context("parsing release_manifest.json")
 }
@@ -448,6 +448,37 @@ pub fn route_turn(
     live_stage_c: bool,
     stage_c_endpoint: Option<&str>,
     stage_c_timeout_ms: Option<u64>,
+) -> Result<RouteResponse> {
+    route_turn_scoped(
+        release_dir,
+        db_path,
+        req,
+        live_stage_c,
+        stage_c_endpoint,
+        stage_c_timeout_ms,
+        &std::env::current_dir()?,
+    )
+}
+
+pub fn deterministic_turn_id(session_id: &str, epoch: i64, prompt: &str) -> String {
+    let normalized = prompt
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let digest = crate::types::sha256_bytes(
+        format!("turn|{}|{}|{}", session_id.trim(), epoch, normalized).as_bytes(),
+    );
+    format!("det-{}", &digest[..32])
+}
+
+pub fn route_turn_scoped(
+    release_dir: &Path,
+    db_path: &Path,
+    req: &RouteRequest,
+    live_stage_c: bool,
+    stage_c_endpoint: Option<&str>,
+    stage_c_timeout_ms: Option<u64>,
+    workspace: &Path,
 ) -> Result<RouteResponse> {
     let t0 = Instant::now();
     let release = load_release_manifest(release_dir)?;
@@ -462,12 +493,12 @@ pub fn route_turn(
     let stored_epoch = ledger.current_epoch(&req.runtime, &req.session_id)?;
     let effective_epoch = req.context_epoch.max(stored_epoch);
 
-    let cache_turn = !req.turn_id.trim().is_empty();
-    let effective_turn_id = if cache_turn {
-        req.turn_id.clone()
+    let effective_turn_id = if !req.turn_id.trim().is_empty() {
+        req.turn_id.trim().to_string()
     } else {
-        uuid::Uuid::new_v4().to_string()
+        deterministic_turn_id(&req.session_id, effective_epoch, &req.prompt)
     };
+    let cache_turn = true;
 
     if cache_turn {
         if let Some(cached) = ledger.get_cached_turn(
@@ -479,6 +510,17 @@ pub fn route_turn(
         )? {
             if let Ok(mut parsed) = serde_json::from_str::<RouteResponse>(&cached) {
                 parsed.latency_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                ledger.telemetry(
+                    &req.runtime,
+                    &req.session_id,
+                    &effective_turn_id,
+                    "route",
+                    "",
+                    "cache_hit",
+                    None,
+                    parsed.latency_ms,
+                    "ok",
+                )?;
                 return Ok(parsed);
             }
         }
@@ -503,12 +545,27 @@ pub fn route_turn(
         .collect();
 
     let mut existing_ids: HashSet<String> = catalog.iter().map(|s| s.id.clone()).collect();
-    for dir_str in &req.extra_catalog_dirs {
-        for extra in scan_extra_catalog_dir(Path::new(dir_str)) {
-            if existing_ids.insert(extra.id.clone()) {
-                catalog.push(extra);
-            }
+    let roots = crate::catalog::default_roots(
+        &crate::sync::default_home_dir(),
+        workspace,
+        &req.runtime,
+        &req.extra_catalog_dirs,
+    );
+    for mut extra in crate::catalog::search(db_path, &roots, &req.prompt)? {
+        if catalog
+            .iter()
+            .any(|s| s.id == extra.id && s.sha256 == extra.sha256)
+        {
+            continue;
         }
+        if existing_ids.contains(&extra.id) {
+            if let Some(old) = catalog.iter_mut().find(|s| s.id == extra.id) {
+                old.id = format!("manifest/{}", old.id);
+            }
+            extra.id = format!("catalog-{}/{}", &extra.sha256[..8], extra.id);
+        }
+        existing_ids.insert(extra.id.clone());
+        catalog.push(extra);
     }
 
     let by_id: HashMap<String, &ManifestSkill> =
@@ -707,6 +764,19 @@ pub fn route_turn(
         &serialized,
         cache_turn,
     )?;
+    for skill in &resp.selected_skills {
+        ledger.telemetry(
+            &req.runtime,
+            &req.session_id,
+            &effective_turn_id,
+            "route",
+            &skill.id,
+            "selected",
+            Some(skill.confidence),
+            resp.latency_ms,
+            "ok",
+        )?;
+    }
 
     Ok(resp)
 }

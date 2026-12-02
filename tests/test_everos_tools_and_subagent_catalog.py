@@ -95,4 +95,7 @@ def test_subagent_skill_catalog_passes_live_skill_forge_config(tmp_path: Path) -
         dag._workspace = str(tmp_path)
         dag._skill_catalog()
 
-    assert captured_configs == [sentinel_sf, sentinel_sf]
+    from raven.config.raven import SkillForgeConfig
+
+    # The sub-agent prompt reads the live config; the DAG catalog reads the typed block.
+    assert all(isinstance(c, SkillForgeConfig) for c in captured_configs) and len(captured_configs) == 2

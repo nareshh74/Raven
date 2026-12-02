@@ -200,7 +200,7 @@ def build_subagent_prompt(
     own.
     """
     from raven.agent.context import ContextBuilder
-    from raven.config.live import LiveConfig
+    from raven.config.live import LiveConfig, skill_forge_config
     from raven.memory_engine import LocalSkillCatalog
 
     # Transient ContextBuilder just for the runtime-context builder; the
@@ -220,7 +220,7 @@ Stay focused on the assigned task. Your final response will be reported back to 
     ]
 
     if catalog is None:
-        catalog = LocalSkillCatalog(agent_home, config=LiveConfig().get().skill_forge, start_watcher=False)
+        catalog = LocalSkillCatalog(agent_home, config=skill_forge_config(LiveConfig()), start_watcher=False)
     visible = filter_by_required_tools(catalog.registry.list_all(), tool_names)
     if skills_allow is not None:
         allowed = set(skills_allow)

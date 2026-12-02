@@ -1,7 +1,7 @@
 //! Native 5-harness hook adapter (claude, codex, copilot, dsh, hermes).
 
 use crate::ledger::Ledger;
-use crate::router::{load_release_manifest, route_turn};
+use crate::router::{load_release_manifest, route_turn_scoped};
 use crate::types::{ReleaseManifest, RouteRequest};
 use anyhow::{bail, Result};
 use regex::Regex;
@@ -38,14 +38,98 @@ pub fn handle_hook(
     db_path: &Path,
     opts: &HookOptions,
 ) -> Result<Value> {
+    let normalized = harness.trim().to_lowercase();
+    let harness = match normalized.as_str() {
+        "claude-code" | "claude_code" => "claude",
+        "github-copilot" | "github_copilot" => "copilot",
+        "hermes-agent" | "hermes_agent" => "hermes",
+        other => other,
+    };
+    let started = std::time::Instant::now();
+    let result = handle_hook_inner(harness, event, stdin_raw, release_dir, db_path, opts);
+    // Hooks are an optional accelerator: SQLite contention must never stop the host.
+    let payload: Value = serde_json::from_str(stdin_raw).unwrap_or(Value::Null);
+    if let Ok(ledger) = Ledger::open_hook(db_path) {
+        let post = matches!(
+            event,
+            "PostToolUse"
+                | "postToolUse"
+                | "post_tool_call"
+                | "PostToolUseFailure"
+                | "postToolUseFailure"
+        );
+            let session_id = extract_session_id(harness, &payload);
+            let epoch = ledger.current_epoch(harness, &session_id).unwrap_or(0);
+            let _ = ledger.telemetry(
+                harness,
+                &session_id,
+                &extract_turn_id(&payload, harness, epoch),
+            event,
+            "",
+            "hook",
+            None,
+            started.elapsed().as_secs_f64() * 1000.0,
+            if result.is_err() {
+                "error"
+            } else if post && !crate::read_tracking::succeeded(harness, event, &payload) {
+                "unverified"
+            } else {
+                "ok"
+            },
+        );
+    }
+    Ok(result.unwrap_or(Value::Null))
+}
+
+fn handle_hook_inner(
+    harness: &str,
+    event: &str,
+    stdin_raw: &str,
+    release_dir: &Path,
+    db_path: &Path,
+    opts: &HookOptions,
+) -> Result<Value> {
     let payload: Value = if stdin_raw.trim().is_empty() {
         json!({})
     } else {
-        serde_json::from_str(stdin_raw).unwrap_or_else(|_| json!({}))
+        serde_json::from_str(stdin_raw)?
     };
 
     let h = harness.trim().to_lowercase();
     let ev = event.trim();
+    let ledger = Ledger::open_hook(db_path)?;
+    if matches!(
+        ev,
+        "PostToolUse"
+            | "postToolUse"
+            | "post_tool_call"
+            | "PostToolUseFailure"
+            | "postToolUseFailure"
+    ) {
+        if crate::read_tracking::succeeded(&h, ev, &payload) {
+            let release = load_release_manifest(release_dir)?;
+            let tool = extract_str(&payload, &["tool_name", "toolName"]).unwrap_or_default();
+            let input = parse_tool_input(
+                payload
+                    .get("tool_input")
+                    .or_else(|| payload.get("toolArgs")),
+            );
+            let session_id = extract_session_id(&h, &payload);
+            let epoch = ledger.current_epoch(&h, &session_id).unwrap_or(0);
+            crate::read_tracking::mark_verified_read(
+                &h,
+                &session_id,
+                &extract_turn_id(&payload, &h, epoch),
+                &tool,
+                input.as_ref(),
+                &payload,
+                &release,
+                db_path,
+                &opts.extra_dirs,
+            )?;
+        }
+        return Ok(json!({}));
+    }
     match h.as_str() {
         "claude" | "claude-code" | "claude_code" => {
             handle_claude_family("claude", ev, &payload, release_dir, db_path, opts, false)
@@ -89,8 +173,29 @@ fn extract_session_id(harness: &str, v: &Value) -> String {
     format!("{}-default", harness)
 }
 
-fn extract_turn_id(v: &Value) -> String {
-    extract_str(v, &["prompt_id", "turn_id", "turnId", "request_id"]).unwrap_or_default()
+fn extract_turn_id(v: &Value, harness: &str, epoch: i64) -> String {
+    let keys = ["prompt_id", "turn_id", "turnId", "request_id"];
+    if let Some(id) =
+        extract_str(v, &keys).or_else(|| v.get("extra").and_then(|e| extract_str(e, &keys)))
+    {
+        return id;
+    }
+    let prompt = extract_prompt(v);
+    let marker = v
+        .get("timestamp")
+        .map(Value::to_string)
+        .or_else(|| {
+            v.pointer("/extra/conversation_history")
+                .and_then(Value::as_array)
+                .map(|h| format!("history:{}", h.len()))
+        })
+        .unwrap_or_default();
+    let base_prompt = if marker.is_empty() {
+        prompt
+    } else {
+        format!("{prompt}|{marker}")
+    };
+    crate::router::deterministic_turn_id(&extract_session_id(harness, v), epoch, &base_prompt)
 }
 
 fn parse_tool_input(v: Option<&Value>) -> Option<Value> {
@@ -324,6 +429,8 @@ fn check_gate_for_tool(
     let classes = infer_tool_classes(tool_name, tool_input);
     let ledger = Ledger::open(db_path)?;
 
+    let residency = ledger.list_residency(runtime, session_id)?;
+
     for cls in classes {
         let req_skills: Vec<String> = rel
             .skills
@@ -333,7 +440,17 @@ fn check_gate_for_tool(
                     .iter()
                     .any(|g| g.eq_ignore_ascii_case(&cls))
             })
-            .map(|s| s.id.clone())
+            .map(|s| {
+                residency
+                    .iter()
+                    .find(|r| {
+                        r.pack_digest == rel.pack_digest
+                            && r.content_digest == s.sha256
+                            && (r.skill_id == s.id || r.skill_id.ends_with(&format!("/{}", s.id)))
+                    })
+                    .map(|r| r.skill_id.clone())
+                    .unwrap_or_else(|| s.id.clone())
+            })
             .collect();
         if req_skills.is_empty() {
             continue;
@@ -350,60 +467,6 @@ fn check_gate_for_tool(
         }
     }
     Ok(None)
-}
-
-fn normalize_path_for_match(p: &str) -> String {
-    let replaced = p.trim().replace('\\', "/");
-    if cfg!(windows) {
-        replaced.to_lowercase()
-    } else {
-        replaced
-    }
-}
-
-fn maybe_mark_ref_read_from_tool(
-    runtime: &str,
-    session_id: &str,
-    tool_name: &str,
-    tool_input: Option<&Value>,
-    rel: &ReleaseManifest,
-    db_path: &Path,
-) -> Result<()> {
-    let tn = tool_name.trim().to_lowercase();
-    if !matches!(tn.as_str(), "read" | "read_file" | "view" | "read_skill") {
-        return Ok(());
-    }
-    let Some(inp) = tool_input else {
-        return Ok(());
-    };
-    let path_str = normalize_path_for_match(
-        &extract_str(inp, &["file_path", "path", "target"]).unwrap_or_default(),
-    );
-    if path_str.is_empty() {
-        return Ok(());
-    }
-    let mut ledger = Ledger::open(db_path)?;
-    for skill in &rel.skills {
-        for r in &skill.references {
-            let norm_abs = normalize_path_for_match(&r.abs_path);
-            let norm_rel = normalize_path_for_match(&r.rel_path);
-            let scoped_suffix = format!("/{}/{}", normalize_path_for_match(&skill.id), norm_rel);
-            let scoped_exact = format!("{}/{}", normalize_path_for_match(&skill.id), norm_rel);
-            if path_str == norm_abs
-                || path_str == scoped_exact
-                || path_str.ends_with(&scoped_suffix)
-            {
-                let _ = ledger.mark_ref_read(
-                    runtime,
-                    session_id,
-                    &skill.id,
-                    &r.rel_path,
-                    Some(rel.pack_digest.as_str()),
-                );
-            }
-        }
-    }
-    Ok(())
 }
 
 fn claude_context_envelope(event_name: &str, ctx: &str, include_continue: bool) -> Value {
@@ -506,10 +569,13 @@ fn handle_claude_family(
                     include_continue,
                 ));
             }
+            let epoch = Ledger::open_hook(db_path)
+                .and_then(|l| l.current_epoch(runtime, &session_id))
+                .unwrap_or(0);
             let req = RouteRequest {
                 runtime: runtime.to_string(),
                 session_id,
-                turn_id: extract_turn_id(payload),
+                turn_id: extract_turn_id(payload, runtime, epoch),
                 prompt,
                 profile: opts.profile.clone(),
                 pack_digest: String::new(),
@@ -519,13 +585,14 @@ fn handle_claude_family(
                 extra_catalog_dirs: opts.extra_dirs.clone(),
                 confidence_threshold: None,
             };
-            let resp = route_turn(
+            let resp = route_turn_scoped(
                 release_dir,
                 db_path,
                 &req,
                 opts.live_stage_c,
                 opts.stage_c_endpoint.as_deref(),
                 opts.stage_c_timeout_ms,
+                Path::new(payload.get("cwd").and_then(Value::as_str).unwrap_or(".")),
             )?;
             let combined = combine_restore_and_routed(pending_restore, &resp.rendered_block);
             Ok(claude_context_envelope(
@@ -540,14 +607,6 @@ fn handle_claude_family(
             let parsed_input =
                 parse_tool_input(payload.get("tool_input").or_else(|| payload.get("toolArgs")));
             let tool_input = parsed_input.as_ref();
-            maybe_mark_ref_read_from_tool(
-                runtime,
-                &session_id,
-                &tool_name,
-                tool_input,
-                &rel,
-                db_path,
-            )?;
             if let Some(reason) =
                 check_gate_for_tool(runtime, &session_id, &tool_name, tool_input, &rel, db_path)?
             {
@@ -642,10 +701,13 @@ fn handle_copilot(
                 }
                 return Ok(json!({}));
             }
+            let epoch = Ledger::open_hook(db_path)
+                .and_then(|l| l.current_epoch(runtime, &session_id))
+                .unwrap_or(0);
             let req = RouteRequest {
                 runtime: runtime.to_string(),
                 session_id,
-                turn_id: extract_turn_id(payload),
+                turn_id: extract_turn_id(payload, runtime, epoch),
                 prompt,
                 profile: opts.profile.clone(),
                 pack_digest: String::new(),
@@ -655,13 +717,14 @@ fn handle_copilot(
                 extra_catalog_dirs: opts.extra_dirs.clone(),
                 confidence_threshold: None,
             };
-            let resp = route_turn(
+            let resp = route_turn_scoped(
                 release_dir,
                 db_path,
                 &req,
                 opts.live_stage_c,
                 opts.stage_c_endpoint.as_deref(),
                 opts.stage_c_timeout_ms,
+                Path::new(payload.get("cwd").and_then(Value::as_str).unwrap_or(".")),
             )?;
             let combined = combine_restore_and_routed(pending_restore, &resp.rendered_block);
             if combined.trim().is_empty() {
@@ -681,14 +744,6 @@ fn handle_copilot(
             let parsed_input =
                 parse_tool_input(payload.get("toolArgs").or_else(|| payload.get("tool_input")));
             let tool_input = parsed_input.as_ref();
-            maybe_mark_ref_read_from_tool(
-                runtime,
-                &session_id,
-                &tool_name,
-                tool_input,
-                &rel,
-                db_path,
-            )?;
             if let Some(reason) =
                 check_gate_for_tool(runtime, &session_id, &tool_name, tool_input, &rel, db_path)?
             {
@@ -731,10 +786,13 @@ fn handle_hermes(
                 }
                 return Ok(json!({}));
             }
+            let epoch = Ledger::open_hook(db_path)
+                .and_then(|l| l.current_epoch(runtime, &session_id))
+                .unwrap_or(0);
             let req = RouteRequest {
                 runtime: runtime.to_string(),
                 session_id,
-                turn_id: extract_turn_id(payload),
+                turn_id: extract_turn_id(payload, runtime, epoch),
                 prompt,
                 profile: opts.profile.clone(),
                 pack_digest: String::new(),
@@ -744,13 +802,14 @@ fn handle_hermes(
                 extra_catalog_dirs: opts.extra_dirs.clone(),
                 confidence_threshold: None,
             };
-            let resp = route_turn(
+            let resp = route_turn_scoped(
                 release_dir,
                 db_path,
                 &req,
                 opts.live_stage_c,
                 opts.stage_c_endpoint.as_deref(),
                 opts.stage_c_timeout_ms,
+                Path::new(payload.get("cwd").and_then(Value::as_str).unwrap_or(".")),
             )?;
             let combined = combine_restore_and_routed(pending_restore, &resp.rendered_block);
             if combined.trim().is_empty() {
@@ -766,14 +825,6 @@ fn handle_hermes(
             let parsed_input =
                 parse_tool_input(payload.get("tool_input").or_else(|| payload.get("toolArgs")));
             let tool_input = parsed_input.as_ref();
-            maybe_mark_ref_read_from_tool(
-                runtime,
-                &session_id,
-                &tool_name,
-                tool_input,
-                &rel,
-                db_path,
-            )?;
             if let Some(reason) =
                 check_gate_for_tool(runtime, &session_id, &tool_name, tool_input, &rel, db_path)?
             {
@@ -787,21 +838,13 @@ fn handle_hermes(
         "post_compaction" => {
             let rel = load_release_manifest(release_dir)?;
             let mut ledger = Ledger::open(db_path)?;
-            if let Some((_ep, pending)) = ledger.drain_pending_restore(runtime, &session_id)? {
-                return Ok(json!({ "context": pending }));
-            }
-            let out = ledger.compact_for_pack(
-                runtime,
-                &session_id,
-                Some(rel.pack_digest.as_str()),
-                false,
-            )?;
-            if out.restored_skills.is_empty() {
-                return Ok(json!({}));
-            }
-            Ok(json!({
-                "context": out.recovery_payload
-            }))
+            let old = payload
+                .pointer("/extra/old_session_id")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            ledger.inherit_session(runtime, old, &session_id)?;
+            ledger.compact_checkpoint(runtime, &session_id, Some(rel.pack_digest.as_str()))?;
+            Ok(json!({}))
         }
         other => bail!("unsupported hermes hook event '{}'", other),
     }

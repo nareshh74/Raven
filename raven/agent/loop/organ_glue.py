@@ -18,6 +18,8 @@ from raven.agent.loop._shared import (
     trace,
     vision_verdict,
 )
+from loguru import logger
+
 from raven.memory_engine import DrainOutcome
 from raven.observability.purpose import purpose as _llm_purpose
 from raven.session.refs import tool_result_view
@@ -381,6 +383,26 @@ class OrganGlueMixin:
         if last.get("role") != "user":
             return
         from raven.context_engine.runtime_context import SKILL_CONTEXT_KEY
+
+        import re
+
+        prior = last.get(SKILL_CONTEXT_KEY) or ""
+        tag = "raven-restored-skills" if block.startswith("<raven-restored-skills") else "raven-skill-context"
+        # Retry / re-entry: swap out only the earlier block of the SAME kind, so a
+        # compaction-restored block and a routed block coexist.
+        old = re.search(rf"<{tag}(?=[\s>]).*?</{tag}>", prior, re.DOTALL)
+        if old:
+            seg = old.group(0)
+
+            def _drop(text: str) -> str:
+                return text.replace("\n\n" + seg, "").replace(seg, "")
+
+            current = last.get("content")
+            if isinstance(current, str):
+                last["content"] = _drop(current)
+            elif isinstance(current, list):
+                last["content"] = [p for p in current if not (isinstance(p, dict) and p.get("text") == seg)]
+            prior = _drop(prior).strip()
         from raven.context_engine.scratch import TURN_SCRATCH_KEY, cut_turn_scratch, append_turn_scratch
 
         # If a turn_scratch block is already at the tail, insert the persisted skill
@@ -405,8 +427,7 @@ class OrganGlueMixin:
             elif isinstance(content, list):
                 last["content"] = [*content, {"type": "text", "text": block}]
 
-        existing_ctx = last.get(SKILL_CONTEXT_KEY)
-        last[SKILL_CONTEXT_KEY] = f"{existing_ctx}\n\n{block}" if existing_ctx else block
+        last[SKILL_CONTEXT_KEY] = f"{prior}\n\n{block}" if prior else block
 
     def _apply_compaction_skill_survival(
         self,
@@ -463,12 +484,17 @@ class OrganGlueMixin:
         resident_keys = tracker.resident_keys(session_key=session_key) if tracker is not None else ()
         resident_names = tracker.read_skills(session_key=session_key) if tracker is not None else ()
         workspace = getattr(self, "workspace", None)
-        plan = router.route(
-            current_message,
-            workspace=workspace,
-            resident_keys=resident_keys,
-            resident_names=resident_names,
-        )
+        try:
+            plan = router.route(
+                current_message,
+                workspace=workspace,
+                resident_keys=resident_keys,
+                resident_names=resident_names,
+                session_touched_paths=tracker.touched_paths(session_key=session_key) if tracker is not None else (),
+            )
+        except Exception:  # noqa: BLE001 - no passive menu beats a failed turn; scent is not a fallback
+            logger.exception("skill router failed; no passive skill context this turn")
+            return
         if plan.empty:
             return
         block = render_skill_context_block(plan)

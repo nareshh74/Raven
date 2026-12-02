@@ -1235,6 +1235,9 @@ class ProjectSkillsConfig(_Base):
     without a restart."""
 
 
+DEFAULT_BOOTSTRAP_FULL_BODY_MAX_TOKENS = 8_192
+
+
 class SkillForgeConfig(_Base):
     """SkillForge configuration.
 
@@ -1376,8 +1379,8 @@ class SkillForgeConfig(_Base):
     skill_router_enabled: bool = True
     """Enable the zero-dependency local hybrid BM25F turn skill router."""
 
-    bootstrap_full_body_max_tokens: int = 6_144
-    """Token cap (~24 KiB) for full-body always/always_apply skills in # Active Skills."""
+    bootstrap_full_body_max_tokens: int = DEFAULT_BOOTSTRAP_FULL_BODY_MAX_TOKENS
+    """Token cap (~32 KiB) for full-body always/always_apply skills in # Active Skills."""
 
     static_index_max_rows: int = 64
     """Max compact description-only rows rendered in # Active Skills before router overflow footer."""

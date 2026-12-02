@@ -418,9 +418,9 @@ def test_routing_quality_corpus_precision_recall_and_negatives() -> None:
         # Path-scoped + lexical hit
         ("update react component button in ui-web/src/Button.tsx", "react-ui", True),
         ("check terraform iam diff in infra/prod/main.tf", "terraform-plan", True),
-        # Unscoped legacy lexical match (>=2 hits, >=50% IDF, >=1.5x runner-up)
-        ("fix graphql resolver mutation typing", "graphql-schema", True),
-        ("alembic postgres schema migration failing", "postgres-migrate", True),
+        # Pure lexical match only nominates (never auto-loads)
+        ("fix graphql resolver mutation typing", "graphql-schema", False),
+        ("alembic postgres schema migration failing", "postgres-migrate", False),
         # Indirect / path-scoped without concrete path -> shortlist (top-3 recall)
         ("build a new react tsx component for navbar", "react-ui", False),
     ]
@@ -497,12 +497,13 @@ def test_over_budget_skill_demoted_to_shortlist_never_truncated() -> None:
     router = SkillRouter(snap, single_body_max_tokens=500, turn_body_max_tokens=1000)
     plan = router.route("please run huge skill now")
     assert plan.auto_loaded == ()
-    assert len(plan.shortlisted) == 1
-    assert plan.shortlisted[0].budget_deferred is True
+    assert len(plan.previews) == 1
+    assert plan.previews[0].budget_deferred is True
     assert "workspace/huge-skill" in plan.budget_deferred
     rendered = render_skill_context_block(plan)
-    assert "over turn body budget" in rendered
-    assert "read_skill" in rendered
+    assert "body_not_inlined" in rendered
+    assert "read_skill(id, section=...)" in rendered
+    assert "detailed_instruction detailed_instruction" not in rendered
 
 
 # ---------------------------------------------------------------------------
@@ -877,7 +878,7 @@ def test_critical2_rendered_system_full_ids_and_require_before_tool_survival(tmp
     snap = build_session_snapshot(cat.registry.list_all(), session_key="crit2", system_full_ids=rendered_full_ids)
     router = SkillRouter(snap, single_body_max_tokens=500, turn_body_max_tokens=1000)
     plan = router.route("please deploy gated prod")
-    assert any(h.skill.name == "huge-gated-always" for h in (*plan.auto_loaded, *plan.shortlisted))
+    assert any(h.skill.name == "huge-gated-always" for h in (*plan.auto_loaded, *plan.previews, *plan.shortlisted))
 
 
 @pytest.mark.asyncio

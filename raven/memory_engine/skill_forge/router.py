@@ -42,8 +42,8 @@ logger = logging.getLogger(__name__)
 _HELD_HITS = 256
 
 
-# Under scent's 2.0s whole-lookup budget, so a stalled source costs only itself.
-SOURCE_TIMEOUT_S = 1.0
+# find_skill is the only caller on the hot path now; a stalled source costs only itself.
+SOURCE_TIMEOUT_S = 2.5
 
 
 class SkillForgeRouter:
@@ -111,13 +111,25 @@ class SkillForgeRouter:
         k: int = 5,
     ) -> list[RouterHit]:
         """Fan out to every source concurrently, fuse to top-K."""
+        hits, _ = await self.select_with_status(query, history, k)
+        return hits
+
+    async def select_with_status(
+        self,
+        query: str,
+        history: list[dict[str, Any]],
+        k: int = 5,
+    ) -> tuple[list[RouterHit], list[str]]:
+        """Like :meth:`select`, plus the names of sources that timed out or failed."""
         per_source_k = k * self._over_fetch_factor
         # One snapshot for both sides: a live switch may add or remove the
         # memory source while the gather is out, and zipping a second read of
         # ``self._sources`` would pair one source's hits with another's name
         # and weight.
         sources = tuple(self._sources)
-        per_source = await asyncio.gather(*[self._safe_search(s, query, history, per_source_k) for s in sources])
+        results = await asyncio.gather(*[self._safe_search(s, query, history, per_source_k) for s in sources])
+        per_source = [hits for hits, _ in results]
+        unavailable = [s.name for s, (_, ok) in zip(sources, results) if not ok]
         fused = rrf_merge_weighted(
             [(s.name, s.weight, hits) for s, hits in zip(sources, per_source)],
             k=k,
@@ -129,7 +141,7 @@ class SkillForgeRouter:
             self._held.move_to_end(hit.qualified_id)
         while len(self._held) > _HELD_HITS:
             self._held.popitem(last=False)
-        return fused
+        return fused, unavailable
 
     async def _safe_search(
         self,
@@ -137,14 +149,14 @@ class SkillForgeRouter:
         query: str,
         history: list[dict[str, Any]],
         k: int,
-    ) -> list[RouterHit]:
+    ) -> tuple[list[RouterHit], bool]:
         try:
-            return await asyncio.wait_for(source.search(query, history, k), timeout=SOURCE_TIMEOUT_S)
+            return await asyncio.wait_for(source.search(query, history, k), timeout=SOURCE_TIMEOUT_S), True
         except TimeoutError:
             # One slow (remote hub) source must not hold the fast local ones
             # past the caller's budget: it counts as empty, the rest still flow.
             logger.warning("skill source %r timed out after %ss; treating as empty", source.name, SOURCE_TIMEOUT_S)
-            return []
+            return [], False
         except Exception as e:
             # ``exception()`` writes the traceback; warning-level so a
             # transient blip doesn't spam ``error`` logs but still
@@ -154,7 +166,7 @@ class SkillForgeRouter:
                 source.name,
                 e,
             )
-            return []
+            return [], False
 
 
 __all__ = ["SkillForgeRouter"]
