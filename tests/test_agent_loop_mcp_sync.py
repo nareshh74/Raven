@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
+import httpx
 import pytest
 
 from raven.agent.loop.main import AgentLoop
@@ -23,6 +24,13 @@ from raven.config.schema import AcpConfig, MCPServerConfig
 from raven.contracts.tool import Tool
 from raven.mcp.naming import MCPToolRef
 from raven.providers.base import LLMProvider
+from raven.contracts.llm_provider import ProviderHTTPError
+from raven.providers.call_timeout import CallTimeoutError
+from raven.agent.loop.checkpoint import StagingTimeoutError
+from raven.providers.relay import RelayFaultError
+from raven.providers.relay_wire import RelayedProviderError
+from raven.providers.deadline import LLMDeadlineExceeded
+from raven.providers.first_byte import FirstByteTimeoutError, StreamIdleTimeoutError
 from raven.spine.events import Usage
 from raven.spine.message import ChatType, Source
 from raven.spine.runner import TurnOutcome
@@ -1085,6 +1093,92 @@ async def test_a_closed_executor_parks_connected_stdio_servers_in_error(workspac
     assert states["web"][0] == "connected", "an http transport does not ride the executor"
     assert not loop.tools.has("mcp_sd_search"), "the dead transport's tools are withdrawn"
     assert loop.tools.has("mcp_web_search")
+
+
+async def _turn_raising(workspace, monkeypatch, exc: BaseException, upstream: bool = False):
+    loop = _loop(workspace)
+    with patch(_PATCH, new=_fake_connect(["search"])):
+        await loop.apply_mcp_config({"sd": MCPServerConfig(command="echo", args=["hi"])})
+
+    async def noop(*a, **k) -> None:
+        return None
+
+    async def boom(*a, **k):
+        if upstream:
+            async def fail(*a, **k):
+                raise exc
+
+            with patch("raven.agent.loop.turn_path.stream_llm_call", fail):
+                return await loop._llm_call_stream([], None, "m")
+        raise exc
+
+    calls = {"close": 0, "reap": 0}
+    close, reap = loop.close_executor, loop.reap_mcp_prewarm
+
+    async def spy_close():
+        calls["close"] += 1
+        await close()
+
+    async def spy_reap():
+        calls["reap"] += 1
+        await reap()
+
+    monkeypatch.setattr(loop, "_start_executor", noop)
+    monkeypatch.setattr(loop, "prewarm_mcp", lambda: None)
+    monkeypatch.setattr(loop, "_process_message", boom)
+    monkeypatch.setattr(loop, "close_executor", spy_close)
+    monkeypatch.setattr(loop, "reap_mcp_prewarm", spy_reap)
+    request = TurnRequest(Origin.USER, Source("tui", "c1", "user", ChatType.DM), "hi")
+    with pytest.raises(type(exc)):
+        await loop.run_turn(request, None, None)
+    return loop, calls
+
+
+@pytest.mark.parametrize(
+    "exc",
+    [
+        StreamIdleTimeoutError(idle=180),
+        FirstByteTimeoutError(phase="open", budget=120, waited=120),
+        CallTimeoutError(budget=30),
+        LLMDeadlineExceeded(),
+        TimeoutError(),
+        ProviderHTTPError(503, "upstream 503"),
+        RelayedProviderError("upstream 502"),
+        httpx.ConnectError("connection reset"),
+    ],
+    ids=lambda e: type(e).__name__,
+)
+async def test_an_upstream_model_error_keeps_the_executor_and_stdio_servers(workspace, monkeypatch, exc) -> None:
+    loop, calls = await _turn_raising(workspace, monkeypatch, exc, upstream=True)
+
+    assert calls == {"close": 0, "reap": 0}
+    assert {s["name"]: s["state"] for s in loop.mcp_manager.status()}["sd"] == "connected"
+    assert loop.tools.has("mcp_sd_search")
+    assert await loop.tools.execute("mcp_sd_search", {}) == "ok"
+
+
+@pytest.mark.parametrize("exc", [RuntimeError("sandbox died"), TimeoutError("sandbox tool timed out"), StagingTimeoutError()], ids=lambda e: type(e).__name__)
+async def test_a_non_llm_error_still_closes_the_executor(workspace, monkeypatch, exc) -> None:
+    loop, calls = await _turn_raising(workspace, monkeypatch, exc)
+
+    assert calls == {"close": 1, "reap": 1}
+    assert not loop.tools.has("mcp_sd_search")
+
+
+async def test_a_relay_fault_from_the_model_call_still_closes_the_executor(workspace, monkeypatch) -> None:
+    loop, calls = await _turn_raising(workspace, monkeypatch, RelayFaultError("malformed"), upstream=True)
+
+    assert calls == {"close": 1, "reap": 1}
+    assert not loop.tools.has("mcp_sd_search")
+
+
+async def test_a_genuine_turn_crash_still_closes_the_executor(workspace, monkeypatch) -> None:
+    loop, calls = await _turn_raising(workspace, monkeypatch, RuntimeError("sandbox died"))
+
+    assert calls == {"close": 1, "reap": 1}
+    states = {s["name"]: (s["state"], s["error"]) for s in loop.mcp_manager.status()}
+    assert states["sd"] == ("error", "sandbox executor closed")
+    assert not loop.tools.has("mcp_sd_search")
 
 
 # ---------------------------------------------------------------------------
