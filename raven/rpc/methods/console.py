@@ -687,7 +687,7 @@ async def settings_get(params: dict, *, agent_loop_factory=None) -> dict:
     del agent_loop_factory  # the answer no longer depends on the serving loop
     from importlib.metadata import version as pkg_version
 
-    from raven.config.live import skill_hub_on
+    from raven.config.live import project_skills_on, skill_hub_on
     from raven.config.loader import get_config_path, read_raw_or_raise
 
     path = get_config_path()
@@ -703,6 +703,7 @@ async def settings_get(params: dict, *, agent_loop_factory=None) -> dict:
     # through the loader's migrations and its boolean rules, and a copy of
     # either in the page drifts from it.
     hub_on = skill_hub_on(raw)
+    proj_on = project_skills_on(raw)
     from raven.agent.subagent.vendored_agents import picture_search_report, product_secret
     from raven.agent.tools.web import SEARCH_PROVIDERS
     from raven.config.loader import load_config
@@ -734,6 +735,7 @@ async def settings_get(params: dict, *, agent_loop_factory=None) -> dict:
         "config_path": str(path),
         "raven_version": ver,
         "skill_hub_on": hub_on,
+        "project_skills_on": proj_on,
         "picture_search": {
             "vendor": vendor if ready else "",
             "ready": ready,
@@ -812,6 +814,17 @@ async def settings_set(params: dict, *, agent_loop_factory=None) -> dict:
 
         try:
             previous = set_skill_hub_enabled(value)
+        except ValueError as exc:
+            raise ConfigValidationError(str(exc)) from exc
+        return {"applied": True, "previous": previous}
+
+    if key == "skillForge.projectSkills.enabled":
+        if not isinstance(value, bool):
+            raise ConfigValidationError("enabled must be a boolean")
+        from raven.config.update import set_project_skills_enabled
+
+        try:
+            previous = set_project_skills_enabled(value)
         except ValueError as exc:
             raise ConfigValidationError(str(exc)) from exc
         return {"applied": True, "previous": previous}
@@ -1995,8 +2008,13 @@ async def settings_everos_set(params: dict, *, agent_loop_factory=None) -> dict:
 async def channels_status(params: dict, *, agent_loop_factory=None) -> dict:
     from raven.config.loader import channel_cargo_slice, load_config
     from raven.config.update_channels import channel_field_values, channel_names
+    from raven.gateway.manager import missing_dependency_reasons
 
     config = load_config()
+    # The same probe ``channels status`` and ``doctor`` run: an enabled channel
+    # whose dependency cannot be built can never come up, and the page has no
+    # other way to tell that from one that simply has not been started yet.
+    cannot_start = missing_dependency_reasons(config)
     items = []
     for name in channel_names():
         model = getattr(config.channels, name, None)
@@ -2035,7 +2053,16 @@ async def channels_status(params: dict, *, agent_loop_factory=None) -> dict:
             # the all-clear drew a broken row as configured and sent the agent
             # to a QR code that does not exist. Mark it instead.
             items.append(
-                {"name": name, "enabled": enabled, "configured": False, "missing": [], "fields": [], "error": str(exc)}
+                {
+                    "name": name,
+                    "enabled": enabled,
+                    "configured": False,
+                    "missing": [],
+                    "fields": [],
+                    "error": str(exc),
+                    "cannot_start": name in cannot_start,
+                    "cannot_start_reason": cannot_start.get(name),
+                }
             )
             continue
         items.append(
@@ -2045,6 +2072,8 @@ async def channels_status(params: dict, *, agent_loop_factory=None) -> dict:
                 "configured": not missing,
                 "missing": missing,
                 "fields": fields,
+                "cannot_start": name in cannot_start,
+                "cannot_start_reason": cannot_start.get(name),
             }
         )
 
@@ -2160,9 +2189,16 @@ async def channels_configure(params: dict, *, agent_loop_factory=None) -> dict:
         # nothing was running reached the reader as the same silence.
         answer["outcome"] = outcome or "unreachable"
         if outcome == "missing_dep":
-            from raven.gateway.manager import missing_dep_hint
+            from raven.config.loader import load_config
+            from raven.gateway.manager import missing_dep_hint, missing_dependency_errors, needs_channel_sdk_hint
 
-            answer["detail"] = missing_dep_hint()
+            # The generic hint installs the channel's SDK, so it is the right
+            # remedy only when that SDK is what is absent. An SDK installed
+            # without the crypto backend it needs names its own fix instead;
+            # handing the reader the install hint there is how the app used to
+            # tell Matrix users to run a command that changes nothing.
+            error = missing_dependency_errors(load_config()).get(name)
+            answer["detail"] = missing_dep_hint() if error is None or needs_channel_sdk_hint([error]) else str(error)
         # The liveness cache is three seconds old at most, but the poll right
         # after this write is exactly the one that should see the new adapter.
         reset_cache()

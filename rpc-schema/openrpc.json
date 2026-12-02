@@ -5733,6 +5733,11 @@
               "description": "Whether conversational Skill Hub retrieval is on, read the way the runtime reads the config: enabled=false turns it off, and the default is on.",
               "type": "boolean"
             },
+            "project_skills_on": {
+              "default": true,
+              "description": "Whether project-scoped .agents/skills discovery is on, read the way the runtime reads the config: enabled=false turns it off, and the default is on.",
+              "type": "boolean"
+            },
             "picture_search": {
               "additionalProperties": false,
               "description": "The deck engine's picture search as the runtime would resolve it now: the vendor it would use and whether a key resolves, environment and product-folder credentials included.",
@@ -10874,7 +10879,7 @@
           "required": true,
           "schema": {
             "type": "string",
-            "description": "One of list, inspect, search, browse, install, open, block, unblock."
+            "description": "One of list, inspect, search, browse, install, open, block, unblock, project_list."
           }
         },
         {
@@ -10900,6 +10905,17 @@
               "null"
             ],
             "description": "`open`: a file name relative to the skill's directory."
+          }
+        },
+        {
+          "name": "project_dir",
+          "required": false,
+          "schema": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`project_list` / `inspect` / `open`: project directory to discover `.agents/skills` from."
           }
         }
       ],
@@ -10984,6 +11000,30 @@
                 "type": "string"
               },
               "description": "`block`/`unblock`: the list after the write."
+            },
+            "project_dir": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "description": "`project_list`: resolved project directory."
+            },
+            "project_skills_enabled": {
+              "type": [
+                "boolean",
+                "null"
+              ],
+              "description": "`project_list`: whether `skillForge.projectSkills.enabled` is currently on."
+            },
+            "project_skills": {
+              "type": [
+                "array",
+                "null"
+              ],
+              "items": {
+                "$ref": "#/components/schemas/ProjectSkillRow"
+              },
+              "description": "`project_list`: discovered project skill rows."
             }
           },
           "required": [],
@@ -11192,6 +11232,11 @@
                 "type": "string"
               },
               "description": "Each run that continued a placed run without a tool call of its own (a replan's successor, a later stint round), mapped to the placed run it descends from."
+            },
+            "updating": {
+              "default": false,
+              "description": "Whether a post-turn update for this conversation is queued or running.",
+              "type": "boolean"
             }
           }
         }
@@ -14129,6 +14174,14 @@
           "error": {
             "description": "Why the channel's field list could not be read, when it could not.",
             "type": "string"
+          },
+          "cannot_start": {
+            "description": "Whether an enabled channel cannot start because its dependency is missing. The probe builds it the way the gateway does, so false covers both a channel that can start and one whose build failed for a reason other than a missing dependency.",
+            "type": "boolean"
+          },
+          "cannot_start_reason": {
+            "description": "Why it cannot start, when it cannot, with the remedy in the probe's own words.",
+            "type": "string"
           }
         },
         "required": [
@@ -14434,6 +14487,45 @@
           "pieces"
         ],
         "type": "object"
+      },
+      "ProjectSkillRow": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "name"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "description": {
+            "type": "string",
+            "description": "Frontmatter description, clipped to 200 characters."
+          },
+          "source": {
+            "type": "string",
+            "description": "Always `project`; kept so a row reads like the registry's."
+          },
+          "path": {
+            "type": "string",
+            "description": "The skill's `SKILL.md` on disk."
+          },
+          "always": {
+            "type": "boolean",
+            "description": "Always false: project skills are never injected."
+          },
+          "hub": {
+            "type": "boolean",
+            "description": "Always false: a project skill is not hub-installed."
+          },
+          "hub_id": {
+            "type": "string"
+          },
+          "blocked": {
+            "type": "boolean",
+            "description": "Whether `skillForge.blocklist` matches this name."
+          }
+        }
       },
       "SkillhubItem": {
         "additionalProperties": false,
@@ -17539,6 +17631,9 @@
           },
           {
             "$ref": "#/components/schemas/TasksBoardUpdatedEvent"
+          },
+          {
+            "$ref": "#/components/schemas/TasksBoardUpdatingEvent"
           }
         ],
         "discriminator": {
@@ -17569,7 +17664,8 @@
             "media": "#/components/schemas/MediaEvent",
             "session.titled": "#/components/schemas/SessionTitledEvent",
             "session.naming_ended": "#/components/schemas/SessionNamingEndedEvent",
-            "tasks.board_updated": "#/components/schemas/TasksBoardUpdatedEvent"
+            "tasks.board_updated": "#/components/schemas/TasksBoardUpdatedEvent",
+            "tasks.board_updating": "#/components/schemas/TasksBoardUpdatingEvent"
           }
         }
       },
@@ -20137,6 +20233,41 @@
             "$ref": "#/components/schemas/TasksBoardUpdatedPayload"
           }
         }
+      },
+      "TasksBoardUpdatingPayload": {
+        "additionalProperties": false,
+        "description": "Whether a post-turn Task Board update is queued or running for one conversation.",
+        "properties": {
+          "session_key": {
+            "type": "string"
+          },
+          "updating": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "session_key",
+          "updating"
+        ],
+        "type": "object"
+      },
+      "TasksBoardUpdatingEvent": {
+        "additionalProperties": false,
+        "description": "A session's Task Board update started or ended. Not replayed: a client that connects mid-update reads tasks.board.",
+        "properties": {
+          "type": {
+            "const": "tasks.board_updating",
+            "type": "string"
+          },
+          "payload": {
+            "$ref": "#/components/schemas/TasksBoardUpdatingPayload"
+          }
+        },
+        "required": [
+          "type",
+          "payload"
+        ],
+        "type": "object"
       },
       "AgentPluginServerRow": {
         "additionalProperties": false,

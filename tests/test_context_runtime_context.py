@@ -2,15 +2,15 @@
 
 Covers the whole round trip through the default history strategy, the record
 the assembler leaves on the envelope, the session write that files the lines
-beside the user's own words, the history projection that puts them back, and
-the token estimate that has to count them.
+beside the user's own words, the history projection that puts them back (with
+the turn scratch filed beside them, under them), and the token estimate that
+has to count them.
 """
 
 from __future__ import annotations
 
 from datetime import datetime
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -20,16 +20,56 @@ from raven.config.raven import ContextConfig
 from raven.context_engine import ContextAssembler, TurnContext, headroom
 from raven.context_engine.history.compacting import CompactingHistoryBuilder
 from raven.context_engine.history_trimmer import HistoryTrimmer
-from raven.context_engine.runtime_context import RUNTIME_CONTEXT_FIELD, RUNTIME_CONTEXT_KEY, with_runtime_context
+from raven.context_engine.runtime_context import (
+    PROVIDER_MESSAGE_KEYS,
+    RUNTIME_CONTEXT_FIELD,
+    RUNTIME_CONTEXT_KEY,
+    replayed_content,
+    with_runtime_context,
+)
+from raven.context_engine.scent import ScentResult
+from raven.context_engine.scratch import TURN_SCRATCH_KEY, recall_item_key, render_turn_scratch
 from raven.context_engine.segments import IdentitySegmentBuilder, render
 from raven.contracts.assembled import TokenBudget
 from raven.providers.litellm_provider import LiteLLMProvider
 from raven.session.manager import SessionManager
 from raven.utils.tokens import estimate_message_tokens
+from raven.utils.wire import (
+    RECALLED_ITEMS_KEY,
+    TURN_SCRATCH_FIELD,
+    TURN_SCRATCH_PARTS_KEY,
+    TURN_SCRATCH_TAIL_FIELD,
+    WIRE_REPLAYED_MARK,
+)
 
 WINDOW = 32_768
 _TAG = ContextBuilder._RUNTIME_CONTEXT_TAG
 _LINES = f"{_TAG}\nCurrent Time: 2026-11-12 09:00 (Thursday) (UTC)\nChannel: cli\nChat ID: x"
+
+
+@pytest.mark.parametrize("filed_wire", [False, True])
+def test_replay_preserves_scratch_and_skill_context_without_duplicate_envelopes(filed_wire):
+    from raven.context_engine.runtime_context import SKILL_CONTEXT_FIELD
+    from raven.utils.wire import WIRE_CONTENT_FIELD
+
+    skill = "<skill-context>Use the project conventions.</skill-context>"
+    body = f"question\n\n{skill}" if filed_wire else "question"
+    message = {
+        "role": "user",
+        "content": "question",
+        RUNTIME_CONTEXT_FIELD: _LINES,
+        SKILL_CONTEXT_FIELD: skill,
+        TURN_SCRATCH_FIELD: "recalled context",
+        TURN_SCRATCH_TAIL_FIELD: 0,
+    }
+    if filed_wire:
+        message[WIRE_CONTENT_FIELD] = with_runtime_context(_LINES, body)
+
+    replay = replayed_content(message)
+    assert replay.count(_LINES) == 1
+    assert replay.count(skill) == 1
+    assert replay.count("recalled context") == 1
+    assert "question" in replay
 
 
 class _StubProvider:
@@ -117,9 +157,12 @@ class TestTheNextTurnReplaysWhatWasSent:
         assert session.messages[0]["content"] == "first question"
 
 
+_MENU = "Possibly relevant skills:\n- one: d"
+
+
 class _Scent:
-    async def build(self, message: str, session_messages: list[dict[str, Any]]) -> Any:
-        return SimpleNamespace(text="Possibly relevant skills:\n- one: d", skill_ids=["one"])
+    async def build(self, message: str, session_messages: list[dict[str, Any]]) -> ScentResult:
+        return ScentResult(text=_MENU, skill_ids=["one"], lines=("- one: d",))
 
 
 def _plain_engine(workspace: Path, clock: _Clock, **kw: Any) -> ContextAssembler:
@@ -151,13 +194,16 @@ class TestTheEnvelopeRecordsItsLines:
         assert message[RUNTIME_CONTEXT_KEY] == render.build_runtime_context(clock, "cli", "x")
         assert message["content"] == with_runtime_context(message[RUNTIME_CONTEXT_KEY], "hello")
 
-    async def test_the_scent_menu_is_sent_but_not_recorded(self, tmp_path: Path) -> None:
+    async def test_the_scent_menu_rides_the_scratch_and_not_the_runtime_context_record(self, tmp_path: Path) -> None:
+        """The menu rides the turn scratch after the user's words; the runtime-context
+        record holds only the lines that open the content."""
         clock = _Clock()
         message = await _envelope(_plain_engine(tmp_path, clock, scent=_Scent()))
 
-        assert "Possibly relevant skills" in message["content"]
-        assert message[RUNTIME_CONTEXT_KEY] == render.build_runtime_context(clock, "cli", "x")
-        assert "Possibly relevant skills" not in message[RUNTIME_CONTEXT_KEY]
+        lines = render.build_runtime_context(clock, "cli", "x")
+        assert message[RUNTIME_CONTEXT_KEY] == lines
+        assert message[TURN_SCRATCH_KEY] == render_turn_scratch([_MENU])
+        assert message["content"] == f"{with_runtime_context(lines, 'hello')}\n\n{message[TURN_SCRATCH_KEY]}"
 
     async def test_a_block_list_envelope_records_the_same_lines(self, tmp_path: Path) -> None:
         from PIL import Image
@@ -271,6 +317,38 @@ class TestTheHistoryPutsTheLinesBack:
         stored = [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "hello"}]
 
         assert HistoryTrimmer.history_from_ids(stored, [0, 1]) == stored
+
+    def test_replay_inserts_the_scratch_at_its_tail(self) -> None:
+        scratch = render_turn_scratch(["# Memory\n\n- A"])
+        filed = {
+            "role": "user",
+            "content": "q\n\n[hook note]",
+            RUNTIME_CONTEXT_FIELD: _LINES,
+            TURN_SCRATCH_FIELD: scratch,
+            TURN_SCRATCH_TAIL_FIELD: len("\n\n[hook note]"),
+        }
+
+        assert replayed_content(filed) == with_runtime_context(_LINES, f"q\n\n{scratch}\n\n[hook note]")
+
+    def test_a_boolean_tail_is_ignored(self) -> None:
+        scratch = render_turn_scratch(["# Memory\n\n- A"])
+        filed = {
+            "role": "user",
+            "content": "q",
+            RUNTIME_CONTEXT_FIELD: _LINES,
+            TURN_SCRATCH_FIELD: scratch,
+            TURN_SCRATCH_TAIL_FIELD: True,
+        }
+
+        assert replayed_content(filed) == with_runtime_context(_LINES, f"q\n\n{scratch}")
+
+    def test_a_row_filed_before_the_fields_replays_as_before(self) -> None:
+        filed = {"role": "user", "content": "q", RUNTIME_CONTEXT_FIELD: _LINES}
+
+        [replayed] = HistoryTrimmer.history_from_ids([filed], [0])
+
+        assert replayed_content(filed) == with_runtime_context(_LINES, "q")
+        assert replayed == {"role": "user", "content": with_runtime_context(_LINES, "q")}
 
 
 class TestMemoryReadsTheWordsOnly:
@@ -509,8 +587,6 @@ class TestToolNoticesAreSentWhenTheyChange:
         assert _mcp_lines(messages[-1]) == [_HEADER, _AUTH]
 
     async def test_the_envelope_rebuilt_with_the_changes_keeps_its_turn_scratch(self, tmp_path: Path) -> None:
-        from raven.context_engine.scratch import TURN_SCRATCH_KEY
-
         class _Recall:
             name = "recall"
             order = 4
@@ -520,7 +596,9 @@ class TestToolNoticesAreSentWhenTheyChange:
             async def build(self, ctx: Any) -> Any:
                 from raven.contracts.context import Segment
 
-                return Segment(text="the user likes tea")
+                # Moves with the question: the replayed first turn already
+                # carries what it recalled, and that would not be sent again.
+                return Segment(text=f"the user likes tea ({ctx.current_message})")
 
         def engine() -> ContextAssembler:
             history = CompactingHistoryBuilder(
@@ -545,8 +623,10 @@ class TestToolNoticesAreSentWhenTheyChange:
         second = await _turn(engine(), session, "q1")
 
         assert _mcp_lines(second[-1]) == []
-        assert "the user likes tea" in second[-1][TURN_SCRATCH_KEY]
+        assert "the user likes tea (q1)" in second[-1][TURN_SCRATCH_KEY]
         assert second[-1]["content"].endswith(second[-1][TURN_SCRATCH_KEY])
+        assert second[-1][TURN_SCRATCH_PARTS_KEY] == [["recall", "the user likes tea (q1)"]]
+        assert second[-1][RECALLED_ITEMS_KEY] == [recall_item_key("recall", "the user likes tea (q1)")]
 
 
 class TestNotesAReclaimTookAwayAreToldAgain:
@@ -816,3 +896,153 @@ class TestAPluginNameKeysItsOwnLine:
         assert header == TOOL_HEADER
         assert notice_key(cleared) == ("tool", "web_search")
         assert "available again" in cleared
+
+
+class TestTheWireForm:
+    """The form a row was sent in, filed beside the form a reader sees."""
+
+    def test_a_wire_content_is_replayed_instead_of_the_display_words(self) -> None:
+        stored = [
+            {
+                "role": "user",
+                "content": "the user's words",
+                "wire_content": "the user's words\n\n[Attachment: notes.txt]",
+                RUNTIME_CONTEXT_FIELD: _LINES,
+            }
+        ]
+
+        [replayed] = HistoryTrimmer.history_from_ids(stored, [0])
+
+        assert replayed["content"] == with_runtime_context(_LINES, "the user's words\n\n[Attachment: notes.txt]")
+
+    def test_a_wire_form_that_carries_the_block_is_not_opened_again(self) -> None:
+        """A rewrite that moved the envelope into the body is replayed once.
+
+        The save files the whole sent body when the live string does not start
+        with the tag; the replay must not prepend a second copy of the lines.
+        """
+        stored = [
+            {
+                "role": "user",
+                "content": "the user's words",
+                "wire_content": f"a memo\n\n{_LINES}\n\nthe user's words",
+                RUNTIME_CONTEXT_FIELD: _LINES,
+            }
+        ]
+
+        [replayed] = HistoryTrimmer.history_from_ids(stored, [0])
+
+        assert replayed["content"].count(_LINES) == 1
+        assert replayed["content"].startswith("a memo")
+
+    def test_wire_after_rows_follow_the_row_that_carried_them(self) -> None:
+        stored = [
+            {
+                "role": "tool",
+                "tool_call_id": "c1",
+                "name": "t",
+                "content": "result",
+                "wire_after": [
+                    {"role": "assistant", "content": "(empty)"},
+                    {"role": "user", "content": "nudge"},
+                ],
+            }
+        ]
+
+        replayed = HistoryTrimmer.history_from_ids(stored, [0])
+
+        assert [message["content"] for message in replayed] == ["result", "(empty)", "nudge"]
+
+    def test_the_token_estimate_counts_the_wire_content(self) -> None:
+        plain = {"role": "user", "content": "short", RUNTIME_CONTEXT_FIELD: _LINES}
+        wire = {**plain, "wire_content": "a longer body " * 50}
+
+        assert estimate_message_tokens(wire) > estimate_message_tokens(plain)
+
+    def test_the_token_estimate_counts_wire_after_rows(self) -> None:
+        plain = {"role": "tool", "content": "result"}
+        wire = {**plain, "wire_after": [{"role": "user", "content": "nudge " * 50}]}
+
+        assert estimate_message_tokens(wire) > estimate_message_tokens(plain)
+
+    def test_a_replayed_scaffolding_row_carries_only_provider_keys(self) -> None:
+        from raven.context_engine.history_trimmer import _replayed_wire_row
+
+        stored = [
+            {
+                "role": "tool",
+                "tool_call_id": "c1",
+                "name": "t",
+                "content": "result",
+                "wire_after": [
+                    {"role": "assistant", "content": "(empty)", "_recovery_synthetic": True},
+                ],
+            }
+        ]
+
+        history, _ = HistoryTrimmer.history_from_ids_with_sources(stored, [0])
+        replayed = history[1]
+
+        assert set(replayed) <= set(PROVIDER_MESSAGE_KEYS) | {WIRE_REPLAYED_MARK}
+        assert "_recovery_synthetic" not in replayed
+        filtered = _replayed_wire_row(
+            {"role": "assistant", "content": "(empty)", "_recovery_synthetic": True},
+            can_see_images=True,
+            tool_images_ok=True,
+        )
+        assert filtered is not None and set(filtered) <= set(PROVIDER_MESSAGE_KEYS)
+
+    def test_a_replayed_carrier_keeps_no_archived_bytes_or_provenance(self) -> None:
+        from raven.agent.window.images import ATTACHED_IMAGE_KEY, IMAGE_SOURCES_KEY
+
+        extra = {
+            "role": "user",
+            "content": [{"type": "text", "text": "[image]"}],
+            "attached_image": True,
+            "_image_refs": [{"url": "data:image/png;base64,AAAA", "tokens": 1, "at": 0}],
+            "image_provenance": [{"tool": "read_file", "iteration": 1, "caption": "a.png"}],
+        }
+        stored = [
+            {
+                "role": "tool",
+                "tool_call_id": "c1",
+                "name": "t",
+                "content": "result",
+                "wire_after": [extra],
+            }
+        ]
+
+        history, _ = HistoryTrimmer.history_from_ids_with_sources(
+            stored, [0], can_see_images=True, tool_images_ok=False
+        )
+        replayed = history[1]
+
+        assert replayed[ATTACHED_IMAGE_KEY] is True
+        assert "_image_refs" not in replayed
+        assert "attached_image" not in replayed
+        assert "image_provenance" not in replayed
+        assert set(replayed) <= set(PROVIDER_MESSAGE_KEYS) | {
+            ATTACHED_IMAGE_KEY,
+            IMAGE_SOURCES_KEY,
+            WIRE_REPLAYED_MARK,
+        }
+
+    def test_a_stale_notice_mark_rewrites_nothing(self) -> None:
+        """The replay checks the filed offset against the text before rewriting it."""
+        from raven.providers.capabilities import attached_image_notice
+
+        notice = attached_image_notice(1)
+        body = f"the tool's text {notice}"
+        stored = [
+            {
+                "role": "tool",
+                "tool_call_id": "c1",
+                "name": "t",
+                "content": body,
+                "attached_notice": {"at": 2, "images": 1},
+            }
+        ]
+
+        [replayed] = HistoryTrimmer.history_from_ids(stored, [0], can_see_images=False)
+
+        assert replayed["content"] == body

@@ -17,6 +17,7 @@ import tiktoken
 
 from raven.utils.image_store import image_tokens
 from raven.utils.images import estimate_content_part_tokens
+from raven.utils.wire import TURN_SCRATCH_FIELD, WIRE_AFTER_FIELD, WIRE_CONTENT_FIELD
 
 # A cl100k regex piece cannot cross a newline followed by non-whitespace.
 # These boundaries preserve full-prompt tokenization, unlike message boundaries.
@@ -179,7 +180,8 @@ def estimate_prompt_tokens(
 
 def estimate_message_tokens(message: dict[str, Any]) -> int:
     """Estimate prompt tokens contributed by one persisted message."""
-    content = message.get("content")
+    wire = message.get(WIRE_CONTENT_FIELD)
+    content = message.get("content") if wire is None else wire
     parts: list[str] = []
     extra_tokens = image_tokens(message)
     if isinstance(content, str):
@@ -203,26 +205,38 @@ def estimate_message_tokens(message: dict[str, Any]) -> int:
             parts.append(value)
     if message.get("tool_calls"):
         parts.append(json.dumps(message["tool_calls"], ensure_ascii=False))
-    # Filed beside a user message's words and joined back when it is replayed
-    # (raven.context_engine.runtime_context), so a filed message costs them too.
-    runtime_lines = message.get("runtime_context")
-    if isinstance(runtime_lines, str) and runtime_lines:
-        parts.append(runtime_lines)
+    # The runtime lines and the turn scratch are filed beside a user message's
+    # words and put back when it is replayed (raven.context_engine.runtime_context),
+    # so a filed message costs them too. The scratch's parts and item keys are
+    # records of it, never sent.
+    for filed in (message.get("runtime_context"), message.get(TURN_SCRATCH_FIELD)):
+        if isinstance(filed, str) and filed:
+            parts.append(filed)
     reasoning = message.get("reasoning_content")
     if isinstance(reasoning, str) and reasoning:
         parts.append(reasoning)
     if message.get("thinking_blocks"):
         parts.append(json.dumps(message["thinking_blocks"], ensure_ascii=False))
 
+    wire_after = message.get(WIRE_AFTER_FIELD)
+    wire_tokens = 0
+    if isinstance(wire_after, list):
+        # Counted ungated. This function sees one row and no receiving model, and
+        # the ledger keeps a price across turns while a session can switch models
+        # in the middle: pricing by one model's gates would under-count under the
+        # next. Over-counting a carrier a blind model is not sent is the budget's
+        # safe direction.
+        wire_tokens = sum(estimate_message_tokens(row) for row in wire_after if isinstance(row, dict))
+
     payload = "\n".join(parts)
     if not payload:
-        return max(1, extra_tokens)
+        return max(1, extra_tokens + wire_tokens)
     try:
         enc = encoding()
         text_tokens = _encoded_len(enc, payload)
     except Exception:
         text_tokens = len(payload) // 4
-    return max(1, text_tokens + extra_tokens)
+    return max(1, text_tokens + extra_tokens + wire_tokens)
 
 
 def estimate_prompt_tokens_chain(

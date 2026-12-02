@@ -194,6 +194,14 @@ export const STAGES: readonly Stage[] = [
   arm('episode.start', (rt) => {
     if (rt.st) { rt.st.seal() }
     flushSay(rt)
+    /* A mid-turn bubble is drawn when the person sends it, while this round is
+       still streaming; the model reads it only at this next call. Move it below
+       the round here, ahead of the step this boundary opens, which is where the
+       stored record and the request put it. */
+    if (rt.injected.size) {
+      transcript.settleMidTurn([...rt.injected.values()])
+      rt.injected.clear()
+    }
     rt.st = transcript.step(); rt.steps.push(rt.st); rt.sawEpisode = true
   }),
 
@@ -373,6 +381,10 @@ export const STAGES: readonly Stage[] = [
      through the seam like every other tasks consumer. */
   arm('tasks.board_updated', (_rt, p) => { sources.tasks?.onBoardUpdated?.(p) }),
 
+  /* The host's post-turn Task Board update starting or ending: the desk's
+     Tasks tab marks the update for as long as it runs. */
+  arm('tasks.board_updating', (_rt, p) => { sources.tasks?.onBoardUpdating?.(p) }),
+
   /* A result was submitted, not yet visible: the turn it opens is still queued
      behind its parent, so the row does NOT belong here. It arrives with the
      turn's own opening (turn.started, carrying the same identity) -- until then
@@ -472,6 +484,7 @@ function stageOf(ev: TurnEvent): Stage | undefined {
     case 'dag.node_stalled':
     case 'media':
     case 'tasks.board_updated':
+    case 'tasks.board_updating':
       return BY_TYPE.get(ev.type)
     default:
       return assertNever(ev)

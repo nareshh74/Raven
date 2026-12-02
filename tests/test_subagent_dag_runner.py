@@ -9612,7 +9612,7 @@ async def test_a_silent_node_is_announced_once_per_stretch() -> None:
     from raven.agent.subagent.dag_runner import _watch_stall
 
     did = RunActivity()
-    did.started_at_ms = int(time.time() * 1000) - 60_000
+    did.last_event_ms = int(time.time() * 1000) - 60_000
     announced: list[tuple[str, str]] = []
 
     async def announce(
@@ -9655,6 +9655,176 @@ async def test_a_silent_node_is_announced_once_per_stretch() -> None:
         did.last_event_ms = int(time.time() * 1000)
         await asyncio.sleep(0.25)
         assert [n for n, _ in announced] == ["n", "n"]
+    finally:
+        watch.cancel()
+
+
+async def test_a_node_that_never_reported_life_is_not_announced_as_stalled() -> None:
+    """A node waiting for its turn to start is waiting, not wedged.
+
+    The attempt record is built before the lane has the task -- a node can sit
+    behind a dispatch gate or a scheduler -- so ``started_at_ms`` is not a sign
+    of life. The clock starts at the lane's first report; once the task reaches
+    the agent, the same old instant becomes a silent stretch and the notice
+    fires."""
+    from raven.agent.subagent.activity import RunActivity
+    from raven.agent.subagent.dag_runner import _watch_stall
+
+    did = RunActivity()
+    did.started_at_ms = int(time.time() * 1000) - 60_000
+    announced: list[str] = []
+
+    async def announce(
+        run_id: str,
+        node_id: str,
+        report: str,
+        origin: dict,
+        *,
+        awaiting_decision: bool,
+        informational: bool = False,
+        output: str | None = None,
+    ) -> None:
+        announced.append(node_id)
+
+    watch = asyncio.create_task(
+        _watch_stall(
+            did,
+            run_id="r1",
+            node=_stall_node(),
+            origin={"session_key": "s"},
+            announce_exception=announce,
+            progress_publisher=None,
+            notice_s=0.05,
+        )
+    )
+    try:
+        await asyncio.sleep(0.25)
+        assert announced == [], (
+            "a node whose lane has not reported a start is waiting, not stalled; "
+            "the attempt record's started_at_ms must not start the clock"
+        )
+        did.last_event_ms = int(time.time() * 1000) - 60_000
+        await asyncio.sleep(0.25)
+        assert announced == ["n"]
+    finally:
+        watch.cancel()
+
+
+@pytest.mark.production_timing("waits on the real one-slot user pool to admit the second turn")
+async def test_a_turn_queued_on_a_capped_user_pool_is_not_a_stall() -> None:
+    """The configured cap must stay a queue, not a stall: the ACP client writes
+    ``session/prompt`` while the worker's one-slot user pool is full, so
+    nothing stamps liveness until the server actually starts the turn."""
+    from raven.agent.subagent import activity
+    from raven.agent.subagent.dag_runner import _watch_stall
+    from raven.spine import ChatType, Origin, Source, TurnOutcome, TurnRequest, Usage
+    from raven.spine.scheduler import Lane, OriginPools
+
+    release = asyncio.Event()
+    started: list[str] = []
+
+    class _Gated:
+        async def run(self, req, emit, drain) -> TurnOutcome:
+            started.append(req.text)
+            if req.text == "first":
+                await release.wait()
+            return TurnOutcome(usage=Usage(0, 0, 0), explicit_reply=False)
+
+    def _req(text: str) -> TurnRequest:
+        src = Source(channel="t", chat_id=text, sender_id="u", chat_type=ChatType.DM)
+        return TurnRequest(origin=Origin.USER, source=src, text=text)
+
+    async def _sink(event) -> None:
+        pass
+
+    pools = OriginPools(user=1, system=1)
+    runner = _Gated()
+    first_lane = Lane(runner=runner, pools=pools, sink=_sink, conversation_id="one")
+    queued_lane = Lane(runner=runner, pools=pools, sink=_sink, conversation_id="two")
+    first = first_lane.submit(_req("first"))
+    announced: list[str] = []
+
+    async def announce(
+        run_id: str,
+        node_id: str,
+        report: str,
+        origin: dict,
+        *,
+        awaiting_decision: bool,
+        informational: bool = False,
+        output: str | None = None,
+    ) -> None:
+        announced.append(node_id)
+
+    with activity.collecting(live_key="queued-stall", instance=("s", "coder", "h"), prompt="queued") as did:
+        queued = queued_lane.submit(_req("second"))
+        watch = asyncio.create_task(
+            _watch_stall(
+                did,
+                run_id="r1",
+                node=_stall_node(),
+                origin={"session_key": "s"},
+                announce_exception=announce,
+                progress_publisher=None,
+                notice_s=0.3,
+            )
+        )
+        try:
+            activity.note_delivered(True)
+            await asyncio.sleep(0.2)
+            assert started == ["first"], "the second turn is queued on the one-slot user pool"
+            assert did.last_event_ms is None, "a queued request must not start the stall clock"
+            assert announced == [], "a queued request is not a stall"
+            release.set()
+            assert isinstance(await asyncio.wait_for(queued, timeout=1.0), TurnOutcome)
+            activity.note_alive(did)
+            did.last_event_ms = int(time.time() * 1000) - 60_000
+            await asyncio.sleep(0.4)
+            assert announced == ["n"], "after admission, silence is a stall again"
+        finally:
+            watch.cancel()
+    assert isinstance(await asyncio.wait_for(first, timeout=1.0), TurnOutcome)
+
+
+async def test_a_handover_with_no_server_frames_is_announced_once() -> None:
+    """A task handed to the server that never starts is a monitoring gap, not
+    a queue: one pre-admission notice surfaces it, and it is not repeated."""
+    from raven.agent.subagent.activity import RunActivity
+    from raven.agent.subagent.dag_runner import _watch_stall
+
+    did = RunActivity()
+    did.handover_ms = int(time.time() * 1000) - 60_000
+    reports: list[str] = []
+
+    async def announce(
+        run_id: str,
+        node_id: str,
+        report: str,
+        origin: dict,
+        *,
+        awaiting_decision: bool,
+        informational: bool = False,
+        output: str | None = None,
+    ) -> None:
+        reports.append(report)
+
+    watch = asyncio.create_task(
+        _watch_stall(
+            did,
+            run_id="r1",
+            node=_stall_node(),
+            origin={"session_key": "s"},
+            announce_exception=announce,
+            progress_publisher=None,
+            notice_s=0.05,
+        )
+    )
+    try:
+        await asyncio.sleep(0.25)
+        assert len(reports) == 1
+        assert "handed over" in reports[0] and "has not started" in reports[0]
+        await asyncio.sleep(0.25)
+        assert len(reports) == 1, "the pre-admission notice is one-shot"
     finally:
         watch.cancel()
 
@@ -9709,7 +9879,7 @@ async def test_the_stall_notice_reaches_a_production_shaped_announcer() -> None:
     from raven.agent.subagent.dag_runner import ExceptionAnnouncer, _watch_stall
 
     did = RunActivity()
-    did.started_at_ms = int(time.time() * 1000) - 60_000
+    did.last_event_ms = int(time.time() * 1000) - 60_000
     heard: list[tuple[str, bool]] = []
 
     class _Announcer:
@@ -9774,6 +9944,22 @@ def test_activity_notes_stamp_the_last_sign_of_life() -> None:
             did.last_event_ms = None
             report()
             assert did.last_event_ms is not None, f"{report} left the run looking dead"
+
+
+def test_note_delivered_records_delivery_without_starting_the_stall_clock() -> None:
+    """``note_delivered`` is Run Ending bookkeeping, not a sign of life. A
+    prompt written to a server that has not admitted it yet is still queued;
+    the first server activity starts the stall clock."""
+    from raven.agent.subagent import activity as _activity
+
+    with _activity.collecting(live_key="delivery-k", instance=("s", "a", "h"), prompt="p") as did:
+        _activity.note_delivered(False)
+        assert did.last_event_ms is None
+        _activity.note_delivered(True)
+        assert did.last_event_ms is None
+        assert did.handover_ms is not None
+        _activity.note_alive(did)
+        assert did.last_event_ms is not None
 
 
 async def test_a_streaming_acp_node_is_never_announced_as_stalled() -> None:
@@ -11011,7 +11197,15 @@ async def test_a_graph_without_branches_carries_only_the_base_keys() -> None:
     }
     record = {"subagent", "depends_on", "instance", "instance_auto", "status", "started_at", "ended_at"}
     record |= {"prompt_file", "output_file", "error"}
-    assert {frozenset(entry) for entry in _manifest_of(result, store).values()} == {frozenset(record)}
+    # The Run Ending is the manifest's alone: the tool result the model reads stays as it
+    # was. `d` was skipped, so no run of it ended.
+    ran = frozenset(record | {"ending"})
+    assert {nid: frozenset(entry) for nid, entry in _manifest_of(result, store).items()} == {
+        "a": ran,
+        "b": ran,
+        "c": ran,
+        "d": frozenset(record),
+    }
     assert {frozenset(entry) for entry in result.files} == {frozenset(record | {"node"})}
 
 
@@ -12006,6 +12200,11 @@ class _StepsExec:
         return self.entered.setdefault(node_id, asyncio.Event())
 
     async def run(self, task: str, *, task_id: str, **_: Any) -> str:
+        # The production backends stamp their handover; a fake that does not
+        # reads to the stall watch as a node that never started.
+        from raven.agent.subagent import activity
+
+        activity.note_alive(activity.current())
         with trace.span("llm.call", {"llm.provider": "stub", "llm.model": "m", "test.task_id": task_id}):
             pass
         self.entered_event(task_id).set()
@@ -13015,7 +13214,7 @@ async def test_a_run_without_a_reassignment_stores_and_returns_the_keys_it_alway
 
     manifest = json.loads((Path(result.dir) / "manifest.json").read_text(encoding="utf-8"))
     plain = [entry for entry in result.files if entry["node"] == "fix"][0]
-    assert set(plain) - {"node"} == set(manifest["fix"])
+    assert set(plain) - {"node"} == set(manifest["fix"]) - {"ending"}
     assert "attempt_agents" not in plain
     assert set(plain) == {
         "node",

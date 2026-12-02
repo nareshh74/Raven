@@ -6,6 +6,16 @@ All notable changes to Raven are documented here.
 
 ### Added
 
+- An ACP process can serve as a named sub-agent row instead of as the host:
+  `raven acp --as-subagent Raven-General`, or `RAVEN_SUBAGENT_NAME` beside
+  `RAVEN_SUBAGENT` for a launcher that supplies the name itself. It answers
+  `agentInfo.title` with the row and opens its prompt with "You are
+  Raven-General, a sub-agent working for Raven."; `agentInfo.name` stays
+  `raven`. Unnamed processes keep their existing identity. Only a package seed
+  name is accepted: the CLI refuses any other name and exits with status 2,
+  while the identity readers treat a name another process writes into the
+  environment as unnamed.
+
 - A connection a sandbox blocks while a command runs is now settled like a
   tool call. A target your `permissions.network` deny rules name is refused;
   otherwise `ask` mode asks you on a card of its own (the program, the
@@ -49,6 +59,38 @@ All notable changes to Raven are documented here.
   section's skills tab is "Skills" instead of "Know-how".
 
 ### Changed
+
+- A turn's recalled memory and skill menu are kept in the session and replayed
+  exactly as they were sent, so the provider's cached prefix now matches
+  through the previous turn's message instead of ending where it began. A
+  memory section, recall hit or skill menu line the conversation already
+  carries is not sent again, so the history grows by distinct items rather
+  than by turns. The skill menu now follows your words, inside the same turn
+  scratch as the recalled memory, instead of riding with the runtime-context
+  lines. Your message, the transcript and memory extraction still carry only
+  what you wrote. The upgrade adds no cache miss with the default settings.
+  The first turn after the upgrade sends everything it recalls once again,
+  because rows filed before carry no item keys. With `context.cache.turnScratch`
+  off, the memory block in the system prompt changes layout once.
+  `CONTRACTS_VERSION` moves to 45.
+
+- A local `Raven-General` ACP row no longer runs the command config gives it.
+  The row always launches this installation's own `raven acp --as-subagent
+  Raven-General`; a configured command is ignored with a log warning, with no
+  migration and no opt-out, because a different command would put an unrelated
+  server in the slot that every default `spawn` dispatches to. The generated
+  flag also switches the sub-agent role on, so a local row whose `env` sets
+  `RAVEN_SUBAGENT=0` no longer keeps that override. A row bound to a registered
+  `machine` keeps its configured command and its own `env`, and the row name
+  reaches that child through `RAVEN_SUBAGENT_NAME` there; because that row is
+  not rewritten, an `env` of `RAVEN_SUBAGENT=0` still switches its role off, and
+  the name is then inert.
+
+- `retention.project` and `HistoryTrimmer.history_from_ids` are now one-to-many:
+  a kept row that carries replay-only scaffolding (`wire_after`) projects more
+  rows than the ids it was given, one per replayed row. Code that paired the
+  result with its ids by position must switch to `project_with_sources` /
+  `history_from_ids_with_sources`, which name the id each row came from.
 
 - The `curator` history strategy is retired; `compacting` is the only one.
   A config that still sets `context.history.strategy: "curator"` is rewritten
@@ -185,6 +227,13 @@ All notable changes to Raven are documented here.
   start from, instead of `Raven restarted.` over a process already gone.
 
 ### Fixed
+
+- An agent launch whose answer was lost on the link no longer leaves an agent
+  the machine had already started running with nobody holding it: the endpoint
+  is detached and parked with its end wanted, the next link claims it by task
+  and sends the cancel, and a replacement link that already claimed it cancels
+  it there. An endpoint another path parked already is not queued twice, and
+  when this computer is leaving the agent still stays with the machine.
 
 - A model that refuses a forced tool choice is asked again with the tool on
   offer instead of failing the call, on every provider wire rather than only
