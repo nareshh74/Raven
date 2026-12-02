@@ -5103,9 +5103,8 @@ def test_an_agent_that_answers_with_a_placeholder_is_read_from_its_data() -> Non
     """The reason was in the answer all along; only the placeholder was printed.
 
     Both ACP SDKs turn an unhandled exception into ``[-32603] Internal error``
-    and put the exception's own text in ``data.details``. `AcpRemoteError` kept
-    the field and printed only the code and message, so hermes's whole answer --
-    no provider, and the command that picks one -- reached the page as the placeholder.
+    and put the exception's own text in ``data.details``. Both the exception
+    and the probe show Hermes's reason alongside the code.
     """
     from types import SimpleNamespace
 
@@ -5113,7 +5112,7 @@ def test_an_agent_that_answers_with_a_placeholder_is_read_from_its_data() -> Non
     from raven.agent.subagent.probe import _refusal_detail, _said
 
     exc = AcpRemoteError("request", -32603, "Internal error", {"details": _HERMES_NO_PROVIDER})
-    assert str(exc) == "request failed: [-32603] Internal error", "the placeholder is all str() carries"
+    assert str(exc) == f"request failed: [-32603] Internal error: {_HERMES_NO_PROVIDER}"
 
     out = _refusal_detail(SimpleNamespace(preset="hermes"), *_said(exc))
     assert "no usable credential; sign in with `hermes model`" in out, "the advice is ours, not the agent's"

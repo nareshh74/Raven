@@ -216,9 +216,8 @@ _NODE_HINT = "Node.js from https://nodejs.org, which brings npx"
 def _said(exc: BaseException) -> tuple[str, str | None]:
     """What to show for a failed ping, and the part of it that is the agent's answer.
 
-    Shown: the failure as raised, with the agent's reason (`reason_of`) spliced in
-    after its own words -- they were in the answer all along, and ``str()`` drops
-    them. Classified: the agent's answer alone. A wrapper can add words of its
+    Shown: the failure as raised, with the agent's reason if the wrapper omitted
+    it. Classified: the agent's answer alone. A wrapper can add words of its
     own -- raven's MCP-grant note does ("withheld because OAuth needs user
     interaction") -- and those are raven describing an MCP server, not the agent
     describing its credential; the verdict must not come from them. ``None``
@@ -237,9 +236,8 @@ def _said(exc: BaseException) -> tuple[str, str | None]:
         return shown, None
     answer = reason_of(error)
     added = answer[len(error.message) :]
-    if added:
-        own = str(error)
-        shown = shown.replace(own, own + added, 1) if own in shown else shown + added
+    if added and added not in shown:
+        shown += added
     return shown, answer
 
 
