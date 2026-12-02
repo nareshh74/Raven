@@ -1416,7 +1416,29 @@ def register(app: typer.Typer) -> None:  # noqa: C901 (cc 87: pre-existing, abov
                         "memory backend stop failed; continuing shutdown",
                     )
 
-        bounded_asyncio.run(run())
+        watchdog = None
+
+        async def run_with_watchdog():
+            from raven.gateway.watchdog import LoopWatchdog
+
+            nonlocal watchdog
+            watchdog = LoopWatchdog(
+                asyncio.get_running_loop(),
+                log_path.with_name("gateway-hangs.log"),
+                interval=config.gateway.watchdog_interval,
+                poll_interval=config.gateway.watchdog_poll_interval,
+                warn_threshold=config.gateway.watchdog_warn_threshold,
+                threshold=config.gateway.watchdog_threshold,
+                dump_interval=config.gateway.watchdog_dump_interval,
+            )
+            watchdog.start()
+            await run()
+
+        try:
+            bounded_asyncio.run(run_with_watchdog())
+        finally:
+            if watchdog is not None:
+                watchdog.stop()
 
 
 __all__ = ["register"]

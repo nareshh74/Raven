@@ -7,7 +7,10 @@ from __future__ import annotations
 import contextlib
 import functools
 import hashlib
+import time
 from typing import TYPE_CHECKING
+
+from raven.providers.deadline import Deadline, LLMDeadlineExceeded, llm_deadline
 
 from raven.agent import turn_clock
 from raven.agent.autopilot import AUTO_ASK_PREEMPT, CIRCUIT_BREAKER_MESSAGE
@@ -970,7 +973,15 @@ class TurnPathMixin:
             ):
                 effort_kwargs["reasoning_effort"] = "low"
 
+        synthesis_deadline = (
+            Deadline(time.monotonic() + self._llm_deadline_seconds) if self._llm_deadline_seconds is not None else None
+        )
+
         async def _invoke(rows: list[dict], call_kwargs: dict[str, Any], *, stream: bool) -> LLMResponse:
+            async with llm_deadline(synthesis_deadline):
+                return await _invoke_within_deadline(rows, call_kwargs, stream=stream)
+
+        async def _invoke_within_deadline(rows: list[dict], call_kwargs: dict[str, Any], *, stream: bool) -> LLMResponse:
             with _llm_purpose("main"):
                 if stream:
                     return await self._llm_call_stream(
@@ -1382,6 +1393,7 @@ class TurnPathMixin:
         # Retryable model errors that outlasted the provider's own ladder: how many
         # of the loop's longer waits this turn has spent.
         error_waits = 0
+        decision_deadline: Deadline | None = None
         # The loop's own pre-request awaits, bounded: a provider timeout cannot
         # fire before the call is entered, and 2026-09-10 stalled before that.
         first_call = FirstCallGuard(
@@ -1921,50 +1933,58 @@ class TurnPathMixin:
                 unstreamed, unstreamed_next = unstreamed_next, False
                 continuing = bool(recovery.parts)
                 try:
-                    response = await self.harness.action.decide(
-                        ActionRequest(
-                            provider=self.provider,
-                            messages=call_messages,
-                            tools=call_tools,
-                            model=call_model,
-                            # An unstreamed resend is still the streamed turn's call: the provider's
-                            # own chain is not walked, and a model switch stays the loop's to make.
-                            fallback_models=[] if unstreamed else list(fallbacks_left),
-                            # The one streaming call that asks for a cut answer back: a
-                            # continuation (``ReplyKind.NETWORK_CUT``) follows it. The
-                            # wrap-up and the watch-work judgement call the same method
-                            # and have nothing to follow them.
-                            stream_call=functools.partial(self._llm_call_stream, hand_back_partial=True),
-                            # Spliced here rather than inside the module: the gates are
-                            # the shell's own, and which sink a delta reaches is not a
-                            # strategy decision. The module reads the field it is handed,
-                            # so the stream/retry branch stays exactly the one the loop
-                            # took -- no gate is built unless ``on_token_delta``
-                            # already is, so the spliced value is None on exactly the
-                            # turns the raw sink was, and a reasoning sink alone still
-                            # streams.
-                            on_token_delta=None if unstreamed else (draft or gate or downstream),
-                            on_reasoning_delta=None if unstreamed else on_reasoning_delta,
-                            generation_overrides=gen_overrides,
+                    if decision_deadline is None and self._llm_deadline_seconds is not None:
+                        decision_deadline = Deadline(time.monotonic() + self._llm_deadline_seconds)
+                    async with llm_deadline(decision_deadline):
+                        response = await self.harness.action.decide(
+                            ActionRequest(
+                                provider=self.provider,
+                                messages=call_messages,
+                                tools=call_tools,
+                                model=call_model,
+                                # An unstreamed resend is still the streamed turn's call: the provider's
+                                # own chain is not walked, and a model switch stays the loop's to make.
+                                fallback_models=[] if unstreamed else list(fallbacks_left),
+                                # The one streaming call that asks for a cut answer back: a
+                                # continuation (``ReplyKind.NETWORK_CUT``) follows it. The
+                                # wrap-up and the watch-work judgement call the same method
+                                # and have nothing to follow them.
+                                stream_call=functools.partial(self._llm_call_stream, hand_back_partial=True),
+                                # Spliced here rather than inside the module: the gates are
+                                # the shell's own, and which sink a delta reaches is not a
+                                # strategy decision. The module reads the field it is handed,
+                                # so the stream/retry branch stays exactly the one the loop
+                                # took -- no gate is built unless ``on_token_delta``
+                                # already is, so the spliced value is None on exactly the
+                                # turns the raw sink was, and a reasoning sink alone still
+                                # streams.
+                                on_token_delta=None if unstreamed else (draft or gate or downstream),
+                                on_reasoning_delta=None if unstreamed else on_reasoning_delta,
+                                generation_overrides=gen_overrides,
+                            )
                         )
-                    )
                 except Exception as exc:
-                    if not continuing:
-                        raise
-                    # A continuation can fail by raising rather than by answering with an error
-                    # (``LiteLLMProvider.chat_stream`` raises its HTTP errors), once the stream's
-                    # own reconnects are spent. The reader holds the answer so far either way, so
-                    # either way the turn ends on it, as a continuation that errored does.
-                    logger.warning(
-                        "empty-recovery: the continuation of a cut answer raised; ending the turn on the "
-                        "{} chars that streamed: {}",
-                        sum(len(part) for part in recovery.parts),
-                        exc,
-                    )
-                    final_content = await _end_on_the_partial(response)
-                    break
+                    if isinstance(exc, LLMDeadlineExceeded) and exc.partial_response is not None:
+                        response = exc.partial_response
+                    else:
+                        if not continuing:
+                            raise
+                        # A continuation can fail by raising rather than by answering with an error
+                        # (``LiteLLMProvider.chat_stream`` raises its HTTP errors), once the stream's
+                        # own reconnects are spent. The reader holds the answer so far either way, so
+                        # either way the turn ends on it, as a continuation that errored does.
+                        logger.warning(
+                            "empty-recovery: the continuation of a cut answer raised; ending the turn on the "
+                            "{} chars that streamed: {}",
+                            sum(len(part) for part in recovery.parts),
+                            exc,
+                        )
+                        final_content = await _end_on_the_partial(response)
+                        break
                 # Read inside the bind: the count belongs to it and ends with it.
                 recorded_at_seam = usage_record.recorded_inbound()
+            if response.tool_calls:
+                decision_deadline = None
             if unstreamed and response.finish_reason != "error":
                 # What the stream would have shown, shown once the whole reply is in and through the
                 # same sinks: the thought first, then the words, which pass the gates a streamed
@@ -2708,9 +2728,10 @@ class TurnPathMixin:
                             len(ladder),
                             (clean or "")[:160],
                         )
-                        await _announce_wait(verdict.category)
                         iteration -= 1  # the failed call did no work; don't bill it
-                        await asyncio.sleep(delay)
+                        async with llm_deadline(decision_deadline):
+                            await _announce_wait(verdict.category)
+                            await asyncio.sleep(decision_deadline.clamp(delay) if decision_deadline else delay)
                         continue
                     logger.error("LLM returned error: {}", (clean or "")[:200])
                     final_content = clean or "Sorry, I encountered an error calling the AI model."
@@ -2855,9 +2876,10 @@ class TurnPathMixin:
                     pending_gen_overrides = call_overrides
                     if streamed_call and kind is ReplyKind.EMPTY and not unstreamed_spent:
                         unstreamed_next = unstreamed_spent = True
-                    await _announce_wait("empty_reply")
                     iteration -= 1
-                    await asyncio.sleep(delay)
+                    async with llm_deadline(decision_deadline):
+                        await _announce_wait("empty_reply")
+                        await asyncio.sleep(decision_deadline.clamp(delay) if decision_deadline else delay)
                     continue
                 if action is RecoveryAction.STEP_DOWN:
                     # A thinking-only reply is a call whose thinking spent the output
@@ -2882,9 +2904,10 @@ class TurnPathMixin:
                     # message, which a prefill-refusing provider rejects.
                     _drop_trailing_prefills(messages)
                     pending_gen_overrides = {"reasoning_effort": next_rung}
-                    await _announce_wait("thinking_only")
                     iteration -= 1
-                    await asyncio.sleep(delay)
+                    async with llm_deadline(decision_deadline):
+                        await _announce_wait("thinking_only")
+                        await asyncio.sleep(decision_deadline.clamp(delay) if decision_deadline else delay)
                     continue
                 if action is RecoveryAction.FALLBACK:
                     # The same step asked again, of the next model, so no iteration is billed.

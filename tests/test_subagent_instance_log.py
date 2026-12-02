@@ -42,8 +42,10 @@ def test_messages_rows_pass_through_with_or_without_timestamp() -> None:
     row_with_timestamp = {"role": "assistant", "content": "x", "timestamp": "2026-01-01T00:00:00"}
     row_without_timestamp = {"role": "assistant", "content": "y"}
     turn = build_turn(prompt="ask", messages=[row_with_timestamp, row_without_timestamp])
-    assert turn[1] == row_with_timestamp
-    assert turn[2] == row_without_timestamp
+    assert turn[1] == {**row_with_timestamp, "ts": turn[1]["ts"]}
+    assert turn[2] == {**row_without_timestamp, "ts": turn[2]["ts"]}
+    assert "ts" not in row_with_timestamp
+    assert "ts" not in row_without_timestamp
 
 
 def test_non_dict_messages_are_dropped() -> None:

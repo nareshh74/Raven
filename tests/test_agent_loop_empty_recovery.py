@@ -2622,6 +2622,54 @@ async def test_a_continuation_that_raises_delivers_what_streamed_with_the_note(w
     assert (messages[-1]["role"], messages[-1]["content"]) == ("assistant", final)
 
 
+@pytest.mark.asyncio
+async def test_continuation_deadline_persists_partial_once(workspace, monkeypatch):
+    class DeadlineContinuation(_ContinuationRaises):
+        async def chat_stream(self, messages, tools=None, model=None, **kwargs):
+            if self.calls:
+                self.calls += 1
+                await asyncio.Event().wait()
+                return
+            async for delta in super().chat_stream(messages, tools=tools, model=model, **kwargs):
+                yield delta
+
+    provider = DeadlineContinuation()
+    agent = _make_agent(workspace, provider)
+    agent._llm_deadline_seconds = 0.1
+    _recorded_sleeps(monkeypatch)
+    sink = _Sink()
+    final, _used, messages, outcome = await agent._run_agent_loop(_seed(), on_token_delta=sink.delta)
+    assert final == "The answer is 42.\n\n" + PARTIAL_STREAM_NOTE
+    assert outcome.status == "interrupted"
+    assert "".join(sink.text) == final
+    assert messages[-1]["content"] == final
+
+
+@pytest.mark.asyncio
+async def test_continuation_deadline_preserves_new_streamed_text(workspace, monkeypatch):
+    class DeadlineContinuation(_ContinuationRaises):
+        async def chat_stream(self, messages, tools=None, model=None, **kwargs):
+            if self.calls:
+                self.calls += 1
+                yield ChatDelta(content=" More detail.")
+                await asyncio.Event().wait()
+                return
+            async for delta in super().chat_stream(messages, tools=tools, model=model, **kwargs):
+                yield delta
+
+    provider = DeadlineContinuation()
+    agent = _make_agent(workspace, provider)
+    agent._llm_deadline_seconds = 1.0
+    _recorded_sleeps(monkeypatch)
+    sink = _Sink()
+    final, _used, messages, outcome = await agent._run_agent_loop(_seed(), on_token_delta=sink.delta)
+    assert provider.calls == 2
+    assert final == "The answer is 42. More detail.\n\n" + PARTIAL_STREAM_NOTE
+    assert outcome.status == "interrupted"
+    assert "".join(sink.text) == final
+    assert messages[-1]["content"] == final
+
+
 class _ToolThenRaises(LLMProvider):
     """Calls a tool, then raises on the call after it, with no cut answer behind that call."""
 

@@ -9,9 +9,13 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
+import time
 from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+from uuid import uuid4
 
 from loguru import logger
 
@@ -47,6 +51,7 @@ from raven.contracts.participant import StepView
 from raven.contracts.subagent_backend import SubagentActionAbortedError, SubagentNoAnswerError
 from raven.contracts.tool import SKIPPED_AFTER_BLOCKED_CALL, Continuation
 from raven.memory_engine import filter_by_required_tools
+from raven.providers.deadline import LLMDeadlineExceeded, llm_deadline
 from raven.providers.streaming import generation_kwargs, stream_llm_call
 from raven.providers.tool_calls import openai_tool_call
 from raven.security.trust import wrap_untrusted
@@ -239,6 +244,9 @@ Stay focused on the assigned task. Your final response will be reported back to 
 class RavenLoopBackend:
     """Runs the task as a bounded in-process Raven agent loop (the default).
 
+    ``timeout`` caps the whole run at 900 seconds unless a positive finite
+    override is supplied. A dispatch charter can tighten that ceiling.
+
     Streaming forwards *every* model call's text, including the preamble a call
     writes before reaching for a tool. Only the final answer is returned, so a
     live direct chat shows more than the record replays afterwards: the preamble
@@ -272,7 +280,11 @@ class RavenLoopBackend:
         retry_after_output: bool = False,
         pin: Callable[[], ModelBinding | None] | None = None,
         max_iterations: int | Callable[[], int | None] | None = None,
+        timeout: float | None = None,
+        llm_deadline_seconds: float | None = None,
     ) -> None:
+        self.timeout = timeout if timeout is not None and math.isfinite(timeout) and timeout > 0 else 900
+        self.llm_deadline_seconds = llm_deadline_seconds
         self.provider = provider
         self.model = model
         # The row's own model paired with its own credential, resolved per run
@@ -377,6 +389,16 @@ class RavenLoopBackend:
         control = run.control if run is not None else None
         report = TurnReport(run.uid) if control is not None and run is not None else None
         run_session = session_key or task_id
+        execution_id = report.execution_id if report else uuid4().hex
+        started = time.monotonic()
+        logger.info("Subagent [{}] started", task_id)
+
+        async def reap() -> None:
+            try:
+                await reap_execution(run_session, execution_id)
+            except TimeoutError:
+                logger.error("Subagent {} could not stop all its background commands", task_id)
+
         if control is not None and report is not None:
 
             async def request_report() -> str:
@@ -385,36 +407,58 @@ class RavenLoopBackend:
 
             control.report_now = request_report
         token = IN_SUBAGENT_RUN.set(True)
+        cap_timed_out = False
         try:
             with (
                 _ap.turn_guard_scope(parent_policy.mode, ceiling=parent_policy.ceiling or parent_policy.mode),
                 annotate_mcp_failure(grant),
                 charter_mod.charter_scope(charter),
-                turn_clock.execution_scope(run_session, report.execution_id if report else None),
+                turn_clock.execution_scope(run_session, execution_id),
             ):
-                return await self._run(
-                    task,
-                    task_id=task_id,
-                    workspace=workspace,
-                    executor=executor,
-                    session_key=session_key,
-                    instance=instance,
-                    provider=provider,
-                    model=model,
-                    grant=grant,
-                    history=history,
-                    on_messages=on_messages,
-                    on_delta=on_delta,
-                    media=media,
-                    report=report,
-                    authored_task=authored_task,
-                )
-        except asyncio.CancelledError:
-            if report is not None:
+                limit = charter_mod.narrowed_timeout(self.timeout)
+                deadline = asyncio.timeout(limit)
                 try:
-                    await reap_execution(run_session, report.execution_id)
-                except TimeoutError:
-                    logger.error("Subagent {} could not stop all its background commands", task_id)
+                    async with deadline:
+                        result = await self._run(
+                            task,
+                            task_id=task_id,
+                            workspace=workspace,
+                            executor=executor,
+                            session_key=session_key,
+                            instance=instance,
+                            provider=provider,
+                            model=model,
+                            grant=grant,
+                            history=history,
+                            on_messages=on_messages,
+                            on_delta=on_delta,
+                            media=media,
+                            report=report,
+                            authored_task=authored_task,
+                        )
+                    if deadline.expired():
+                        raise TimeoutError
+                except TimeoutError as exc:
+                    if not deadline.expired():
+                        if isinstance(exc, LLMDeadlineExceeded):
+                            await reap()
+                        raise
+                    logger.error(
+                        "Subagent [{}] timed out after {:.3f}s (limit {}s)",
+                        task_id, time.monotonic() - started, limit,
+                    )
+                    await reap()
+                    cap_timed_out = True
+                    raise TimeoutError(f"Subagent {task_id} timed out after {limit}s") from exc
+                logger.info("Subagent [{}] completed after {:.3f}s", task_id, time.monotonic() - started)
+                return result
+        except asyncio.CancelledError:
+            await reap()
+            logger.info("Subagent [{}] cancelled after {:.3f}s", task_id, time.monotonic() - started)
+            raise
+        except Exception as exc:
+            if not cap_timed_out:
+                logger.error("Subagent [{}] failed after {:.3f}s: {}", task_id, time.monotonic() - started, exc)
             raise
         finally:
             if control is not None:
@@ -685,6 +729,13 @@ class RavenLoopBackend:
         # front of the task -- slicing from a constant would replay every earlier
         # node's work as this node's.
         own_turns_from = len(messages)
+        transcript_stamps: list[str] = []
+
+        def publish_transcript() -> None:
+            rows = messages[own_turns_from:]
+            while len(transcript_stamps) < len(rows):
+                transcript_stamps.append(datetime.now(timezone.utc).isoformat())
+            activity.note_transcript([{**row, "ts": transcript_stamps[i]} for i, row in enumerate(rows)])
 
         final_result: str | None = None
         # Whether the run ended on a reply with nothing visible in it, as against
@@ -716,104 +767,107 @@ class RavenLoopBackend:
                 if isinstance(advice, str) and advice:
                     _append_participant_note(messages, advice)
             reply_streamed = False
-            if on_delta is None:
-                response = await provider.chat_with_retry(
-                    messages=messages,
-                    tools=tools.get_definitions(),
-                    model=model,
-                )
-                if response.finish_reason == "error" and not response.has_tool_calls:
-                    # The ladder was chat_with_retry's own, so an error here is
-                    # one it already gave up on. Raised rather than returned: the
-                    # error text would otherwise be the run's answer and the
-                    # record would read completed (see SubagentNoAnswerError).
-                    await activity.note_provider_usage(
-                        response.usage,
-                        model=str(model or ""),
-                        session_key=session_key,
-                        task_id=task_id,
-                    )
-                    verdict = response.error_classification
-                    raise SubagentNoAnswerError(
-                        "sub-agent's model call failed"
-                        + (f" ({verdict.category})" if verdict is not None else "")
-                        + ": "
-                        + (response.content or "")[:200]
-                    )
-            else:
-                # A spawned run keeps the retry ladder; only a caller that asked
-                # to watch the reply form gives it up (a stream that already
-                # rendered deltas cannot be retried without duplicating them).
-                # The ladder has to be handed over for that to be true: left to
-                # the signature's defaults this call reconnected once and waited
-                # never, so one dropped stream ended a run with an hour behind it.
-                # The generation settings are passed on so this run answers under
-                # the same budget as the same instance's spawns -- chat_stream's
-                # signature would otherwise cap it at its own literal 4096.
-                response = await stream_llm_call(
-                    provider,
-                    messages=messages,
-                    tools=tools.get_definitions(),
-                    model=model,
-                    on_token_delta=on_delta,
-                    retry_delays=self.retry_delays,
-                    retry_after_output=self.retry_after_output,
-                    **generation_kwargs(provider),
-                )
-                reply_streamed = True
-                if response.finish_reason == "error" and not response.has_tool_calls:
-                    # An error reply has two sources: a stream that died before
-                    # anything deliverable arrived (still retryable), or one that
-                    # died after rendering, whose retry ``stream_llm_call`` has
-                    # already spent so the same words are not drawn twice. Either
-                    # way its text is a diagnostic, not the answer. The failed
-                    # call's tokens were still spent -- a cut mid-thought is 11-15k
-                    # reasoning tokens -- so they are billed before the reply is
-                    # replaced.
-                    await activity.note_provider_usage(
-                        response.usage,
-                        model=str(model or ""),
-                        session_key=session_key,
-                        task_id=task_id,
-                    )
-                    verdict = response.error_classification
-                    if verdict is None and (classify := getattr(provider, "classify_error", None)) is not None:
-                        verdict = classify(content=response.content or None)
-                    if verdict is None or not verdict.retryable:
-                        # A refusal the repo has already decided not to retry -- an
-                        # oversized or unsupported image -- is refused the same way
-                        # a minute later, so asking the same bytes again is waste and
-                        # calling it transport is wrong. The run fails on it.
-                        raise SubagentNoAnswerError(
-                            "sub-agent's model call failed"
-                            + (f" ({verdict.category})" if verdict is not None else "")
-                            + ": "
-                            + (response.content or "")[:200]
-                        )
-                    # Retryable, and nothing of it was rendered: asking again through
-                    # the waited-for call repeats nothing and gets the retry ladder a
-                    # watched reply gave up.
-                    logger.warning(
-                        "Subagent [{}] streamed reply ended in transport ({}); asking again without the stream",
-                        task_id,
-                        (response.content or "")[:160],
-                    )
+            deadline = (time.monotonic() + self.llm_deadline_seconds
+                        if self.llm_deadline_seconds is not None else None)
+            async with llm_deadline(deadline):
+                if on_delta is None:
                     response = await provider.chat_with_retry(
                         messages=messages,
                         tools=tools.get_definitions(),
                         model=model,
                     )
-                    reply_streamed = False
                     if response.finish_reason == "error" and not response.has_tool_calls:
+                        # The ladder was chat_with_retry's own, so an error here is
+                        # one it already gave up on. Raised rather than returned: the
+                        # error text would otherwise be the run's answer and the
+                        # record would read completed (see SubagentNoAnswerError).
                         await activity.note_provider_usage(
                             response.usage,
                             model=str(model or ""),
                             session_key=session_key,
                             task_id=task_id,
                         )
+                        verdict = response.error_classification
                         raise SubagentNoAnswerError(
-                            "sub-agent's model call failed in transport twice: " + (response.content or "")[:200]
+                            "sub-agent's model call failed"
+                            + (f" ({verdict.category})" if verdict is not None else "")
+                            + ": "
+                            + (response.content or "")[:200]
                         )
+                else:
+                    # A spawned run keeps the retry ladder; only a caller that asked
+                    # to watch the reply form gives it up (a stream that already
+                    # rendered deltas cannot be retried without duplicating them).
+                    # The ladder has to be handed over for that to be true: left to
+                    # the signature's defaults this call reconnected once and waited
+                    # never, so one dropped stream ended a run with an hour behind it.
+                    # The generation settings are passed on so this run answers under
+                    # the same budget as the same instance's spawns -- chat_stream's
+                    # signature would otherwise cap it at its own literal 4096.
+                    response = await stream_llm_call(
+                        provider,
+                        messages=messages,
+                        tools=tools.get_definitions(),
+                        model=model,
+                        on_token_delta=on_delta,
+                        retry_delays=self.retry_delays,
+                        retry_after_output=self.retry_after_output,
+                        **generation_kwargs(provider),
+                    )
+                    reply_streamed = True
+                    if response.finish_reason == "error" and not response.has_tool_calls:
+                        # An error reply has two sources: a stream that died before
+                        # anything deliverable arrived (still retryable), or one that
+                        # died after rendering, whose retry ``stream_llm_call`` has
+                        # already spent so the same words are not drawn twice. Either
+                        # way its text is a diagnostic, not the answer. The failed
+                        # call's tokens were still spent -- a cut mid-thought is 11-15k
+                        # reasoning tokens -- so they are billed before the reply is
+                        # replaced.
+                        await activity.note_provider_usage(
+                            response.usage,
+                            model=str(model or ""),
+                            session_key=session_key,
+                            task_id=task_id,
+                        )
+                        verdict = response.error_classification
+                        if verdict is None and (classify := getattr(provider, "classify_error", None)) is not None:
+                            verdict = classify(content=response.content or None)
+                        if verdict is None or not verdict.retryable:
+                            # A refusal the repo has already decided not to retry -- an
+                            # oversized or unsupported image -- is refused the same way
+                            # a minute later, so asking the same bytes again is waste and
+                            # calling it transport is wrong. The run fails on it.
+                            raise SubagentNoAnswerError(
+                                "sub-agent's model call failed"
+                                + (f" ({verdict.category})" if verdict is not None else "")
+                                + ": "
+                                + (response.content or "")[:200]
+                            )
+                        # Retryable, and nothing of it was rendered: asking again through
+                        # the waited-for call repeats nothing and gets the retry ladder a
+                        # watched reply gave up.
+                        logger.warning(
+                            "Subagent [{}] streamed reply ended in transport ({}); asking again without the stream",
+                            task_id,
+                            (response.content or "")[:160],
+                        )
+                        response = await provider.chat_with_retry(
+                            messages=messages,
+                            tools=tools.get_definitions(),
+                            model=model,
+                        )
+                        reply_streamed = False
+                        if response.finish_reason == "error" and not response.has_tool_calls:
+                            await activity.note_provider_usage(
+                                response.usage,
+                                model=str(model or ""),
+                                session_key=session_key,
+                                task_id=task_id,
+                            )
+                            raise SubagentNoAnswerError(
+                                "sub-agent's model call failed in transport twice: " + (response.content or "")[:200]
+                            )
             # Per iteration, because that is how the cost accrues: this loop calls
             # the model once per round and the run's cost is their sum, unlike an
             # ACP agent's one cumulative report for the whole turn. Both arms
@@ -835,6 +889,7 @@ class RavenLoopBackend:
                         thinking_blocks=response.thinking_blocks,
                     )
                 )
+                publish_transcript()
                 with skill_read_tracker.tool_batch(active=len(response.tool_calls) > 1):
                     for call_index, tool_call in enumerate(response.tool_calls):
                         if report and report.requested.is_set():
@@ -847,6 +902,7 @@ class RavenLoopBackend:
                                         "content": "Skipped because the host requested a final reply.",
                                     }
                                 )
+                            publish_transcript()
                             break
                         args_str = json.dumps(tool_call.arguments, ensure_ascii=False)
                         logger.debug("Subagent [{}] executing: {} with arguments: {}", task_id, tool_call.name, args_str)
@@ -966,7 +1022,7 @@ class RavenLoopBackend:
                                         "content": SKIPPED_AFTER_BLOCKED_CALL,
                                     }
                                 )
-                        activity.note_transcript(messages[own_turns_from:])
+                        publish_transcript()
                         if blocks_call:
                             # Two decisions: the call is refused either way, and the
                             # continuation says whether the turn survives it.
@@ -1014,20 +1070,23 @@ class RavenLoopBackend:
                     max_iterations,
                 )
                 reason = "You have used the whole tool budget for this task."
-            wrap_up = await provider.chat_with_retry(
-                messages=[
-                    *messages,
-                    {
-                        "role": "user",
-                        "content": (
-                            f"{reason} Answer now from what you already gathered above -- no more "
-                            "tool calls are available. If it is incomplete, say what you have and "
-                            "name what is missing."
-                        ),
-                    },
-                ],
-                model=model,
-            )
+            deadline = (time.monotonic() + self.llm_deadline_seconds
+                        if self.llm_deadline_seconds is not None else None)
+            async with llm_deadline(deadline):
+                wrap_up = await provider.chat_with_retry(
+                    messages=[
+                        *messages,
+                        {
+                            "role": "user",
+                            "content": (
+                                f"{reason} Answer now from what you already gathered above -- no more "
+                                "tool calls are available. If it is incomplete, say what you have and "
+                                "name what is missing."
+                            ),
+                        },
+                    ],
+                    model=model,
+                )
             if wrap_up.finish_reason == "error":
                 await activity.note_provider_usage(
                     wrap_up.usage,
@@ -1069,7 +1128,7 @@ class RavenLoopBackend:
         # only matters for a run that answered without calling anything -- and
         # for keeping the last write the complete one. The reader supplies the
         # prompt and the answer itself, so only the middle goes here.
-        activity.note_transcript(messages[own_turns_from:])
+        publish_transcript()
         if on_delta is not None and not answer_streamed:
             # What streams has to end with the reply the record stores: once
             # anything has streamed the turn sends no closing text, so an answer

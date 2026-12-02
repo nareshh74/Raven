@@ -16,6 +16,7 @@ from typing import Any
 from loguru import logger
 
 from raven.providers.base import ChatDelta, GenerationSettings, LLMProvider, LLMResponse
+from raven.providers.deadline import llm_deadline
 
 
 class LazyProvider(LLMProvider):
@@ -240,5 +241,8 @@ class LazyProvider(LLMProvider):
         async for delta in self._built().chat_stream(*args, **kwargs):
             yield delta
 
-    async def chat_with_retry(self, *args: Any, **kwargs: Any) -> LLMResponse:
-        return await self._built().chat_with_retry(*args, **kwargs)
+    async def chat_with_retry(
+        self, *args: Any, deadline: float | None = None, **kwargs: Any
+    ) -> LLMResponse:
+        async with llm_deadline(deadline):
+            return await self._built().chat_with_retry(*args, **kwargs)

@@ -25,6 +25,7 @@ top, so patching `litellm.acompletion` post-import would not be picked up).
 from __future__ import annotations
 
 import asyncio
+import time
 from dataclasses import dataclass
 from typing import Any
 
@@ -32,6 +33,7 @@ import pytest
 
 from raven.contracts.llm_provider import ChatDelta, GenerationSettings
 from raven.providers.first_byte import FirstByteTimeoutError
+from raven.providers.deadline import llm_deadline
 from raven.providers.litellm_provider import LiteLLMProvider
 
 
@@ -70,6 +72,40 @@ def _make_provider(
         first_byte_timeout=first_byte_timeout,
     )
     return provider
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streaming", [False, True])
+async def test_nested_waits_clamp_to_shared_deadline(monkeypatch, streaming):
+    waits = []
+    wait_for = asyncio.wait_for
+
+    async def record_wait(awaitable, timeout):
+        waits.append(timeout)
+        return await wait_for(awaitable, timeout)
+
+    async def chunks():
+        yield _chunk("hello")
+        yield _FakeChunk(choices=[_FakeChoice(delta=_FakeDelta(), finish_reason="stop")])
+
+    async def complete(**kwargs):
+        if streaming:
+            return chunks()
+        response = _FakeResponse("hello")
+        response.choices[0].message = _FakeDelta(content="hello")
+        return response
+
+    monkeypatch.setattr(asyncio, "wait_for", record_wait)
+    monkeypatch.setattr("raven.providers.litellm_provider.acompletion", complete)
+    provider = _make_provider()
+    async with llm_deadline(time.monotonic() + 1):
+        if streaming:
+            async for _ in provider.chat_stream([{"role": "user", "content": "hi"}]):
+                pass
+        else:
+            assert (await provider.chat([{"role": "user", "content": "hi"}])).finish_reason != "error"
+    assert waits
+    assert all(0 < timeout <= 1 for timeout in waits)
 
 
 class _FakeResponse:

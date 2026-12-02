@@ -32,6 +32,7 @@ from raven.contracts.llm_provider import LLMProvider as _LLMProviderPaper
 from raven.observability import semconv
 from raven.providers import call_record, usage_record
 from raven.providers.call_timeout import CallTimeoutError
+from raven.providers.deadline import LLMDeadlineExceeded, deadline_sleep, llm_deadline
 from raven.providers.first_byte import FirstByteTimeoutError, StreamIdleTimeoutError
 from raven.tracing import trace
 
@@ -785,7 +786,7 @@ class LLMProvider(_LLMProviderPaper):
                     reasoning_effort=reasoning_effort,
                     tool_choice=tool_choice,
                 )
-            except asyncio.CancelledError:
+            except (asyncio.CancelledError, LLMDeadlineExceeded):
                 raise
             except Exception as e:
                 exc = e
@@ -867,7 +868,7 @@ class LLMProvider(_LLMProviderPaper):
                 delay,
                 (response.content or "")[:120],
             )
-            await asyncio.sleep(delay)
+            await deadline_sleep(delay)
 
         return last_response  # type: ignore[return-value]  # loop always returns on the last attempt
 
@@ -963,6 +964,8 @@ class LLMProvider(_LLMProviderPaper):
         reasoning_effort: object = _SENTINEL,
         tool_choice: str | dict[str, Any] | None = None,
         fallback_models: list[str] | None = None,
+        *,
+        deadline: float | None = None,
     ) -> LLMResponse:
         """Call chat() with retry on transient failures, then fall back models.
 
@@ -974,119 +977,121 @@ class LLMProvider(_LLMProviderPaper):
 
         Parameters default to ``self.generation`` when not explicitly passed, so
         callers need not thread temperature / max_tokens / reasoning_effort
-        through every layer.
+        through every layer. ``deadline`` is an absolute monotonic timestamp
+        covering all retries and fallback models.
         """
-        if max_tokens is self._SENTINEL:
-            max_tokens = self.generation.max_tokens
-        if temperature is self._SENTINEL:
-            temperature = self.generation.temperature
-        if reasoning_effort is self._SENTINEL:
-            reasoning_effort = self.generation.reasoning_effort
+        async with llm_deadline(deadline):
+            if max_tokens is self._SENTINEL:
+                max_tokens = self.generation.max_tokens
+            if temperature is self._SENTINEL:
+                temperature = self.generation.temperature
+            if reasoning_effort is self._SENTINEL:
+                reasoning_effort = self.generation.reasoning_effort
 
-        from raven.providers import effort_levels, prompt_cache
+            from raven.providers import effort_levels, prompt_cache
 
-        model_chain = [model, *(fallback_models or [])]
-        response: LLMResponse | None = None
-        for idx, current_model in enumerate(model_chain):
-            # A fallback hop that this instance's credentials/wire cannot serve
-            # (e.g. a direct provider whose fallback model resolves to another
-            # vendor) is skipped rather than sent -- the wrong key on the wrong
-            # wire either 400s outright or, worse, silently answers under a
-            # same-named model from the wrong vendor. Never skips the primary
-            # model: idx 0 is what the caller asked for.
-            if idx and not self.can_serve(current_model or ""):
-                logger.warning(
-                    "Skipping fallback model={} - this provider instance cannot serve it (wrong vendor)",
-                    current_model,
-                )
-                continue
-
-            # The breakpoints in this payload were placed for whoever was asked
-            # first. A fallback is a different model, often a different vendor,
-            # and the field it does not read is billed rather than refused --
-            # sending Anthropic's markers on to Gemini is what doubled a prompt.
-            if idx and not prompt_cache.accepts_cache_control(current_model or ""):
-                messages, tools = prompt_cache.strip(messages, tools)
-            # One id for both the bound below and the check further down, and
-            # the Wire Model this request goes out under rather than the Model Ref --
-            # a gateway spelling is its own catalogue row with its own ceiling.
-            wire_id = self.wire_model_id(current_model or "")
-            # Bounded here rather than inside each provider: a pin is per call
-            # but a ceiling is per model, so a fallback hop can change it.
-            # Named on every request, including the one nobody pinned. Left as
-            # ``None`` nothing reached the wire (captured) and the far side
-            # bounded the answer by a number of its own: a deck run's calls
-            # were cut at exactly 16384 while a request that named 40000 was
-            # served in full. Which component chose 16384 was never identified,
-            # and cannot be after the fact -- the gateway's own response id is
-            # not kept, so a call cannot be traced to the host that served it.
-            # It was not a small-ceiling host either: that run's requests did
-            # carry their provider fence (captured), so only three hosts could
-            # answer and all three declare 131072. A bound we do not send is
-            # one we can neither move nor report.
-            sent = send_max_tokens(self.generation, wire_id, pinned=max_tokens)
-            hop_effort = reasoning_effort
-            if idx and isinstance(reasoning_effort, str) and reasoning_effort:
-                # A fallback is another model, often another vendor; the
-                # primary's word is not evidence about what this hop accepts.
-                # Re-clamp it here, or a recovery call fails on the very word
-                # the fallback was chosen to get away from.
-                hop_effort = effort_levels.downgrade(
-                    reasoning_effort,
-                    effort_levels.levels_for(
-                        current_model or "",
-                        provider=getattr(self, "provider_name", "") or "",
-                    ),
-                )
-                if hop_effort != reasoning_effort:
-                    logger.debug(
-                        "fallback model={} does not declare reasoning_effort={}; sending {}",
+            model_chain = [model, *(fallback_models or [])]
+            response: LLMResponse | None = None
+            for idx, current_model in enumerate(model_chain):
+                # A fallback hop that this instance's credentials/wire cannot serve
+                # (e.g. a direct provider whose fallback model resolves to another
+                # vendor) is skipped rather than sent -- the wrong key on the wrong
+                # wire either 400s outright or, worse, silently answers under a
+                # same-named model from the wrong vendor. Never skips the primary
+                # model: idx 0 is what the caller asked for.
+                if idx and not self.can_serve(current_model or ""):
+                    logger.warning(
+                        "Skipping fallback model={} - this provider instance cannot serve it (wrong vendor)",
                         current_model,
-                        reasoning_effort,
-                        hop_effort or "none",
                     )
-            response = await self._chat_attempt_with_retry(
-                messages=messages,
-                tools=tools,
-                model=current_model,
-                max_tokens=sent,
-                temperature=temperature,
-                reasoning_effort=hop_effort,
-                tool_choice=tool_choice,
-            )
-            if response.finish_reason != "error":
-                # Judged here, not by the caller: this runs inside the
-                # ``llm.call`` span, and ``trace.instrument`` extracts its
-                # attributes in a ``finally`` that closes the span before the
-                # caller sees the result -- a verdict reached afterwards is
-                # recorded as ``False`` every time.
-                from raven.providers.truncation import flag_truncation
+                    continue
 
-                response.max_tokens, response.truncated = flag_truncation(
-                    sent=sent,
-                    finish_reason=response.finish_reason,
-                    usage=response.usage,
-                    tool_calls=response.tool_calls,
-                    truncation_reason=response.truncation_reason,
+                # The breakpoints in this payload were placed for whoever was asked
+                # first. A fallback is a different model, often a different vendor,
+                # and the field it does not read is billed rather than refused --
+                # sending Anthropic's markers on to Gemini is what doubled a prompt.
+                if idx and not prompt_cache.accepts_cache_control(current_model or ""):
+                    messages, tools = prompt_cache.strip(messages, tools)
+                # One id for both the bound below and the check further down, and
+                # the Wire Model this request goes out under rather than the Model Ref --
+                # a gateway spelling is its own catalogue row with its own ceiling.
+                wire_id = self.wire_model_id(current_model or "")
+                # Bounded here rather than inside each provider: a pin is per call
+                # but a ceiling is per model, so a fallback hop can change it.
+                # Named on every request, including the one nobody pinned. Left as
+                # ``None`` nothing reached the wire (captured) and the far side
+                # bounded the answer by a number of its own: a deck run's calls
+                # were cut at exactly 16384 while a request that named 40000 was
+                # served in full. Which component chose 16384 was never identified,
+                # and cannot be after the fact -- the gateway's own response id is
+                # not kept, so a call cannot be traced to the host that served it.
+                # It was not a small-ceiling host either: that run's requests did
+                # carry their provider fence (captured), so only three hosts could
+                # answer and all three declare 131072. A bound we do not send is
+                # one we can neither move nor report.
+                sent = send_max_tokens(self.generation, wire_id, pinned=max_tokens)
+                hop_effort = reasoning_effort
+                if idx and isinstance(reasoning_effort, str) and reasoning_effort:
+                    # A fallback is another model, often another vendor; the
+                    # primary's word is not evidence about what this hop accepts.
+                    # Re-clamp it here, or a recovery call fails on the very word
+                    # the fallback was chosen to get away from.
+                    hop_effort = effort_levels.downgrade(
+                        reasoning_effort,
+                        effort_levels.levels_for(
+                            current_model or "",
+                            provider=getattr(self, "provider_name", "") or "",
+                        ),
+                    )
+                    if hop_effort != reasoning_effort:
+                        logger.debug(
+                            "fallback model={} does not declare reasoning_effort={}; sending {}",
+                            current_model,
+                            reasoning_effort,
+                            hop_effort or "none",
+                        )
+                response = await self._chat_attempt_with_retry(
+                    messages=messages,
+                    tools=tools,
+                    model=current_model,
+                    max_tokens=sent,
+                    temperature=temperature,
+                    reasoning_effort=hop_effort,
+                    tool_choice=tool_choice,
                 )
+                if response.finish_reason != "error":
+                    # Judged here, not by the caller: this runs inside the
+                    # ``llm.call`` span, and ``trace.instrument`` extracts its
+                    # attributes in a ``finally`` that closes the span before the
+                    # caller sees the result -- a verdict reached afterwards is
+                    # recorded as ``False`` every time.
+                    from raven.providers.truncation import flag_truncation
+
+                    response.max_tokens, response.truncated = flag_truncation(
+                        sent=sent,
+                        finish_reason=response.finish_reason,
+                        usage=response.usage,
+                        tool_calls=response.tool_calls,
+                        truncation_reason=response.truncation_reason,
+                    )
+                    return response
+
+                classification = response.error_classification or self.classify_error(content=response.content)
+                has_next = idx + 1 < len(model_chain)
+                if has_next and classification.should_fallback:
+                    next_model = model_chain[idx + 1]
+                    logger.warning(
+                        "LLM call failed on model={} [{}], falling back to {}: {}",
+                        current_model,
+                        classification.category,
+                        next_model,
+                        (response.content or "")[:120],
+                    )
+                    continue
                 return response
 
-            classification = response.error_classification or self.classify_error(content=response.content)
-            has_next = idx + 1 < len(model_chain)
-            if has_next and classification.should_fallback:
-                next_model = model_chain[idx + 1]
-                logger.warning(
-                    "LLM call failed on model={} [{}], falling back to {}: {}",
-                    current_model,
-                    classification.category,
-                    next_model,
-                    (response.content or "")[:120],
-                )
-                continue
+            assert response is not None  # noqa: S101 - the chain is never empty, so the loop above always ran
             return response
-
-        assert response is not None  # noqa: S101 - the chain is never empty, so the loop above always ran
-        return response
 
 
 # The base defines two of the three entry points itself; __init_subclass__ only

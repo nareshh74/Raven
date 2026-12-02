@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Any
 from loguru import logger
 
 from raven.providers.base import ChatDelta, LLMProvider, LLMResponse
+from raven.providers.deadline import llm_deadline
 from raven.providers.litellm_shape import LiteLLMShape, session_affinity_headers
 from raven.providers.relay_provider import litellm_provider
 
@@ -154,6 +155,8 @@ class PerModelProvider(LLMProvider):
         tools: list[dict[str, Any]] | None = None,
         model: str | None = None,
         fallback_models: list[str] | None = None,
+        *,
+        deadline: float | None = None,
         **kwargs: Any,
     ) -> LLMResponse:
         """Dispatch each hop of the fallback chain to its own routed endpoint.
@@ -179,53 +182,54 @@ class PerModelProvider(LLMProvider):
         unable to read a cache marker set for the primary model's vendor, as
         the single-instance case those guards were written for.
         """
-        from raven.providers import effort_levels, prompt_cache
+        async with llm_deadline(deadline):
+            from raven.providers import effort_levels, prompt_cache
 
-        model_chain = [model, *(fallback_models or [])]
-        response: LLMResponse | None = None
-        for idx, current_model in enumerate(model_chain):
-            sub = self._pick(current_model)
-            if idx and not sub.can_serve(current_model or ""):
-                logger.warning(
-                    "Skipping fallback model={} - this provider instance cannot serve it (wrong vendor)",
-                    current_model,
-                )
-                continue
-            if idx and not prompt_cache.accepts_cache_control(current_model or ""):
-                messages, tools = prompt_cache.strip(messages, tools)
-            hop_kwargs = kwargs
-            effort = kwargs.get("reasoning_effort")
-            if idx and isinstance(effort, str) and effort:
-                # The sub-provider below gets ``fallback_models=[]``, so the
-                # base loop's hop clamp never sees that this is a fallback.
-                # Re-clamp here, where the hop is still visible.
-                hop = effort_levels.downgrade(
-                    effort,
-                    effort_levels.levels_for(
-                        current_model or "",
-                        provider=getattr(sub, "provider_name", "") or "",
-                    ),
-                )
-                if hop != effort:
-                    hop_kwargs = {**kwargs, "reasoning_effort": hop}
-                    logger.debug(
-                        "routed fallback model={} does not declare reasoning_effort={}; sending {}",
+            model_chain = [model, *(fallback_models or [])]
+            response: LLMResponse | None = None
+            for idx, current_model in enumerate(model_chain):
+                sub = self._pick(current_model)
+                if idx and not sub.can_serve(current_model or ""):
+                    logger.warning(
+                        "Skipping fallback model={} - this provider instance cannot serve it (wrong vendor)",
                         current_model,
-                        effort,
-                        hop or "none",
                     )
-            response = await sub.chat_with_retry(messages, tools, model=current_model, fallback_models=[], **hop_kwargs)
-            if response.finish_reason != "error":
+                    continue
+                if idx and not prompt_cache.accepts_cache_control(current_model or ""):
+                    messages, tools = prompt_cache.strip(messages, tools)
+                hop_kwargs = kwargs
+                effort = kwargs.get("reasoning_effort")
+                if idx and isinstance(effort, str) and effort:
+                    # The sub-provider below gets ``fallback_models=[]``, so the
+                    # base loop's hop clamp never sees that this is a fallback.
+                    # Re-clamp here, where the hop is still visible.
+                    hop = effort_levels.downgrade(
+                        effort,
+                        effort_levels.levels_for(
+                            current_model or "",
+                            provider=getattr(sub, "provider_name", "") or "",
+                        ),
+                    )
+                    if hop != effort:
+                        hop_kwargs = {**kwargs, "reasoning_effort": hop}
+                        logger.debug(
+                            "routed fallback model={} does not declare reasoning_effort={}; sending {}",
+                            current_model,
+                            effort,
+                            hop or "none",
+                        )
+                response = await sub.chat_with_retry(messages, tools, model=current_model, fallback_models=[], **hop_kwargs)
+                if response.finish_reason != "error":
+                    return response
+
+                classification = response.error_classification or self.classify_error(content=response.content)
+                has_next = idx + 1 < len(model_chain)
+                if has_next and classification.should_fallback:
+                    continue
                 return response
 
-            classification = response.error_classification or self.classify_error(content=response.content)
-            has_next = idx + 1 < len(model_chain)
-            if has_next and classification.should_fallback:
-                continue
+            assert response is not None  # noqa: S101 - the chain is never empty, so the loop above always ran
             return response
-
-        assert response is not None  # noqa: S101 - the chain is never empty, so the loop above always ran
-        return response
 
     async def chat_stream(
         self,

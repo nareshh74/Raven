@@ -368,6 +368,7 @@ def build_runtime(
         engine=EngineWiring(
             strategies=strategies,
             context_window_tokens=config.agents.defaults.context_window_tokens,
+            llm_deadline_seconds=config.agents.defaults.llm_deadline_seconds,
             compaction_config=config.agents.defaults.compaction,
             task_board_config=config.agents.defaults.task_board,
             playbook_config=config.playbooks,

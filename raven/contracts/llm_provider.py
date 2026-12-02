@@ -340,9 +340,12 @@ class LLMProvider(ABC):
         reasoning_effort: object = _SENTINEL,
         tool_choice: str | dict[str, Any] | None = None,
         fallback_models: list[str] | None = None,
+        *,
+        deadline: float | None = None,
     ) -> LLMResponse:
         """``chat`` with the provider's own retry policy applied, and the tool-image
-        rejection recovery; the one call the harness makes per turn."""
+        rejection recovery; the one call the harness makes per turn.
+        ``deadline`` is an absolute monotonic timestamp covering the entire call."""
         ...
 
     @abstractmethod

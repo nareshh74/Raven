@@ -16,6 +16,7 @@ from collections.abc import AsyncIterator, Callable
 from typing import TYPE_CHECKING, Any
 
 from raven.providers.base import ChatDelta, GenerationSettings, LLMProvider, LLMResponse
+from raven.providers.deadline import llm_deadline
 from raven.providers.lazy import LazyProvider
 
 if TYPE_CHECKING:
@@ -140,9 +141,12 @@ class ResolvingProvider(LLMProvider):
         messages: list[dict[str, Any]],
         tools: list[dict[str, Any]] | None = None,
         model: str | None = None,
+        *,
+        deadline: float | None = None,
         **kwargs: Any,
     ) -> LLMResponse:
-        return await self._pick(model).chat_with_retry(messages, tools, model=model, **kwargs)
+        async with llm_deadline(deadline):
+            return await self._pick(model).chat_with_retry(messages, tools, model=model, **kwargs)
 
     async def chat_stream(
         self,
