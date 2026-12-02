@@ -67,6 +67,7 @@ from raven.agent.subagent.instance_log import message_rows
 from raven.agent.subagent.instances import get_registry, hold_handle
 from raven.agent.subagent.live_control import LiveDelegation, controlling
 from raven.agent.subagent.prompt_errors import DagValidationError
+from raven.agent.subagent.run_ending import RunEnding, classify_ending
 from raven.agent.subagent_memory import (
     TRACE_BUDGET_S,
     MemoryScope,
@@ -180,6 +181,10 @@ async def _watch_stall(
     node moves again, so a node that stays wedged is reported once rather than
     on every poll. Nothing here may fail the node -- every beat swallows its
     own errors.
+
+    The clock starts at the run's first sign of life, not at the attempt
+    record: a node whose lane has not reported anything yet is waiting behind
+    a gate or a scheduler, and that wait is not a stall.
     """
     quiet_s = STALL_NOTICE_S if notice_s is None else notice_s
     announced_for: int | None = None
@@ -187,7 +192,38 @@ async def _watch_stall(
     while True:
         await asyncio.sleep(poll_s)
         try:
-            last = did.last_event_ms or did.started_at_ms
+            last = did.last_event_ms
+            if last is None:
+                handover = getattr(did, "handover_ms", None)
+                if handover is None:
+                    continue
+                if _now_ms() - handover < quiet_s * 1000 or announced_for == handover:
+                    continue
+                announced_for = handover
+                minutes = max(1, int((_now_ms() - handover) / 60000))
+                await _emit(
+                    progress_publisher,
+                    "dag_node_stalled",
+                    {"run_id": run_id, "node": node.id, "quiet_ms": _now_ms() - handover},
+                )
+                if announce_exception is None or origin is None:
+                    continue
+                await announce_exception(
+                    run_id,
+                    node.id,
+                    (
+                        f"Stall notice: node '{node.id}' (agent '{node.subagent}') was handed over "
+                        f"{minutes} minutes ago but its agent has not started the turn -- no frame "
+                        f"from the server. It may still be queued behind the worker's turn pool. "
+                        f"It has not failed and nothing is waiting for an answer; this is "
+                        f"information, not a suspension. One more notice comes only if it starts "
+                        f"and then goes quiet."
+                    ),
+                    origin,
+                    awaiting_decision=False,
+                    informational=True,
+                )
+                continue
             if _now_ms() - last < quiet_s * 1000 or announced_for == last:
                 continue
             announced_for = last
@@ -4231,6 +4267,7 @@ async def _attempt_node(
         # retry still attached. Only reached when this attempt returned, so a
         # real failure of this attempt is recorded after it, not lost.
         errors.pop(node.id, None)
+        _note_ending(node_activity, node.id, classify_ending(None, did))
     except Exception as exc:  # noqa: BLE001 - record and continue
         if seed_dispatch and not dispatched:
             # Nothing reached the session behind the seed, so the next attempt
@@ -4249,6 +4286,11 @@ async def _attempt_node(
             logger.opt(exception=True).warning("DAG node {} failed: {}", node.id, exc)
             status[node.id] = "failed"
             errors[node.id] = str(exc)
+        _note_ending(
+            node_activity,
+            node.id,
+            classify_ending(exc, did, host_interrupted=interrupt.expired(), dispatched=dispatched),
+        )
     # Written before the verdict, not after: the production judge reads this
     # file back through `store.transcript_path` to build its evidence, so
     # writing it later meant a first attempt was always judged with no
@@ -4323,6 +4365,16 @@ async def _attempt_node(
         session_key, store.run_id, node.id, node.subagent, status[node.id], **selection, assignment=assignment
     )
     return _AttemptEnd(outcome, reason, turn)
+
+
+def _note_ending(node_activity: dict[str, dict], node_id: str, ending: RunEnding) -> None:
+    """Put an attempt's Run Ending on the node's manifest entry, as the last attempt's, like ``error``.
+
+    A new dict rather than a key set in place: the entry this replaces may be the
+    one ``activity.record_settled`` holds for a live reader, which this must not
+    change under it.
+    """
+    node_activity[node_id] = {**node_activity.get(node_id, {}), "ending": ending.as_meta()}
 
 
 def _memory_backend():

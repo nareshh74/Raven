@@ -433,6 +433,21 @@ guide follow the tools out on their own, both being conditional on a live dispat
 `WITHHELD_FROM_SUBAGENT` is the specification; the gates enforce it by not building, and the
 tests hold the two in agreement. A config `env` entry outranks the host's, which is how one
 agent is handed back a full registry.
+A role may carry a **sub-agent name** (`RAVEN_SUBAGENT_NAME`, read by `subagent_name()` in
+`raven/agent/subagent/role.py`): the roster row the process serves as, written by
+`raven acp --as-subagent <name>`, which also forces the role on so a named child can never
+hold `spawn`. Only a package seed name is accepted; the read resolves the value against the
+same vocabulary too, so a name written into the environment by another process reads as
+unnamed instead of as text in the prompt. The acp redeclaration of `Raven-General`
+does not accept a configured command on this computer: it runs this raven's generated
+`raven acp --as-subagent Raven-General`. On a registered machine, the row's command is what
+that machine's node runs, so it is preserved rather than replaced by a local path; the name
+reaches that child through `RAVEN_SUBAGENT_NAME` in the row's `env`, and the row's blank
+description names that machine's own config. The name changes the identity line to
+"You are <name>, a sub-agent working for Raven." and answers `agentInfo.title` with it;
+`agentInfo.name` stays `raven`, the family marker raven's client reads. The host never adds
+the name to `subagent_role_env()`: the products under `agents/` run with the role and no
+name, and their prompt faces are pinned.
 It is a property of the *process*, and one pooled acp connection serves every call to an
 agent, so the same process answers a dispatched DAG node and a person's direct chat and
 cannot tell them apart. Withholding is correct on both lanes; anything written into the
@@ -799,9 +814,11 @@ announcement carry the open-decision rule the same way, together with the reply 
 gives each task a reply covers its own heading, since the host writes its closing text right
 after reading one. Rendered only in a process that is
 not a **Sub-agent role** and on a turn holding a dispatch path -- elsewhere the identity
-stays "a helpful AI assistant", byte for byte. The reply rules (`## How you reply`) say the
-open-decision rule again, the declined offer included, on every turn outside a
-**Sub-agent role**, so a turn without a dispatch path keeps it. **Ownership** names each
+stays "a helpful AI assistant", byte for byte, except that a named sub-agent's line names
+it instead: "You are <name>, a sub-agent working for Raven." The reply rules
+(`## How you reply`) say the open-decision rule again, the declined offer included, on every
+turn outside a **Sub-agent role**, so a turn without a dispatch path keeps it.
+**Ownership** names each
 agent's territory; this says what the host itself does and does not do.
 
 **Subagent working directory** (`workspace=` on every backend's `run`):
@@ -1703,6 +1720,10 @@ defer into Phase B.
 **Segment**:
 A SegmentBuilder's uniform output: system-slot text, optional history (only the
 History Strategy's builder sets this), and metadata merged into the assembled context.
+A turn-scoped segment may also declare `items` (the rendered text of each unit it is
+made of) and `render` (renders the part from a subset of `items`, in their original
+order, `""` for none), so the assembler can drop the items already recalled; a segment
+that declares neither is one item, its whole text.
 
 **History Strategy** (`context_engine/history/`):
 The scheme that fills the history slot, named by `context.history.strategy` and
@@ -1743,12 +1764,34 @@ message, the session write keeps the user's words in `content` and files the lin
 them as `runtime_context`, and the history projection, `HistoryTrimmer.history_from_ids`,
 joins them back through `replayed_content` the way they were
 sent, so a later turn replays the block byte for byte and the provider's cached prefix
-still matches through it. The scent menu rides in the same paragraph when the message is
-sent but is not filed. Tool notices are sent as changes: a plugin's line goes out when it
+still matches through it. The envelope carries only those lines: the scent menu rides the
+Turn Scratch, filed and replayed apart from them. Tool notices are sent as changes: a plugin's line goes out when it
 differs from what the replayed blocks already say, a plugin no longer noted gets a cleared
 line, and a compaction that takes the blocks out has them told again; an overflow reclaim,
 which trims the history after the question was built, puts what it took back into the
 question's block.
+
+**Wire Content** (`context_engine/runtime_context.py`, fields `wire_content` / `wire_after`):
+The form a row was sent in, filed beside the display form when the two differ. `content`
+keeps what a reader sees (the user's words, the filed picture note); `wire_content` keeps
+the body the model received (an attachment note, a hook rewrite, the live wording of a
+withdrawn-picture note). `wire_after` keeps the rows sent after a kept row that are not
+display rows: the scaffolding a recovery appended (the empty placeholder, the nudge, the
+continuation; not a thinking-only prefill, or any assistant scaffolding row that would replay
+beside another assistant row, which the request could not carry as sent), and the user
+message carrying a tool result's pictures on a transport that cannot put one in
+`role="tool"` -- marked `attached_image`, its pictures archived as Image Refs, replayed only
+to a model that can see one and with the window's live mark back on it. The tool row whose
+notice points at that carrier files `attached_notice`, the offset and count of the notice the
+loop wrote; a replay to a model that cannot see pictures rewrites that notice alone, and the
+same words anywhere else (a file the tool read, a user's message) replay as sent.
+`HistoryTrimmer.history_from_ids` replays them in place without filing them as display
+rows, the after-turn view leaves them out, and the token estimator counts both fields. The
+provider payload never carries either field directly: the history projection puts the
+wire form back into `content`.
+_Avoid_: folding the wire form into `content` — readers would show assembly prose or
+recovery scaffolding as the user's words, and the replay would lose the bytes the model
+was sent.
 
 **Source Ref** (`utils/refs.py`, `session/refs.py`):
 A `[[ref store/scope#lo-hi]]` token naming verbatim entries of an append-only
@@ -1767,19 +1810,36 @@ clear's id and the larger generation, so a ref minted before an undo or a `/new`
 misses instead of naming a different message.
 
 **Turn Scratch** (`context_engine/scratch.py`):
-The tagged block appended to the end of the turn's user message carrying the
-phase-A segments whose builder declares `stable = False`, which today is
-`# Memory`. It reaches the model but never `session.messages`:
-the assembler records on the envelope exactly what it appended (`_turn_scratch`),
-and the loop's `_save_turn`, the hooks' turn question, the watched-work judge and
-replay remove that recorded text, never whatever merely contains the tag. It
-keeps the system prompt byte-identical across turns, so the tools and system
-cache marks are read back on the next turn; the history behind it is not, since
-the envelope is filed in its stripped form, and reads back only through a
-provider's look-back over earlier breakpoints. The trade-off: recalled memory now
-sits in a user-role message rather than the system prompt; its untrusted-data
-fence and the scratch tag still say what it is.
-`context.cache.turnScratch = false` puts those segments back in the system prompt.
+The tagged block appended to the end of the turn's user message carrying, in this
+order, the skill menu (Scent Menu, source `scent`, always, whatever
+`context.cache.turnScratch` says) and then each turn-scoped segment, meaning a phase-A
+segment whose builder declares `stable = False` (today `# Memory`), by `order`. It is
+filed with the turn and replayed byte for byte: `_save_turn` cuts the text the assembler
+recorded (`_turn_scratch`) out of `content`, which stays the user's words, and files it
+beside them as `turn_scratch`, with `turn_scratch_tail` (what followed it in the sent
+body, when non-zero), `turn_scratch_parts` (`[source, length]` per part, in slot order)
+and `recalled_items` (the item keys it carried). `HistoryTrimmer.history_from_ids`
+puts it back in place through `replayed_content` and sets `_turn_scratch`,
+`_turn_scratch_parts` and `_recalled_items` on each rebuilt user row, so readers that
+strip by the private key (`turn_question`, the watched-work judge, the after-turn view,
+the ppt ledger) see the same mark on history rows as on the envelope. Readers strip the
+recorded text, never whatever merely contains the tag; only trajectory replay cuts by
+tag, from both sides of a comparison. The slot keeps the system prompt byte-identical
+across turns and, because the filed form equals the sent form, the history behind it
+reads back too. Growth is bounded at recall: an **item** is the rendered text of one
+recalled unit (a skill menu line, a memory section or hit; `Segment.items`), keyed
+`sha256(source + "\n" + text)[:16]`, and once the history is built the assembler drops
+every item whose key a replayed user row already carries and rebuilds the scratch from
+what is left (the history is budgeted against the whole scratch, a ceiling), so what is
+sent is what is filed. A part with nothing left, and a
+scratch with no part left, is not sent. A key is read from the filed field only, never
+from `content`, so text a user pastes counts for nothing; rows filed before the keys
+existed carry none and count nothing; what a compaction took out is recalled again. An
+in-turn reclaim does not write a lost item back; the next turn sends it again. The
+trade-off: recalled text sits in a user-role message rather than the system prompt; its
+untrusted-data fence and the scratch tag still say what it is.
+`context.cache.turnScratch = false` puts the segments back in the system prompt, leaving
+the menu alone in the scratch.
 _Avoid_: calling it "injected memory" — it is a slot, and what occupies it is
 whatever the builders declared too volatile for the system prompt.
 
@@ -1826,7 +1886,7 @@ second message with the same `[Attachment: ...]` text and no record, stays
 conversation. The memory is the recalled segment, wherever it rides: the turn's
 scratch, or the system prompt when `context.cache.turn_scratch` is off. The
 skills are every byte the skill subsystem put in the prompt: the always-on
-digest in the system prompt, the scent menu in the user envelope, and the
+digest in the system prompt, the scent menu in the turn scratch, and the
 results of the skill tools
 (`find_skill`, `read_skill`, `use_skill`) — including one the model reached by
 forwarding through `tool_call`, whose message is named for the tool that
@@ -1973,7 +2033,8 @@ module under the Memory Engine, not the old top-level husk.
 
 **Skill Discovery** (`context_engine/scent.py`, `agent/tools/skill_hub.py`):
 How retrieved skills reach the model, and there is one way. A per-turn **Scent Menu**
-rides the user envelope: on a *fat* turn (rule-judged — length, function-word
+opens the Turn Scratch, and a line the replayed history already carries is not shown
+again: on a *fat* turn (rule-judged — length, function-word
 residue, character-bigram novelty against the recent user window), one
 `SkillForgeRouter.select` renders a few `qualified_id: description` lines, and the
 model fetches bodies itself through `find_skill` (intent-bearing search over the
@@ -4199,6 +4260,26 @@ reason, budgeted before the reply is clamped to `maxOutputChars` so the notice c
 the part that is cut. Kept rather than raised because a partial answer is worth having;
 noticed rather than returned bare because neither the main agent nor a person in a Direct
 Chat can otherwise tell the text simply stops.
+
+**Run Ending** (`raven/agent/subagent/run_ending.py`; `ending` in a run record's `meta.json`
+and in a DAG manifest node entry):
+How one delegated run -- a spawn, a direct chat turn, a DAG node attempt, a remote pick-up
+-- ended, written once where the run ends, from the exception or the returned reply and
+the facts its lane reported on its `RunActivity` (whether the task reached the agent, the
+Stop Reason, how the Background Settle ended and what it left running, a CLI exit code).
+Its kind says what a reader can do next: `answered`, `answered_unsettled` (the settle did
+not see the work end), `partial` (a Stop Reason other than `end_turn`), `no_answer`,
+`agent_error`, `not_started` (the task never reached the agent), `lost`, `timed_out`,
+`aborted`, `cancelled`, or `failed` for an exception no rule names. A fact
+the lane cannot report is absent, never `false`; with delivery unknown the record names
+neither `not_started` nor `lost`. A run left on its registered machine has none until the
+next start's pick-up writes one. It sits beside the status each surface already writes and
+changes none of them, nor any announce text: a DAG node's ending is the manifest's alone
+and stays out of the tool result the model reads. It describes how the attempt's run ended,
+before the verdict, so a node the verdict fails can still read `answered`.
+_Avoid_: "turn stop" -- a sub-agent run is not a **Turn**; "stop reason" for the whole
+record -- that is the ACP field and one input; "outcome" alone -- the span attribute
+`subagent.outcome` and a DAG attempt's outcome already use the word.
 
 **Node id** (`raven/agent/subagent/dag_graph.py`, `dag_store.py`):
 The model's own name for one delegated task, and the address a *later* task in the same

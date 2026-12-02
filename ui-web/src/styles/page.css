@@ -3106,6 +3106,10 @@ body:has(> .lightbox) .sbar:not([data-over="lightbox"]) { display: none; }
   font-family: var(--mono); font-size: 11px; color: var(--muted);
   font-variant-numeric: tabular-nums;
 }
+/* Waiting follows an answer that already landed, and that answer's footer takes
+   the turn's bottom. The column's 12px gap would then read as a blank line
+   between the two rows, so this state takes the footer's own 6px lead instead. */
+.turnlive[data-waiting] { margin-top: -6px; }
 /* The words sit in a slot as wide as their widest spelling -- the longest
    verb, the separator and the widest clock (`59m 59s`) -- so the orbs after it
    keep one x while the word rotates, the clock grows and the row turns into
@@ -4980,6 +4984,7 @@ details[open] summary { margin-bottom: 8px; }
 .detail[data-owner="skillsTools"] .dpanel { width: min(560px, calc(100vw - 32px)); max-height: min(82vh, 720px); }
 .detail[data-owner="skillsTools"][data-fill="true"] .dpanel { width: min(680px, calc(100vw - 32px)); height: min(80vh, 740px); }
 .detail[data-owner="skillsTools"] .body { padding: 0; display: flex; flex-direction: column; flex: 1; min-height: 0; }
+.detail[data-owner="skillsTools"] header:has(b:empty) { top: 21px; right: 16px; }
 /* A card whose body is fetched when it opens gets a settled box instead of one
    that sizes to its content: it went 63px (a line of loading text) -> 640px
    (the card), and a skeleton of any fixed height only moves that jump
@@ -4995,7 +5000,7 @@ details[open] summary { margin-bottom: 8px; }
 .detail header b { flex: 1; font-size: 13.5px; }
 /* When the body carries its own pmdhead identity block, the header title is
    left empty and the row collapses to a floating close control. */
-.detail header:has(b:empty) { position: absolute; top: 12px; right: 12px; padding: 0; z-index: 1; }
+.detail header:has(b:empty) { position: absolute; top: 12px; right: 12px; padding: 0; z-index: 2; }
 .detail header:has(b:empty) b { display: none; }
 .detail .body { overflow-y: auto; padding: 18px 22px 24px; display: grid; gap: 18px; min-height: 0; }
 .dx {
@@ -6846,6 +6851,15 @@ body:has(.chat[data-readonly]) .desk-palette[data-anchored="true"]::before { rig
 .desk-tabs button[aria-selected="true"] { background: var(--text); color: var(--ink); }
 .desk-tabs button svg { width: 15px; height: 15px; flex: none; stroke-linecap: round; stroke-linejoin: round; }
 .desk-tabs button .lb { font-weight: 600; }
+/* The Tasks tab while its board is being written: a four-point star in the
+   glyph's box, turning slowly and breathing. It sits where the icon sits, so
+   the tab keeps its width and nothing beside it moves. */
+.desk-tabs .desk-star { width: 15px; height: 15px; flex: none; fill: currentColor;
+  transform-origin: 50% 50%;
+  animation: desk-star-turn 3.2s linear infinite, desk-star-breathe 1.6s ease-in-out infinite; }
+@keyframes desk-star-turn { to { transform: rotate(360deg); } }
+@keyframes desk-star-breathe { 0%, 100% { opacity: .45; } 50% { opacity: 1; } }
+@media (prefers-reduced-motion: reduce) { .desk-tabs .desk-star { animation: none; opacity: 1; } }
 .desk-tabs .desk-count { position: static; }
 /* A palette pulled narrow keeps the selected tab's word and hands the other
    two back to their icons, so the strip never wraps. By class, not by

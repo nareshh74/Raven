@@ -3,7 +3,7 @@
 // Source of truth: rpc-schema/openrpc.json (OpenRPC 1.2.6).
 // Drift check: `npm run gen:check` (CI runs this; a stale file fails the build).
 //
-// 263 methods, 151 component schemas.
+// 263 methods, 154 component schemas.
 
 /* eslint-disable */
 /**
@@ -70,7 +70,8 @@ export type TurnEvent =
   | MediaEvent
   | SessionTitledEvent
   | SessionNamingEndedEvent
-  | TasksBoardUpdatedEvent;
+  | TasksBoardUpdatedEvent
+  | TasksBoardUpdatingEvent;
 /**
  * Where a Task Group stands. needs_you: the reply asks the user to answer, confirm or decide about it, an error only the user can resolve included, even while a run it started still works. running: a run it started is still working. idle: nothing is in flight and nothing is asked. completed: finished, or dropped by the user -- nothing further moves it.
  */
@@ -586,6 +587,14 @@ export interface ChannelStatusRow {
    * Why the channel's field list could not be read, when it could not.
    */
   error?: string;
+  /**
+   * Whether an enabled channel cannot start because its dependency is missing. The probe builds it the way the gateway does, so false covers both a channel that can start and one whose build failed for a reason other than a missing dependency.
+   */
+  cannot_start?: boolean;
+  /**
+   * Why it cannot start, when it cannot, with the remedy in the probe's own words.
+   */
+  cannot_start_reason?: string;
 }
 export interface DeckTemplateRow {
   /**
@@ -712,6 +721,34 @@ export interface PlugLedger {
   pieces: {
     [k: string]: JsonValue;
   }[];
+}
+export interface ProjectSkillRow {
+  name: string;
+  /**
+   * Frontmatter description, clipped to 200 characters.
+   */
+  description?: string;
+  /**
+   * Always `project`; kept so a row reads like the registry's.
+   */
+  source?: string;
+  /**
+   * The skill's `SKILL.md` on disk.
+   */
+  path?: string;
+  /**
+   * Always false: project skills are never injected.
+   */
+  always?: boolean;
+  /**
+   * Always false: a project skill is not hub-installed.
+   */
+  hub?: boolean;
+  hub_id?: string;
+  /**
+   * Whether `skillForge.blocklist` matches this name.
+   */
+  blocked?: boolean;
 }
 export interface SkillhubItem {
   id: string;
@@ -2177,6 +2214,20 @@ export interface PendingDispatch {
   summary: string;
   turn_at: string;
   turn_id?: string | null;
+}
+/**
+ * A session's Task Board update started or ended. Not replayed: a client that connects mid-update reads tasks.board.
+ */
+export interface TasksBoardUpdatingEvent {
+  type: 'tasks.board_updating';
+  payload: TasksBoardUpdatingPayload;
+}
+/**
+ * Whether a post-turn Task Board update is queued or running for one conversation.
+ */
+export interface TasksBoardUpdatingPayload {
+  session_key: string;
+  updating: boolean;
 }
 /**
  * One base as the list view needs it.
@@ -4792,6 +4843,10 @@ export interface SettingsGetResult {
    */
   skill_hub_on: boolean;
   /**
+   * Whether project-scoped .agents/skills discovery is on, read the way the runtime reads the config: enabled=false turns it off, and the default is on.
+   */
+  project_skills_on?: boolean;
+  /**
    * The deck engine's picture search as the runtime would resolve it now: the vendor it would use and whether a key resolves, environment and product-folder credentials included.
    */
   picture_search: {
@@ -6571,7 +6626,7 @@ export interface ShellExecResult {
 }
 export interface SkillsManageParams {
   /**
-   * One of list, inspect, search, browse, install, open, block, unblock.
+   * One of list, inspect, search, browse, install, open, block, unblock, project_list.
    */
   action: string;
   query?: string;
@@ -6580,6 +6635,10 @@ export interface SkillsManageParams {
    * `open`: a file name relative to the skill's directory.
    */
   file?: string | null;
+  /**
+   * `project_list` / `inspect` / `open`: project directory to discover `.agents/skills` from.
+   */
+  project_dir?: string | null;
 }
 export interface SkillsManageResult {
   /**
@@ -6626,6 +6685,18 @@ export interface SkillsManageResult {
    * `block`/`unblock`: the list after the write.
    */
   blocklist?: string[] | null;
+  /**
+   * `project_list`: resolved project directory.
+   */
+  project_dir?: string | null;
+  /**
+   * `project_list`: whether `skillForge.projectSkills.enabled` is currently on.
+   */
+  project_skills_enabled?: boolean | null;
+  /**
+   * `project_list`: discovered project skill rows.
+   */
+  project_skills?: ProjectSkillRow[] | null;
 }
 export interface SubagentInterruptParams {
   subagent_id: string;
@@ -6677,6 +6748,10 @@ export interface TasksBoardResult {
   lineage: {
     [k: string]: string;
   };
+  /**
+   * Whether a post-turn update for this conversation is queued or running.
+   */
+  updating?: boolean;
 }
 export interface TasksBoardsParams {
   /**

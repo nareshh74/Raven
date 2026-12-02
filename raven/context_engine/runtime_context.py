@@ -6,7 +6,10 @@ own words in ``content`` and files the lines beside them; the history projection
 joins them back the way the assembler did, so a later turn replays the block
 this turn sent, and the provider's cached prefix still matches through it.
 Both sides join through :func:`with_runtime_context`, which is what keeps them
-from drifting apart.
+from drifting apart. The turn scratch the assembler appended after the user's
+words is filed beside them the same way (``TURN_SCRATCH_FIELD``, with what
+followed it), and :func:`replayed_content` puts it back in place before the
+block is joined, so the replay is the message as it was sent.
 
 Because the blocks stay in the history, a tool notice is sent only when it
 changes: :func:`told_notices` reads back what the replayed blocks already say,
@@ -18,8 +21,15 @@ from __future__ import annotations
 import re
 from typing import Any
 
+from raven.context_engine.scratch import insert_turn_scratch
 from raven.context_engine.segments.render import RUNTIME_CONTEXT_TAG
 from raven.utils.image_store import expand_images
+from raven.utils.wire import RECALLED_ITEMS_FIELD as RECALLED_ITEMS_FIELD
+from raven.utils.wire import TURN_SCRATCH_FIELD as TURN_SCRATCH_FIELD
+from raven.utils.wire import TURN_SCRATCH_PARTS_FIELD as TURN_SCRATCH_PARTS_FIELD
+from raven.utils.wire import TURN_SCRATCH_TAIL_FIELD as TURN_SCRATCH_TAIL_FIELD
+from raven.utils.wire import WIRE_AFTER_FIELD as WIRE_AFTER_FIELD
+from raven.utils.wire import WIRE_CONTENT_FIELD as WIRE_CONTENT_FIELD
 
 RUNTIME_CONTEXT_KEY = "_runtime_context"
 """Set on the envelope the assembler built, holding the lines it opened with.
@@ -36,6 +46,25 @@ SKILL_CONTEXT_KEY = "_skill_context"
 
 SKILL_CONTEXT_FIELD = "skill_context"
 """Persisted harness skill context/restored blocks replayed on subsequent turns for KV-cache invariance."""
+
+
+PROVIDER_MESSAGE_KEYS = frozenset(
+    {
+        "role",
+        "content",
+        "tool_calls",
+        "tool_call_id",
+        "name",
+        "reasoning_content",
+        "thinking_blocks",
+    }
+)
+"""The keys a provider payload keeps; the wire rows are already this shape."""
+
+
+def provider_row(message: dict[str, Any]) -> dict[str, Any]:
+    """``message`` reduced to the keys a provider payload carries."""
+    return {key: value for key, value in message.items() if key in PROVIDER_MESSAGE_KEYS}
 
 
 def with_runtime_context(lines: str, content: Any) -> Any:
@@ -80,26 +109,46 @@ def replayed_content(
     can_see_images: bool = True,
     tool_images_ok: bool = True,
 ) -> Any:
-    """The content ``message`` was sent with, as far as its filed lines go.
+    """The content ``message`` was sent with, as far as its filed forms go.
 
-    A user entry filed before the field existed, and every other entry, comes
-    back as it is. Archived pictures are expanded only when the receiving model
-    and transport can take them, which is the same verdict the live assembly
-    applied to the message they came from.
+    A wire form filed beside the display content wins when present; an entry
+    filed before the field existed, and every other entry, comes back as its
+    display content. Archived pictures are expanded only when the receiving
+    model and transport can take them, which is the same verdict the live
+    assembly applied to the message they came from.
+
+    A user row's filed turn scratch goes back where it was sent: before the
+    characters (or blocks) the save recorded as following it -- a hook's note
+    -- and after the pictures are expanded, whose recorded positions do not
+    count it. A row filed before the field existed has none, and replays as it
+    always did.
+
+    The runtime block is joined only when the replayed form does not already
+    carry it. A hook can rewrite the assembled question so the block is no
+    longer at the front (or remove it); filing the wire form whole then means
+    the envelope is already in the bytes, and opening it again would send it
+    twice.
     """
+    wire = message.get(WIRE_CONTENT_FIELD)
     content = expand_images(
-        message.get("content"),
+        message.get("content") if wire is None else wire,
         message,
         can_see_images=can_see_images,
         tool_images_ok=tool_images_ok,
     )
     if message.get("role") != "user":
         return content
+    scratch = message.get(TURN_SCRATCH_FIELD)
+    if isinstance(scratch, str) and scratch:
+        tail = message.get(TURN_SCRATCH_TAIL_FIELD)
+        content = insert_turn_scratch(
+            content, scratch, tail if isinstance(tail, int) and not isinstance(tail, bool) else 0
+        )
     lines = message.get(RUNTIME_CONTEXT_FIELD)
-    if isinstance(lines, str) and lines:
+    if isinstance(lines, str) and lines and not carries_runtime_context(content, lines):
         content = with_runtime_context(lines, content)
     skill_ctx = message.get(SKILL_CONTEXT_FIELD)
-    if isinstance(skill_ctx, str) and skill_ctx:
+    if isinstance(skill_ctx, str) and skill_ctx and not carries_runtime_context(content, skill_ctx):
         content = with_skill_context(skill_ctx, content)
     return content
 

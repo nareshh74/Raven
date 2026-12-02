@@ -762,6 +762,7 @@ class ProvidersConfig(Base):
     # Self-hosted servers, reached by address like the three above.
     gpustack: ProviderConfig = Field(default_factory=ProviderConfig)
     ovms: ProviderConfig = Field(default_factory=ProviderConfig)  # OpenVINO Model Server
+    splash: ProviderConfig = Field(default_factory=ProviderConfig)  # Splash local inference engine
     cerebras: ProviderConfig = Field(default_factory=ProviderConfig)
     openai_codex: ProviderConfig = Field(default_factory=ProviderConfig)  # OpenAI Codex (OAuth)
     github_copilot: ProviderConfig = Field(default_factory=ProviderConfig)  # Github Copilot (OAuth)
@@ -1126,11 +1127,16 @@ class GatewayConfig(Base):
 
     host: str = "0.0.0.0"
     port: int = 18790
-    user_pool: int = Field(default=4, ge=0)
+    user_pool: int = Field(default=0, ge=0)
     """Concurrent user turns per process; 0 is unbounded. Read by the channel
-    gateway, ``raven serve``, the page and every ACP worker alike."""
+    gateway, ``raven serve``, the page and every ACP worker alike. An ACP
+    worker runs each subagent node's prompt as a user turn, so this pool is
+    the one a DAG at its configured width queues on."""
     system_pool: int = Field(default=2, ge=0)
     """Concurrent proactive turns (cron, sentinel, sub-agent results); 0 is unbounded."""
+    direct_pool: int = Field(default=0, ge=0)
+    """Concurrent direct-target turns (UI direct chats and cron instance
+    wakes); 0 is unbounded."""
     send_max_retries: int = 3
     # Seconds an in-flight turn may finish within on shutdown; 0.0 restores
     # cancel-immediately.
@@ -2423,6 +2429,14 @@ class ThirdPartyAcpSubagentConfig(Base):
     where it was opened. A manifest fact, filled like ``hidden``.
     """
     command: str
+    """The program that starts this agent's ACP server.
+
+    For the package seed's row (``Raven-General``) redeclared as ``acp`` on this
+    computer, this is stored but not read: the launcher is generated as this
+    installation's ``raven acp --as-subagent <name>``, and a configured value is
+    ignored with a warning in the log. A row bound to a registered ``machine``
+    runs this value on that machine instead.
+    """
     mcps: list[str] | None = None
     allow_mcp_secrets: bool = False
     session_mcp: bool | None = None
