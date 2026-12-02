@@ -2137,4 +2137,54 @@ fn test_doctor_hermes_event_ownership_and_slash_normalization() {
     assert_eq!(bad["hermes"]["value"], false, "{bad}");
 }
 
+#[test]
+fn test_codex_windows_hook_command_avoids_leading_quote_and_keeps_ownership() {
+    assert!(raven_skillpack::install::owned_command(
+        r#"C:\Users\alice\.raven\skillpack\bin\raven-skillpack.exe hook codex PreToolUse --release "C:\rel" --db "C:\db""#
+    ));
+    assert!(raven_skillpack::install::owned_command(
+        r#"cmd /d /c call "C:\Program Files\raven-skillpack.exe" hook codex PreToolUse --release "C:\rel" --db "C:\db""#
+    ));
+
+    let tmp = tempdir().unwrap();
+    let (release, db) = build_fixture_release(tmp.path());
+    let home = tmp.path().join("home");
+    fs::create_dir_all(home.join(".codex")).unwrap();
+    fs::write(home.join(".codex/config.toml"), "[features]\nhooks = true\n").unwrap();
+
+    raven_skillpack::sync::run_sync_with_options(
+        &release,
+        &home,
+        &db,
+        r"C:\Users\alice\.raven\skillpack\bin\raven-skillpack.exe",
+        &["codex".into()],
+        true,
+        true,
+        &[],
+    )
+    .unwrap();
+
+    let hooks: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(home.join(".codex/hooks.json")).unwrap()).unwrap();
+    let cmd = hooks["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
+        .as_str()
+        .unwrap();
+    if cfg!(windows) {
+        assert!(
+            !cmd.starts_with('"'),
+            "Codex Windows hook command must not start with a quote (PowerShell ParserError): {cmd}"
+        );
+        assert!(cmd.starts_with(r"C:\Users\alice\.raven\skillpack\bin\raven-skillpack.exe hook codex PreToolUse"));
+    }
+    let cfg_text = fs::read_to_string(home.join(".codex").join("config.toml")).unwrap();
+    let drift = raven_skillpack::install::codex_trust_drift(
+        &cfg_text,
+        &home.join(".codex").join("hooks.json"),
+        &hooks,
+    )
+    .unwrap();
+    assert!(drift.is_empty(), "expected zero trust drift, got {drift:?}");
+}
+
+
 

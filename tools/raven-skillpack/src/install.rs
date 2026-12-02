@@ -10,7 +10,12 @@ use std::fs;
 use std::path::Path;
 
 pub fn owned_command(command: &str) -> bool {
-    let c = command.trim().strip_prefix("& ").unwrap_or(command.trim());
+    let mut c = command.trim();
+    if let Some(rest) = c.strip_prefix("& ") {
+        c = rest.trim_start();
+    } else if c.len() >= 15 && c[..15].eq_ignore_ascii_case("cmd /d /c call ") {
+        c = c[15..].trim_start();
+    }
     let (binary, rest) = if let Some(c) = c.strip_prefix('"') {
         let Some(end) = c.find('"') else {
             return false;

@@ -214,12 +214,27 @@ fn format_hook_command(
     powershell_prefix: bool,
     extra_dirs: &[String],
 ) -> String {
+    let trimmed_bin = binary.trim().trim_matches('"');
     let quoted_bin = quote_binary(binary);
     let mut command = if powershell_prefix {
         format!(
             "& {} hook {} {} --release \"{}\" --db \"{}\"",
             quoted_bin, harness, event, rel_str, db_str
         )
+    } else if cfg!(windows) && harness == "codex" {
+        // Codex invokes Windows hooks via PowerShell (-NoProfile -Command) or cmd /C;
+        // a leading quoted path is a PowerShell ParserError.
+        if trimmed_bin.chars().any(char::is_whitespace) {
+            format!(
+                "cmd /d /c call {} hook {} {} --release \"{}\" --db \"{}\"",
+                quoted_bin, harness, event, rel_str, db_str
+            )
+        } else {
+            format!(
+                "{} hook {} {} --release \"{}\" --db \"{}\"",
+                trimmed_bin, harness, event, rel_str, db_str
+            )
+        }
     } else {
         format!(
             "{} hook {} {} --release \"{}\" --db \"{}\"",
