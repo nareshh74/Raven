@@ -4,6 +4,8 @@ injection, vision routing.
 
 from __future__ import annotations
 
+import asyncio
+
 from raven.agent.loop._shared import (
     _STORE_DRAIN_BUDGET_S,
     Any,
@@ -288,6 +290,20 @@ class OrganGlueMixin:
             # system-prompt derivations were built from. The next assembly
             # cashes the mark, so the array, notices and text all move together.
             self.tools.schedule_definitions_refresh(session_key)
+        messages = assembled.messages
+        log_id = revision.log_id if revision is not None else None
+        active_full_ids = (
+            frozenset(assembled.metadata.get("active_full_skill_ids", ()))
+            if assembled.metadata
+            else None
+        )
+        if assembled.metadata.get(HISTORY_COMPACTED_META):
+            self._apply_compaction_skill_survival(
+                session_key, messages, log_id=log_id, active_full_ids=active_full_ids
+            )
+        await self._apply_turn_skill_routing(
+            session_key, current_message, messages, log_id=log_id, active_full_ids=active_full_ids
+        )
         # Stash the engine's injected_skill_ids so the after-turn
         # feedback dispatcher can read the source-qualified ids the
         # unified engine populates via SkillForgeRouter. If the key is absent
@@ -303,20 +319,6 @@ class OrganGlueMixin:
         # from it, and the model reads them all as one block.
         meta_parts = assembled.metadata.get("window_parts") if assembled.metadata else None
         self._last_window_parts = dict(meta_parts) if meta_parts else {}
-        messages = assembled.messages
-        log_id = revision.log_id if revision is not None else None
-        active_full_ids = (
-            frozenset(assembled.metadata.get("active_full_skill_ids", ()))
-            if assembled.metadata
-            else None
-        )
-        if assembled.metadata.get(HISTORY_COMPACTED_META):
-            self._apply_compaction_skill_survival(
-                session_key, messages, log_id=log_id, active_full_ids=active_full_ids
-            )
-        self._apply_turn_skill_routing(
-            session_key, current_message, messages, log_id=log_id, active_full_ids=active_full_ids
-        )
         self._inject_recovery_block(session_key, messages)
         return messages
 
@@ -465,7 +467,7 @@ class OrganGlueMixin:
                 list(evicted),
             )
 
-    def _apply_turn_skill_routing(
+    async def _apply_turn_skill_routing(
         self,
         session_key: str,
         current_message: str,
@@ -485,7 +487,8 @@ class OrganGlueMixin:
         resident_names = tracker.read_skills(session_key=session_key) if tracker is not None else ()
         workspace = getattr(self, "workspace", None)
         try:
-            plan = router.route(
+            plan = await asyncio.to_thread(
+                router.route,
                 current_message,
                 workspace=workspace,
                 resident_keys=resident_keys,
