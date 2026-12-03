@@ -69,6 +69,7 @@ _PERSONALIZATION_KEY = "agents.defaults.enablePersonalization"
 #: Both web vendors under one key: they come out of one section, and a turn
 #: that searches and fetches must not straddle an edit between the two.
 _WEB_VENDORS_KEY = "tools.web.providers"
+_UNSET = object()
 
 
 def _unavailable_tool_notice(name: str, reason: str) -> str:
@@ -688,7 +689,7 @@ class WiringMixin:
         meta = self.sessions.get_or_create(session_of(key)).metadata if key else {}
         return AutopilotPolicy.for_session(meta, self._live_config)
 
-    def _turn_scope(self, *, autopilot: str | None = None):
+    def _turn_scope(self, *, autopilot: str | None = None, specialist_decision_binding: Any = _UNSET):
         """Hold the settings a turn reads more than once, from here on.
 
         Entered beside ``use_binding`` at the turn boundary and for the same
@@ -697,13 +698,14 @@ class WiringMixin:
         """
         from raven.config.live import autopilot_mode, hold_for_this_turn, max_tool_iterations, reasoning_effort
 
-        return hold_for_this_turn(
-            **{
-                _CAP_KEY: max_tool_iterations(self._live_config),
-                _EFFORT_KEY: reasoning_effort(self._live_config),
-                "agents.defaults.autopilotMode": autopilot or autopilot_mode(self._live_config),
-            }
-        )
+        resolved: dict[str, Any] = {
+            _CAP_KEY: max_tool_iterations(self._live_config),
+            _EFFORT_KEY: reasoning_effort(self._live_config),
+            "agents.defaults.autopilotMode": autopilot or autopilot_mode(self._live_config),
+        }
+        if specialist_decision_binding is not _UNSET:
+            resolved["specialist_decision_binding"] = specialist_decision_binding
+        return hold_for_this_turn(**resolved)
 
     def _with_live_window(self, binding: ModelBinding) -> ModelBinding:
         """This turn's binding, carrying the window the config has right now.
@@ -1867,6 +1869,27 @@ class WiringMixin:
                 first=True,
             )
 
+    def _resolve_specialist_decision_binding(self) -> ModelBinding | None:
+        from raven.agent.decision_model import resolve_decision_binding
+        from raven.config.live import decision_for_specialists
+
+        if not decision_for_specialists(self._live_config):
+            return None
+        return resolve_decision_binding(self._live_config, self._provider_pool)
+
+    async def _prepare_specialist_decision_binding(self) -> ModelBinding | None:
+        from raven.config.live import hold_for_this_turn
+
+        if self._provider_pool is None or is_subagent_process():
+            return None
+        with hold_for_this_turn():
+            return await asyncio.to_thread(self._resolve_specialist_decision_binding)
+
+    def _specialist_decision_binding(self) -> ModelBinding | None:
+        from raven.config.live import held
+
+        return held("specialist_decision_binding", self._resolve_specialist_decision_binding)
+
     def _register_orchestration_tools(self) -> None:
         """Every tool that hands work to another agent, or steers a hand-off already running.
 
@@ -1874,21 +1897,13 @@ class WiringMixin:
         refuse, rather than a condition repeated over six registrations that a
         seventh would quietly not get.
         """
-        from raven.agent.decision_model import resolve_decision_binding
-        from raven.config.live import decision_for_specialists
-
-        def _specialist_decision_binding() -> ModelBinding | None:
-            if not decision_for_specialists(self._live_config):
-                return None
-            return resolve_decision_binding(self._live_config, self._provider_pool)
-
         self.tools.register(
             SpawnTool(
                 manager=self.subagents,
                 control_advert=lambda: (
                     self.dag_control_advert("cancel_subagent") if self.subagent_control_reachable() else None
                 ),
-                decision_binding=_specialist_decision_binding,
+                decision_binding=self._specialist_decision_binding,
             )
         )
         # Outbound A2A: hands work to an external agent rather than one this
@@ -1943,7 +1958,7 @@ class WiringMixin:
                 binding_for=self._turn_binding,
                 spawn_offered=lambda: self.tools.offers_by_name("spawn"),
                 verdict_config=self.subagent_dag_config,
-                decision_binding=_specialist_decision_binding,
+                decision_binding=self._specialist_decision_binding,
             )
         )
         # The host's own record of the conversation's matters. Host-only for the

@@ -14,11 +14,12 @@ vendor's model would answer with the forced one and pair the wrong key.
 
 from __future__ import annotations
 
+import threading
 from collections.abc import Callable
 from typing import TYPE_CHECKING
 
-from loguru import logger
 import httpx
+from loguru import logger
 
 from raven.providers.binding import ModelBinding
 
@@ -84,15 +85,15 @@ class ProviderPool:
         # Cached bindings are dropped when the config that produced them is no
         # longer the current one.
         self._supplier: "Callable[[], Config]" = config if callable(config) else (lambda: config)
-        self._cache: dict[tuple[str, str], ModelBinding] = {}
-        self._cache_key: str | None = None
+        self._lock = threading.RLock()
+        self._cache: tuple[str, dict[tuple[str, str], ModelBinding]] = ("", {})
         self._decision_clients: dict[bool, httpx.AsyncClient] = {}
 
     @property
     def config(self) -> "Config":
         return self._supplier()
 
-    def _live_cache(self) -> dict[tuple[str, str], ModelBinding]:
+    def _live_cache(self, config: Config) -> dict[tuple[str, str], ModelBinding]:
         """Drop cached bindings when anything they were built from changed.
 
         Not identity on the config object: a supplier that re-reads the file
@@ -100,13 +101,15 @@ class ProviderPool:
         time and defeat the pool. A fingerprint of what a binding is actually
         built from is the thing that has to match.
         """
-        fingerprint = self._cache_fingerprint()
-        if self._cache_key != fingerprint:
-            self._cache_key = fingerprint
-            self._cache = {}
-        return self._cache
+        fingerprint = self._cache_fingerprint(config)
+        with self._lock:
+            cached_fingerprint, bindings = self._cache
+            if cached_fingerprint != fingerprint:
+                bindings = {}
+                self._cache = fingerprint, bindings
+            return bindings
 
-    def _cache_fingerprint(self) -> str:
+    def _cache_fingerprint(self, config: Config) -> str:
         """Everything a cached binding was built from.
 
         The credentials, because that is what a provider is built out of -- and
@@ -120,8 +123,8 @@ class ProviderPool:
 
         try:
             material = {
-                "providers": credentials_fingerprint(self.config),
-                "window": self.config.agents.defaults.context_window_tokens,
+                "providers": credentials_fingerprint(config),
+                "window": config.agents.defaults.context_window_tokens,
             }
         except Exception:
             return ""
@@ -136,23 +139,27 @@ class ProviderPool:
         ``config.set model`` uses for a hand-typed id.
         """
         resolved = self._resolve_provider_name(model, provider_name)
-        cache = self._live_cache()
+        return self._bind(self.config, model, resolved)
+
+    def _bind(self, config: Config, model: str, resolved: str) -> ModelBinding:
         key = (resolved, model)
-        cached = cache.get(key)
-        if cached is not None:
-            return cached
+        with self._lock:
+            cache = self._live_cache(config)
+            cached = cache.get(key)
+            if cached is not None:
+                return cached
 
-        from raven.providers.factory import make_provider
+            from raven.providers.factory import make_provider
 
-        cfg = self.config.model_copy(deep=True)
-        cfg.agents.defaults.model = model
-        cfg.agents.defaults.provider = resolved
-        # The pin travels with the binding rather than being read where the
-        # window is used: a session on another model still owes the user the
-        # number they pinned.
-        binding = ModelBinding(make_provider(cfg), model, cfg.agents.defaults.context_window_tokens, resolved, self)
-        cache[key] = binding
-        return binding
+            cfg = config.model_copy(deep=True)
+            cfg.agents.defaults.model = model
+            cfg.agents.defaults.provider = resolved
+            # The pin travels with the binding rather than being read where the
+            # window is used: a session on another model still owes the user the
+            # number they pinned.
+            binding = ModelBinding(make_provider(cfg), model, cfg.agents.defaults.context_window_tokens, resolved, self)
+            cache[key] = binding
+            return binding
 
     def bind_pin(self, model: str | None, provider_name: str | None = None) -> ModelBinding | None:
         """A subsystem's own model, on its own credential -- or None.
@@ -173,9 +180,10 @@ class ProviderPool:
         """
         if not model:
             return None
+        config = self.config
         if provider_name and provider_name != "auto":
             configured = provider_name
-            if not self._has_credentials(configured, model):
+            if not self._has_credentials(config, configured):
                 # Explicitly configured and still unusable: a config error the
                 # user can fix, and silence here is what let a pinned
                 # subsystem look configured while never running.
@@ -192,12 +200,12 @@ class ProviderPool:
             # under its own credential, so the pin is already paired -- asking
             # whether the upstream vendor has a key of its own would drop a pin
             # that works. Bind it through the gateway instead.
-            gateway = self._configured_gateway()
+            gateway = self._configured_gateway(config)
             resolved = gateway if gateway is not None else self._resolve_provider_name(model, None)
-            if gateway is None and not self._has_credentials(resolved, model):
+            if gateway is None and not self._has_credentials(config, resolved):
                 return None
         try:
-            return self.bind(model, resolved)
+            return self._bind(config, model, resolved)
         except Exception as exc:
             # Called from the context-engine factory at construction, so this
             # must leave the subsystem following the conversation rather than
@@ -207,11 +215,11 @@ class ProviderPool:
             logger.warning("cannot build a provider for pinned model {!r}: {}", model, exc)
             return None
 
-    def _configured_gateway(self) -> str | None:
+    def _configured_gateway(self, config: Config) -> str | None:
         """The agent's provider, when it is a gateway or a local deployment."""
         from raven.providers.registry import find_by_name
 
-        forced = self.config.agents.defaults.provider
+        forced = config.agents.defaults.provider
         if not forced or forced == "auto":
             return None
         spec = find_by_name(forced)
@@ -227,12 +235,18 @@ class ProviderPool:
         spec = find_by_model(model)
         return spec.name if spec is not None else "auto"
 
-    def decision_capability(self, binding: ModelBinding) -> DecisionCapability:
+    def decision_capability(
+        self,
+        binding: ModelBinding,
+        *,
+        config: Config | None = None,
+    ) -> DecisionCapability:
         from raven.providers.decision_protocols import resolve_decision_capability
         from raven.providers.registry import find_by_name
         from raven.providers.served_models import recall
 
-        section = self.config.providers.get(binding.provider_name or "")
+        cfg = self.config if config is None else config
+        section = cfg.providers.get(binding.provider_name or "")
         spec = find_by_name(binding.provider_name or "")
         return resolve_decision_capability(binding.model, binding.provider_name, section, spec, recall(binding.provider_name or ""))
 
@@ -255,7 +269,8 @@ class ProviderPool:
         from raven.providers.wire import wire_model
 
         provider = await self.decision_provider(binding)
-        section = self.config.providers.get(binding.provider_name or "")
+        config = self.config
+        section = config.providers.get(binding.provider_name or "")
         spec = find_by_name(binding.provider_name or "")
         base, headers = await provider.decision_credentials()
         base = base or getattr(section, "api_base", None) or (
@@ -268,7 +283,7 @@ class ProviderPool:
                 max_connections=4, max_keepalive_connections=4,
             ))
             self._decision_clients[verify] = client
-        capability = self.decision_capability(binding)
+        capability = self.decision_capability(binding, config=config)
         if capability.auth_header and capability.auth_header != "Authorization":
             token = headers.pop("Authorization", "").removeprefix("Bearer ")
             if token:
@@ -285,7 +300,7 @@ class ProviderPool:
             await client.aclose()
         self._decision_clients.clear()
 
-    def _has_credentials(self, provider_name: str, model: str) -> bool:
+    def _has_credentials(self, config: Config, provider_name: str) -> bool:
         """Is there a usable section for this vendor, or only a placeholder?
 
         Every declared provider exists as an empty section, so presence proves
@@ -302,7 +317,7 @@ class ProviderPool:
             return False
         # ``providers.get`` is the only spelling-insensitive lookup; reading the
         # attribute sees one spelling of a name that has several.
-        section = self.config.providers.get(provider_name)
+        section = config.providers.get(provider_name)
         if section is None:
             return False
         return bool(section_is_usable(section, find_by_name(provider_name)))

@@ -44,6 +44,59 @@ def _pool(model: str = "claude-opus-4-5", **kwargs):
     return ProviderPool(_config(model, **kwargs))
 
 
+@pytest.mark.parametrize("method", ["bind", "bind_pin"])
+@pytest.mark.parametrize("provider", ["anthropic", None])
+def test_each_binding_resolution_loads_config_once(method, provider):
+    from raven.providers.pool import ProviderPool
+
+    config = _config(anthropic="sk-ant")
+    reads = 0
+
+    def load():
+        nonlocal reads
+        reads += 1
+        return config
+
+    pool = ProviderPool(load)
+    bind = getattr(pool, method)
+    first = bind("claude-opus-4-5", provider)
+    assert first is not None
+    assert reads == 1
+    assert bind("claude-opus-4-5", provider) is first
+    assert reads == 2
+
+
+def test_concurrent_live_config_and_provider_pool_reads(tmp_path) -> None:
+    import json
+    from concurrent.futures import ThreadPoolExecutor
+
+    from raven.config.live import LiveConfig, decision_settings
+    from raven.providers.pool import ProviderPool
+
+    path = tmp_path / "config.json"
+    path.write_text(json.dumps({"decisionModel": {"model": "fast", "provider": "anthropic"}}))
+    live = LiveConfig(path)
+
+    cfg = _config(anthropic="sk-ant")
+    pool = ProviderPool(lambda: cfg)
+
+    def worker(i: int):
+        if i % 4 == 0:
+            path.write_text(json.dumps({"decisionModel": {"model": f"m{i % 2}", "provider": "anthropic"}}))
+        raw = live.raw()
+        assert isinstance(raw, dict)
+        settings = decision_settings(live)
+        assert settings.provider == "anthropic"
+        bound = pool.bind("claude-opus-4-5", "anthropic") if i % 2 == 0 else pool.bind_pin("claude-opus-4-5", "anthropic")
+        assert bound is not None
+        return bound
+
+    with ThreadPoolExecutor(max_workers=8) as ex:
+        results = list(ex.map(worker, range(32)))
+
+    assert len({id(b) for b in results}) == 1
+
+
 # ---------------------------------------------------------------------------
 # Binding a model
 # ---------------------------------------------------------------------------

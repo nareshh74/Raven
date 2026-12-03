@@ -58,7 +58,7 @@ from raven.agent.subagent_memory import (
     trace_session_id,
 )
 from raven.config.agent_names import canonical_agent_name
-from raven.config.live import decision_for_specialists, default_live
+from raven.config.live import decision_for_specialists, default_live, hold_for_this_turn
 from raven.config.schema import DEFAULT_LONG_RUN_NOTICE_SECONDS, TIER_LADDER, ExecToolConfig
 from raven.context_engine.segments.render import (
     RESULT_REPORT_RULE,
@@ -655,6 +655,24 @@ class SubagentManager:
         if callable(wake):
             wake(self.announce_unprompted_turn)
 
+    async def _specialist_decision_binding(self, live: Any) -> ModelBinding | None:
+        from raven.config.live import _HELD
+
+        values = _HELD.get()
+        if values is not None and "specialist_decision_binding" in values:
+            return values["specialist_decision_binding"]
+
+        def _resolve() -> ModelBinding | None:
+            if not decision_for_specialists(live):
+                return None
+            return resolve_decision_binding(live, self.provider_pool)
+
+        with hold_for_this_turn():
+            binding = await asyncio.to_thread(_resolve)
+        if values is not None:
+            values["specialist_decision_binding"] = binding
+        return binding
+
     async def _classify(self, menu: list[tuple[str, str]], task: str, default: str) -> str | None:
         """Pick between a routing entry's targets and its own implementation.
 
@@ -666,20 +684,19 @@ class SubagentManager:
         """
         lines = "\n".join(f"- {name}: {description}" for name, description in menu)
         live = self._live_config if self._live_config is not None else default_live()
-        if decision_for_specialists(live):
-            binding = resolve_decision_binding(live, self.provider_pool)
-            if binding is not None:
-                valid_names = [name for name, _ in menu]
-                if default and default not in valid_names:
-                    valid_names.append(default)
-                choice = await select_specialist_with_decision_model(
-                    binding,
-                    task,
-                    lines,
-                    valid_names,
-                )
-                if choice is not None:
-                    return choice
+        binding = await self._specialist_decision_binding(live)
+        if binding is not None:
+            valid_names = [name for name, _ in menu]
+            if default and default not in valid_names:
+                valid_names.append(default)
+            choice = await select_specialist_with_decision_model(
+                binding,
+                task,
+                lines,
+                valid_names,
+            )
+            if choice is not None:
+                return choice
         messages = [
             {
                 "role": "system",

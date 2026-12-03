@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import copy
 import json
+import threading
 import weakref
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -141,6 +142,7 @@ class LiveConfig:
 
     def __init__(self, path: Path | None = None):
         self._path = path
+        self._lock = threading.RLock()
         self._bytes: bytes | None = None
         self._raw: dict[str, Any] = {}
         self._loaded = False
@@ -170,13 +172,16 @@ class LiveConfig:
         except FileNotFoundError:
             # Absent is a real answer and a stable one: no file, no preferences.
             # Distinguished from a failed parse below, which keeps what it had.
-            self._bytes, self._raw, self._loaded, self._answered = None, {}, True, True
-            return self._raw
+            with self._lock:
+                self._bytes, self._raw, self._loaded, self._answered = None, {}, True, True
+                return self._raw
         except OSError as exc:
             logger.debug("live config: {} is not readable right now ({})", path, exc)
-            return self._raw
-        if self._loaded and data == self._bytes:
-            return self._raw
+            with self._lock:
+                return self._raw
+        with self._lock:
+            if self._loaded and data == self._bytes:
+                return self._raw
         try:
             parsed = json.loads(data.decode("utf-8"))
         except Exception as exc:  # noqa: BLE001 - a torn read is not worth a turn
@@ -186,14 +191,16 @@ class LiveConfig:
             # that instant must not change any answer. The write that lands next
             # differs in content, so it is seen.
             logger.debug("live config: {} is not readable right now ({})", path, exc)
+            with self._lock:
+                self._bytes = data
+                self._loaded = True
+                return self._raw
+        with self._lock:
             self._bytes = data
+            self._raw = parsed if isinstance(parsed, dict) else {}
+            self._answered = isinstance(parsed, dict)
             self._loaded = True
             return self._raw
-        self._bytes = data
-        self._raw = parsed if isinstance(parsed, dict) else {}
-        self._answered = isinstance(parsed, dict)
-        self._loaded = True
-        return self._raw
 
     def readable(self) -> bool:
         """Whether :meth:`raw` is an answer: the file parsed as an object, or there is none.
@@ -202,8 +209,9 @@ class LiveConfig:
         something other than an object, leaves ``raw`` empty without saying
         anything; a reader that must not mistake that for "no preferences" asks.
         """
-        self.raw()
-        return self._answered
+        with self._lock:
+            self.raw()
+            return self._answered
 
     def get(self, dotted: str, default: Any = None) -> Any:
         """One dotted key, the way the settings surface names them."""
@@ -242,13 +250,14 @@ def _admit(live: LiveConfig, slot: str, *, present: bool, value: Any) -> Any:
     answer serving: a rejected edit must not roll a credential back to the
     boot value, and must not revoke what the last valid file granted.
     """
-    if not present:
-        live._admitted.pop(slot, None)
-        return None
-    if value is None:
-        return live._admitted.get(slot)
-    live._admitted[slot] = value
-    return value
+    with live._lock:
+        if not present:
+            live._admitted.pop(slot, None)
+            return None
+        if value is None:
+            return live._admitted.get(slot)
+        live._admitted[slot] = value
+        return value
 
 
 def cron_default_timezone(live: LiveConfig) -> str | None:
@@ -740,12 +749,13 @@ def decision_settings(live: LiveConfig) -> DecisionModelConfig:
 def _read_decision_settings(live: LiveConfig) -> DecisionModelConfig:
     """Admit one complete decision block, never a mixture of valid and torn fields."""
     from pydantic import ValidationError
+
     from raven.config.raven import DecisionModelConfig
 
     raw = live.raw()
     node = raw.get("decisionModel", raw.get("decision_model"))
     if node is None:
-        live._admitted.pop("decision_settings", None)
+        _admit(live, "decision_settings", present=False, value=None)
         return DecisionModelConfig()
     try:
         value = DecisionModelConfig.model_validate(node)
