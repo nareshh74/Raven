@@ -1538,25 +1538,21 @@ async def test_announce_result_routes_non_tui_origin_unchanged(monkeypatch):
     assert submitted[0].conversation == "whatsapp:12345"
 
 
-def test_build_subagent_prompt_does_not_start_skill_watcher(monkeypatch, tmp_path):
-    """build_subagent_prompt uses a transient ContextBuilder just for
-    _build_runtime_context; it must not leave a skill-catalog file watcher
-    running behind it (one leaked watchfiles/inotify thread per spawn)."""
-    import raven.agent.context as context_mod
+def test_build_subagent_prompt_does_not_start_skill_watcher(tmp_path):
+    """Building a subagent prompt must not leave a skill-catalog watcher running."""
+    from raven import memory_engine
+    from raven.agent.context import ContextBuilder
     from raven.agent.subagent.backends.raven_loop import build_subagent_prompt
 
-    calls = []
-    real_init = context_mod.ContextBuilder.__init__
+    with (
+        patch.object(memory_engine, "LocalSkillCatalog", wraps=memory_engine.LocalSkillCatalog) as catalog,
+        patch.object(ContextBuilder, "__init__", return_value=None) as context_init,
+    ):
+        build_subagent_prompt(tmp_path, tmp_path / "session")
 
-    def _spy_init(self, workspace, *args, **kwargs):
-        calls.append(kwargs.get("start_watcher", True))
-        return real_init(self, workspace, *args, **kwargs)
-
-    monkeypatch.setattr(context_mod.ContextBuilder, "__init__", _spy_init)
-
-    build_subagent_prompt(tmp_path, tmp_path / "session")
-
-    assert calls == [False]
+    catalog.assert_called_once()
+    assert catalog.call_args.kwargs["start_watcher"] is False
+    context_init.assert_not_called()
 
 
 def test_generated_participant_notes_preserve_each_supported_message_shape() -> None:

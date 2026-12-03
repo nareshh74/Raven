@@ -46,6 +46,8 @@ from raven.agent.turn_report import REPORT_INSTRUCTION
 from raven.config.held_secrets import scrub_tool_output
 from raven.config.live import LiveConfig, exec_extra_deny_patterns, live_vendor_key, skill_blocklist
 from raven.config.schema import LLM_ERROR_RETRY_DELAYS_DEFAULT, ExecToolConfig
+from raven.context_engine.runtime_context import with_runtime_context
+from raven.context_engine.segments.render import build_runtime_context
 from raven.contracts.llm_provider import LLMProvider
 from raven.contracts.participant import StepView
 from raven.contracts.subagent_backend import SubagentActionAbortedError, SubagentNoAnswerError
@@ -204,17 +206,11 @@ def build_subagent_prompt(
     exists, the operator blocklist included; without it the menu builds its
     own.
     """
-    from raven.agent.context import ContextBuilder
     from raven.config.live import LiveConfig, skill_forge_config
     from raven.memory_engine import LocalSkillCatalog
 
-    # Transient ContextBuilder just for the runtime-context builder; the
-    # subagent has no ContextBuilder of its own (and must not start a watcher).
-    time_ctx = ContextBuilder(agent_home, start_watcher=False)._build_runtime_context(None, None)
     parts = [
         f"""# Subagent
-
-{time_ctx}
 
 You are a subagent spawned by the main agent to complete a specific task.
 Stay focused on the assigned task. Your final response will be reported back to the main agent.
@@ -726,7 +722,10 @@ class RavenLoopBackend:
                     return str(intake["reply"])
                 if isinstance(intake.get("text"), str):
                     task = intake["text"]
-        messages.append({"role": "user", "content": with_attachment_note(task, media)})
+        user_content = with_attachment_note(task, media)
+        if not history:
+            user_content = with_runtime_context(build_runtime_context(datetime.now, None, None), user_content)
+        messages.append({"role": "user", "content": user_content})
         # Where this run's own turns begin. Taken here rather than assumed to be
         # index 2, because a resumed instance arrives with its whole history in
         # front of the task -- slicing from a constant would replay every earlier
