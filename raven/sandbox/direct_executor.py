@@ -6,6 +6,7 @@ import asyncio
 import os
 import re
 import signal
+import subprocess
 import sys
 import tempfile
 
@@ -15,7 +16,19 @@ _DEFAULT_TIMEOUT = 60
 _MAX_TIMEOUT = 600
 _READ_CHUNK = 65536
 _WIN_CMD_SPILL_THRESHOLD = 7500
-_WIN_ENV_VAR_RE = re.compile(r"%([A-Za-z_][A-Za-z0-9_]*)%")
+_WIN_TASKKILL_TIMEOUT_S = 5.0
+_WIN_DYNAMIC_VARS = frozenset({
+    "CD",
+    "DATE",
+    "TIME",
+    "RANDOM",
+    "ERRORLEVEL",
+    "CMDEXTVERSION",
+    "CMDCMDLINE",
+    "HIGHESTNUMANODENUMBER",
+})
+_WIN_ENV_VAR_RE = re.compile(r"%([A-Za-z0-9_() .+-]+?)(?::[^%\r\n]+)?%")
+_WIN_SET_VAR_RE = re.compile(r'(?i)(?:^|[&|(\r\n]\s*)set\s+(?:/[ap]\s+)?"?([A-Za-z0-9_() .+-]+)=')
 # The StreamReader limit ``create_subprocess_shell`` applies when none is given.
 _STREAM_LIMIT = 2**16
 # How long a finished command's pipes get to reach EOF before the call returns
@@ -190,21 +203,17 @@ class DirectExecutor(SandboxExecutor):
         ``CliAgentBackend._kill_process_group``.
         """
         if not hasattr(os, "killpg"):
-            # Windows has neither killpg nor SIGKILL, and ignores
-            # ``start_new_session``, so the single-process kill is the whole of
-            # what the platform offers.
-            #
-            # Guarded for the same reason as the POSIX branch below, against a
-            # narrower window: on win32 ``Process.kill()`` reaches
-            # ``BaseSubprocessTransport._check_proc``, which raises
-            # ``ProcessLookupError`` once ``_proc`` has been cleared -- and it is
-            # cleared by ``_call_connection_lost``, the same callback that wakes
-            # ``wait()``. A cancellation arriving in the loop iteration after the
-            # process finished, but before the reap below resumed, would let
-            # that error replace the ``CancelledError`` on the way out; the
-            # caller's ``except Exception`` would then report a failed tool call
-            # for a turn that was cancelled, which is the confusion this change
-            # exists to remove.
+            if sys.platform == "win32" and pgid:
+                try:
+                    subprocess.run(
+                        ["taskkill", "/PID", str(pgid), "/T", "/F"],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        timeout=_WIN_TASKKILL_TIMEOUT_S,
+                        check=False,
+                    )
+                except (OSError, subprocess.SubprocessError):
+                    pass
             try:
                 process.kill()
             except ProcessLookupError:
@@ -217,12 +226,14 @@ class DirectExecutor(SandboxExecutor):
 
     @staticmethod
     def _escape_win_batch_command(command: str, env: dict[str, str]) -> str:
-        env_keys = {k.upper() for k in env}
+        known_vars = {k.upper() for k in env} | _WIN_DYNAMIC_VARS
+        for m in _WIN_SET_VAR_RE.finditer(command):
+            known_vars.add(m.group(1).strip().upper())
         out: list[str] = []
         pos = 0
         for match in _WIN_ENV_VAR_RE.finditer(command):
             out.append(command[pos : match.start()].replace("%", "%%"))
-            if match.group(1).upper() in env_keys:
+            if match.group(1).upper() in known_vars:
                 out.append(match.group(0))
             else:
                 out.append(match.group(0).replace("%", "%%"))
@@ -237,7 +248,7 @@ class DirectExecutor(SandboxExecutor):
         fd, path = tempfile.mkstemp(prefix="raven_exec_", suffix=".cmd")
         try:
             with os.fdopen(fd, "wb") as handle:
-                handle.write(f"@echo off\r\n{escaped}\r\n".encode("utf-8"))
+                handle.write(f"@echo off\r\nchcp 65001 >nul\r\n{escaped}\r\n".encode("utf-8"))
         except BaseException:
             try:
                 os.unlink(path)

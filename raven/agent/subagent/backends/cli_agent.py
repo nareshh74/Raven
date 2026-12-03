@@ -98,13 +98,51 @@ _TASKKILL_TIMEOUT_S = 5.0
 """How long a stop on Windows waits for ``taskkill`` before killing the launcher alone."""
 
 _TIMEOUT_TAIL_CHARS = 1000
+_TIMEOUT_TAIL_SCAN_BYTES = 8192
 
 
 def _bounded_tail(text: str, limit: int = _TIMEOUT_TAIL_CHARS) -> str:
+    if limit <= 0:
+        return ""
     cleaned = text.strip()
     if len(cleaned) <= limit:
         return cleaned
+    if limit <= 3:
+        return cleaned[-limit:]
     return "..." + cleaned[-(limit - 3) :]
+
+
+def _tail_from_chunks(chunks: Sequence[bytes], max_bytes: int = _TIMEOUT_TAIL_SCAN_BYTES) -> str:
+    if not chunks or max_bytes <= 0:
+        return ""
+    selected: list[bytes] = []
+    remaining = max_bytes
+    for chunk in reversed(chunks):
+        if not chunk:
+            continue
+        if len(chunk) >= remaining:
+            selected.append(chunk[-remaining:])
+            break
+        selected.append(chunk)
+        remaining -= len(chunk)
+    raw = b"".join(reversed(selected))
+    start = 0
+    while start < len(raw) and (raw[start] & 0xC0) == 0x80:
+        start += 1
+    return raw[start:].decode("utf-8", "replace")
+
+
+def _tail_from_lines(lines: Sequence[str], max_chars: int = _TIMEOUT_TAIL_SCAN_BYTES) -> str:
+    if not lines or max_chars <= 0:
+        return ""
+    selected: list[str] = []
+    remaining = max_chars
+    for line in reversed(lines):
+        selected.append(line)
+        remaining -= len(line) + 1
+        if remaining <= 0:
+            break
+    return "\n".join(reversed(selected))
 
 
 def _timeout_message(name: str, timeout: float | None, stdout: str, stderr: str) -> str:
@@ -624,8 +662,8 @@ class CliAgentBackend:
                     out, err = await capture
             except asyncio.TimeoutError:
                 await self._kill_process_group(proc, pgid)
-                partial_out = b"".join(out_chunks).decode("utf-8", "replace")
-                partial_err = b"".join(err_chunks).decode("utf-8", "replace")
+                partial_out = _tail_from_chunks(out_chunks)
+                partial_err = _tail_from_chunks(err_chunks)
                 raise CliAgentTimeoutError(_timeout_message(self.name, self.timeout, partial_out, partial_err)) from None
             except asyncio.CancelledError:
                 await self._kill_process_group(proc, pgid)
@@ -774,7 +812,7 @@ class CliAgentBackend:
             await endpoint.end()
             _untrack(tracker, keep=placed.reported_by_caller)
             raise CliAgentTimeoutError(
-                _timeout_message(self.name, self.timeout, "\n".join(out_lines), "\n".join(err_lines))
+                _timeout_message(self.name, self.timeout, _tail_from_lines(out_lines), _tail_from_lines(err_lines))
             ) from None
         except asyncio.CancelledError:
             # While this process stops, the command stays with the machine's

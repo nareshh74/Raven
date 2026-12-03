@@ -13,6 +13,7 @@ import pytest
 from raven.agent.subagent import activity
 from raven.agent.subagent.backends import cli_agent, raven_loop
 from raven.agent.subagent.instances import InstanceRegistry
+from raven.agent.subagent.live_control import LiveDelegation
 from raven.contracts.llm_provider import LLMResponse, ToolCallRequest
 from raven.sandbox.direct_executor import DirectExecutor, _WIN_CMD_SPILL_THRESHOLD
 from raven.utils.commands import command_quote
@@ -50,13 +51,16 @@ class _SoftDeadlineProvider:
 def test_soft_deadline_delay_scales_for_production_and_short_limits() -> None:
     assert raven_loop._soft_deadline_delay(900.0) == 855.0
     assert raven_loop._soft_deadline_delay(300.0) == 255.0
-    assert raven_loop._soft_deadline_delay(2.0) == pytest.approx(1.7)
+    assert raven_loop._soft_deadline_delay(30.0) == pytest.approx(25.5)
+    assert raven_loop._soft_deadline_delay(15.0) is None
+    assert raven_loop._soft_deadline_delay(2.0, min_limit=0.0) == pytest.approx(1.7)
+    assert raven_loop._soft_deadline_delay(None) is None
     assert raven_loop._soft_deadline_delay(0.0) is None
     assert raven_loop._soft_deadline_delay(-5.0) is None
     assert raven_loop._soft_deadline_delay(float("inf")) is None
 
 
-async def test_raven_loop_soft_deadline_triggers_wrap_up_before_hard_timeout(
+async def test_raven_loop_soft_deadline_triggers_wrap_up_without_setting_reported_early(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     provider = _SoftDeadlineProvider(step_delay=0.05)
@@ -67,15 +71,71 @@ async def test_raven_loop_soft_deadline_triggers_wrap_up_before_hard_timeout(
         timeout=2.5,
         max_iterations=80,
     )
-    monkeypatch.setattr(raven_loop, "reap_execution", AsyncMock(return_value=""))
+    backend._min_soft_deadline_s = 0.0
+    reap_mock = AsyncMock(return_value="")
+    monkeypatch.setattr(raven_loop, "reap_execution", reap_mock)
 
     with activity.collecting() as did:
         out = await backend.run("gather findings", task_id="soft-1", workspace=tmp_path, executor=None)
 
     assert out == "wrapped-up partial findings"
-    assert did.reported_early is True
+    assert did.reported_early is False
     assert len(provider.calls) >= 2
     assert not provider.calls[-1]["tools"]
+    assert "Approaching execution timeout" in provider.calls[-1]["messages"][-1]["content"]
+    reap_mock.assert_not_called()
+
+
+async def test_raven_loop_manual_report_now_still_sets_reported_early(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    provider = _SoftDeadlineProvider(step_delay=0.05)
+    backend = raven_loop.RavenLoopBackend(
+        provider=provider,
+        model="stub",
+        agent_home=tmp_path,
+        timeout=60.0,
+        max_iterations=80,
+    )
+    monkeypatch.setattr(raven_loop, "reap_execution", AsyncMock(return_value=""))
+
+    with activity.collecting() as did:
+        did.control = LiveDelegation(
+            call_id="manual-1",
+            agent="default",
+            instance="inst-1",
+            interrupt=AsyncMock(),
+        )
+        async def trigger_manual() -> None:
+            while did.control.report_now is None:
+                await asyncio.sleep(0.01)
+            await asyncio.sleep(0.08)
+            await did.control.report_now()
+
+        trigger = asyncio.create_task(trigger_manual())
+        try:
+            out = await backend.run("gather findings", task_id="manual-1", workspace=tmp_path, executor=None)
+        finally:
+            await trigger
+
+    assert out == "wrapped-up partial findings"
+    assert did.reported_early is True
+
+
+async def test_raven_loop_timeout_none_does_not_raise(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    backend = raven_loop.RavenLoopBackend(
+        provider=_SoftDeadlineProvider(),
+        model="stub",
+        agent_home=tmp_path,
+        timeout=30.0,
+    )
+    backend.timeout = None  # type: ignore[assignment]
+    monkeypatch.setattr(backend, "_run", AsyncMock(return_value="ok"))
+
+    out = await backend.run("task", task_id="none-timeout", workspace=tmp_path, executor=None)
+    assert out == "ok"
 
 
 async def test_raven_loop_hard_timeout_retains_partial_progress_and_cancels_timer(
@@ -87,6 +147,7 @@ async def test_raven_loop_hard_timeout_retains_partial_progress_and_cancels_time
         agent_home=tmp_path,
         timeout=0.05,
     )
+    backend._min_soft_deadline_s = 0.0
     monkeypatch.setattr(raven_loop, "reap_execution", AsyncMock(return_value=""))
 
     handles: list[asyncio.TimerHandle] = []
@@ -182,10 +243,28 @@ async def test_cli_agent_local_timeout_preserves_bounded_stdout_and_stderr_tails
 
 def test_cli_agent_timeout_message_handles_utf8_and_empty_buffers() -> None:
     assert cli_agent._timeout_message("x", 5, "", "") == "CLI agent 'x' timed out after 5s"
+    assert cli_agent._bounded_tail("abcdef", limit=0) == ""
+    assert cli_agent._bounded_tail("abcdef", limit=2) == "ef"
+    assert cli_agent._bounded_tail("abcdef", limit=3) == "def"
+    assert cli_agent._bounded_tail("abcdef", limit=4) == "...f"
     wide = "α" * 1200 + "END"
     msg = cli_agent._timeout_message("x", 5, wide, "")
     assert msg.startswith("CLI agent 'x' timed out after 5s (stdout tail: ...")
     assert msg.endswith("END)")
+
+
+def test_cli_agent_tail_from_chunks_slices_trailing_bytes_utf8_safely() -> None:
+    utf8_chunk = ("caf\u00e9-" * 300).encode("utf-8")
+    chunks = [b"A" * 100_000, utf8_chunk, b"TAIL_MARKER"]
+    tail = cli_agent._tail_from_chunks(chunks, max_bytes=64)
+    assert tail.endswith("TAIL_MARKER")
+    assert "\ufffd" not in tail
+    assert len(tail.encode("utf-8")) <= 64
+
+    lines = [f"line-{i}" for i in range(5000)]
+    line_tail = cli_agent._tail_from_lines(lines, max_chars=40)
+    assert "line-4999" in line_tail
+    assert "line-0" not in line_tail
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows cmd.exe command-line overflow protection")
@@ -252,3 +331,41 @@ async def test_direct_executor_windows_long_command_deletes_temp_script_on_timeo
         await task
     assert len(created_scripts) == 2
     assert not os.path.exists(created_scripts[1])
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows cmd.exe command-line overflow protection")
+async def test_direct_executor_windows_long_command_pipes_utf8_and_batch_vars(tmp_path: Path) -> None:
+    executor = DirectExecutor()
+    pad = "x" * 10200
+    pipe_cmd = (
+        f'"{sys.executable}" -c "print({pad!r}[:12])" | '
+        f'"{sys.executable}" -c "import sys; print(sys.stdin.read().strip())"'
+    )
+    assert len(pipe_cmd) > _WIN_CMD_SPILL_THRESHOLD
+    pipe_res = await executor.exec(pipe_cmd, cwd=str(tmp_path), timeout=30)
+    assert pipe_res.exit_code == 0
+    assert pipe_res.stdout.strip() == "xxxxxxxxxxxx"
+
+    utf8_text = "caf\u00e9 \u2014 \u03b1\u03b2\u03b3 " + ("z" * 8500)
+    utf8_cmd = f'"{sys.executable}" -X utf8 -c "s = {utf8_text!r}; print(s[:11], len(s))"'
+    assert len(utf8_cmd) > _WIN_CMD_SPILL_THRESHOLD
+    utf8_res = await executor.exec(utf8_cmd, cwd=str(tmp_path), timeout=30)
+    assert utf8_res.exit_code == 0
+    assert utf8_res.stdout.strip() == f"caf\u00e9 \u2014 \u03b1\u03b2\u03b3  {len(utf8_text)}"
+
+    escaped = DirectExecutor._escape_win_batch_command(
+        "set FOO=bar\necho %FOO% %ERRORLEVEL% %CD% %ProgramFiles(x86)% 100%",
+        {"ProgramFiles(x86)": r"C:\Program Files (x86)"},
+    )
+    assert "%FOO%" in escaped
+    assert "%ERRORLEVEL%" in escaped
+    assert "%CD%" in escaped
+    assert "%ProgramFiles(x86)%" in escaped
+    assert "100%%" in escaped
+
+    var_pad = "v" * 8000
+    var_cmd = f"set MY_LOCAL=ok\nrem {var_pad}\necho %MY_LOCAL%:%ERRORLEVEL%"
+    assert len(var_cmd) > _WIN_CMD_SPILL_THRESHOLD
+    var_res = await executor.exec(var_cmd, cwd=str(tmp_path), timeout=30)
+    assert var_res.exit_code == 0
+    assert var_res.stdout.strip() == "ok:0"
