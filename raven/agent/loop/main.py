@@ -1319,13 +1319,15 @@ class AgentLoop(TurnPathMixin, WiringMixin, McpGlueMixin, OrganGlueMixin):
             # bare session key. Strip the lane back to its session, as the
             # direct-chat record path does (see raven.spine.turn.session_of).
             binding = self._with_live_window(self.binding_for_session(session_of(session_key)))
-            from raven.config.live import autopilot_mode
+            from raven.config.live import autopilot_mode, hold_for_this_turn
 
             autopilot_session = self.sessions.get_or_create(req.parent_session or session_of(session_key))
             from raven.agent.autopilot import stored_mode, turn_guard_scope
 
             autopilot = stored_mode(autopilot_session.metadata) or autopilot_mode(self._live_config)
-            resolution = await self._resolve_playbook_turn(req, session_key, binding)
+            specialist_binding = await self._prepare_specialist_decision_binding()
+            with hold_for_this_turn(specialist_decision_binding=specialist_binding):
+                resolution = await self._resolve_playbook_turn(req, session_key, binding)
             delegate_table = resolution.table
             if resolution.active:
                 from raven.playbook.run_record import PlaybookRunCapture
@@ -1397,7 +1399,7 @@ class AgentLoop(TurnPathMixin, WiringMixin, McpGlueMixin, OrganGlueMixin):
                 # Beside the binding and for the same reason: the settings a
                 # turn reads more than once answer the same way all the way
                 # through it.
-                self._turn_scope(autopilot=autopilot),
+                self._turn_scope(autopilot=autopilot, specialist_decision_binding=specialist_binding),
                 turn_guard_scope(autopilot),
                 self.tools.session_scope_for(session_key),
                 # Above `turn_scope`, which is the whole of why it is here and

@@ -297,3 +297,63 @@ async def test_specialist_manager_preserves_main_model_fallback(tmp_path, output
     )
     assert await manager._classify([("coder", "Code"), ("writer", "Prose")], "Refactor parser", "general") == expected
     assert len(calls) == main_calls
+
+
+@pytest.mark.asyncio
+async def test_specialist_manager_classify_reuses_held_binding_and_offloads_unheld(tmp_path):
+    import asyncio
+    import threading
+
+    from raven.agent.subagent.manager import SubagentManager
+    from raven.config.live import hold_for_this_turn
+
+    async def main_chat(*args, **kwargs):
+        return SimpleNamespace(content="writer")
+
+    async def held_decide(*args, **kwargs):
+        return SimpleNamespace(content='{"selected":["0"]}')
+
+    async def unheld_decide(*args, **kwargs):
+        return SimpleNamespace(content='{"selected":["1"]}')
+
+    path = tmp_path / "config.json"
+    path.write_text(json.dumps({"decisionModel": {
+        "model": "renamed", "provider": "gateway", "protocol": "chat", "useForSpecialists": True,
+    }}))
+
+    loop = asyncio.get_running_loop()
+    loop_thread = threading.get_ident()
+    entered = asyncio.Event()
+    release = threading.Event()
+    bind_threads: list[int] = []
+
+    def blocking_bind_pin(*args):
+        bind_threads.append(threading.get_ident())
+        loop.call_soon_threadsafe(entered.set)
+        assert release.wait(timeout=5)
+        return binding(unheld_decide)
+
+    pool = SimpleNamespace(bind_pin=blocking_bind_pin)
+    manager = SubagentManager(
+        provider=SimpleNamespace(chat=main_chat), workspace=tmp_path, model="main",
+        provider_pool=pool, live_config=LiveConfig(path),
+    )
+    menu = [("coder", "Code"), ("writer", "Prose")]
+
+    with hold_for_this_turn(specialist_decision_binding=binding(held_decide)):
+        assert await manager._classify(menu, "Refactor parser", "general") == "coder"
+    assert bind_threads == []
+
+    with hold_for_this_turn(specialist_decision_binding=None):
+        assert await manager._classify(menu, "Refactor parser", "general") == "writer"
+    assert bind_threads == []
+
+    async def heartbeat():
+        await asyncio.wait_for(entered.wait(), 5)
+        assert not task.done()
+        release.set()
+
+    task = asyncio.create_task(manager._classify(menu, "Write docs", "general"))
+    result, _ = await asyncio.gather(task, heartbeat())
+    assert result == "writer"
+    assert len(bind_threads) == 1 and bind_threads[0] != loop_thread

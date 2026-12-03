@@ -10,12 +10,22 @@ itself.
 
 from __future__ import annotations
 
+import asyncio
+import json
+from threading import Event, get_ident
+from types import SimpleNamespace
+
 import pytest
 
 from raven.agent.loop import AgentLoop
 from raven.agent.loop.bundles import EngineWiring, ToolWiring, TurnPolicy
+from raven.config.live import LiveConfig
+from raven.config.schema import Config
 from raven.contracts.llm_provider import LLMResponse
 from raven.contracts.tool import Tool
+from raven.home import SUBAGENT_ENV_VAR
+from raven.playbook.agent_generator import HarnessResolution
+from raven.providers.pool import ProviderPool
 from raven.spine.message import ChatType, Source
 from raven.spine.turn import Origin, TurnRequest
 
@@ -86,6 +96,114 @@ async def test_a_message_that_names_a_playbook_still_reaches_the_model(tmp_path)
     # returns ahead of _save_turn.
     history = loop.sessions.get_or_create("web:abc").messages
     assert sum(1 for m in history if m.get("role") == "user") == 1
+
+
+@pytest.mark.asyncio
+async def test_specialist_binding_prepares_off_loop_and_reloads_next_turn(tmp_path, monkeypatch):
+    monkeypatch.delenv(SUBAGENT_ENV_VAR, raising=False)
+    path = tmp_path / "config.json"
+    config = Config()
+    config.providers.anthropic.api_key = "first-key"
+
+    def write_decision(*, enabled=True):
+        path.write_text(json.dumps({"decisionModel": {
+            "model": "claude-opus-4-5", "provider": "anthropic", "useForSpecialists": enabled,
+        }}), encoding="utf-8")
+
+    write_decision()
+    entered = asyncio.Event()
+    release = Event()
+    event_loop = asyncio.get_running_loop()
+    loop_thread = get_ident()
+    reads = []
+
+    def load():
+        reads.append(get_ident())
+        if len(reads) == 1:
+            event_loop.call_soon_threadsafe(entered.set)
+            assert release.wait(5), "heartbeat did not run while the config loader waited"
+        return config
+
+    monkeypatch.setattr("raven.providers.factory.make_provider", lambda cfg: SimpleNamespace(
+        api_key=cfg.providers.anthropic.api_key,
+    ))
+    loop = AgentLoop(provider=_Provider(), workspace=tmp_path, model="fake/default")
+    loop._live_config = LiveConfig(path)
+    loop._provider_pool = ProviderPool(load)
+    spawn = loop.tools.get("spawn")
+    seen = []
+
+    def render():
+        assert any(schema["function"]["name"] == "spawn" for schema in loop.tools.get_definitions())
+        binding = spawn._active_decision_binding()
+        description = spawn.to_schema()["function"]["description"]
+        assert ("Specialist auto-routing is on" in description) is (binding is not None)
+        seen.append(binding)
+
+    async def resolve_playbook(*args):
+        render()
+        return HarnessResolution()
+
+    async def run_body(*args, **kwargs):
+        render()
+        render()
+
+    monkeypatch.setattr(loop, "_resolve_playbook_turn", resolve_playbook)
+    monkeypatch.setattr(loop, "_run_turn", run_body)
+    request = _req("delegate work", conversation="web:abc")
+
+    async def heartbeat():
+        await asyncio.wait_for(entered.wait(), 5)
+        assert not turn.done()
+        release.set()
+
+    turn = asyncio.create_task(loop.run_turn(request, None, None))
+    await asyncio.gather(turn, heartbeat())
+    first = seen[0]
+    assert seen == [first] * 3 and first.provider.api_key == "first-key"
+    assert len(reads) == 1 and reads[0] != loop_thread
+
+    config.providers.anthropic.api_key = "rotated-key"
+    seen.clear()
+    await loop.run_turn(request, None, None)
+    second = seen[0]
+    assert seen == [second] * 3 and second.provider.api_key == "rotated-key"
+    assert second.provider is not first.provider
+    assert len(reads) == 2 and all(thread != loop_thread for thread in reads)
+
+    write_decision(enabled=False)
+    seen.clear()
+    await loop.run_turn(request, None, None)
+    assert seen == [None] * 3
+    assert len(reads) == 2
+
+    write_decision()
+    assert spawn._active_decision_binding().provider is second.provider
+    assert reads[-1] == loop_thread
+
+
+def test_turn_scope_omitting_specialist_binding_keeps_fallback(tmp_path):
+    from types import SimpleNamespace
+
+    from raven.config.live import LiveConfig
+
+    path = tmp_path / "config.json"
+    path.write_text(json.dumps({"decisionModel": {"model": "fast", "provider": "anthropic", "useForSpecialists": True}}))
+    expected = SimpleNamespace(model="fast")
+    pool = SimpleNamespace(bind_pin=lambda model, provider: expected)
+    loop = SimpleNamespace(
+        _live_config=LiveConfig(path),
+        _default_max_iterations=40,
+        _provider_pool=pool,
+    )
+    loop._resolve_specialist_decision_binding = AgentLoop._resolve_specialist_decision_binding.__get__(loop, AgentLoop)
+    loop._specialist_decision_binding = AgentLoop._specialist_decision_binding.__get__(loop, AgentLoop)
+
+    with AgentLoop._turn_scope(loop):
+        assert loop._specialist_decision_binding() is expected
+
+    with AgentLoop._turn_scope(loop, specialist_decision_binding=None):
+        assert loop._specialist_decision_binding() is None
 
 
 async def test_the_turn_message_reaches_the_tool_so_its_listing_can_be_ranked(tmp_path):
