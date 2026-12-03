@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 from pathlib import Path
+from threading import Event
 from types import SimpleNamespace
 
 import pytest
@@ -351,12 +352,59 @@ async def test_router_on_plain_turn_no_scent_no_decision_single_block(tmp_path) 
 
 
 @pytest.mark.asyncio
+async def test_slow_path_resolution_does_not_block_turn_heartbeat(tmp_path, monkeypatch) -> None:
+    resolving = Event()
+    heartbeat = Event()
+    heartbeat_during_resolve: list[bool] = []
+    resolve = Path.resolve
+
+    def slow_resolve(path: Path, *, strict: bool = False) -> Path:
+        if path.name == "heartbeat.py":
+            resolving.set()
+            heartbeat_during_resolve.append(heartbeat.wait(timeout=2))
+        return resolve(path, strict=strict)
+
+    async def tick() -> None:
+        while not resolving.is_set():
+            await asyncio.sleep(0.001)
+        for _ in range(3):
+            await asyncio.sleep(0)
+        heartbeat.set()
+
+    monkeypatch.setattr(Path, "resolve", slow_resolve)
+    ticker = asyncio.create_task(tick())
+    try:
+        msgs, _, _ = await _assembled(
+            tmp_path, turn_router=True, msg="please run postgres migration on /src/heartbeat.py"
+        )
+    finally:
+        ticker.cancel()
+        await asyncio.gather(ticker, return_exceptions=True)
+
+    assert heartbeat_during_resolve == [True]
+    assert _text(msgs).count("<raven-skill-context") == 1
+
+
+def test_route_accepts_absolute_workspace_paths_and_rejects_escaping_paths(tmp_path: Path) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    router = SkillRouter(build_session_snapshot([_meta("py-rules", paths=("src/**/*.py",))], session_key="s"))
+    inside = workspace / "src" / "inside.py"
+    outside = workspace / ".." / "workspace-sibling" / "src" / "outside.py"
+
+    plan = router.route("review changes", workspace=workspace, explicit_paths=(str(inside), str(outside)))
+    assert plan.extracted_paths == ("src/inside.py",)
+    assert [hit.matched_paths for hit in plan.auto_loaded] == [("src/inside.py",)]
+    assert router.route("review changes", workspace=workspace, explicit_paths=(str(outside),)).empty
+
+
+@pytest.mark.asyncio
 async def test_retry_on_same_message_list_replaces_block(tmp_path) -> None:
     from raven.agent.loop.organ_glue import OrganGlueMixin
 
     msgs, _, loop = await _assembled(tmp_path, turn_router=True, msg="please run postgres migration")
     assert _text(msgs).count("<raven-skill-context") == 1
-    loop._apply_turn_skill_routing("k", "please run postgres migration", msgs)
+    await loop._apply_turn_skill_routing("k", "please run postgres migration", msgs)
     assert _text(msgs).count("<raven-skill-context") == 1
     assert OrganGlueMixin is not None
 
