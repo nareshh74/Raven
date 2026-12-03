@@ -80,3 +80,7 @@
    negative margin cancels its own height and the column's 12px gap, so nothing
    moves when the window reaches that end of the conversation and the edge goes. */
 .transcript-edge { height: 1px; margin-bottom: -13px; }
+
+.transcript-earlier { display: block; margin: 8px auto; padding: 6px 12px; border: 1px solid var(--line, currentColor); border-radius: 6px; background: none; color: inherit; font: inherit; cursor: pointer; }
+.transcript-earlier:disabled { opacity: 0.6; cursor: default; }
+.transcript-earlier:focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }

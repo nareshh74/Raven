@@ -16,7 +16,7 @@
    row back rather than writing the feature again. */
 import { code as langCode, t } from '../../../i18n/t'
 import * as look from '../../../state/look'
-import { Seg, Switch } from '../Fields'
+import { Seg, Stepper, Switch } from '../Fields'
 import * as store from '../store'
 
 import type { JSX, ReactNode } from 'react'
@@ -75,6 +75,9 @@ export function General(): JSX.Element {
   const s = store.get()
   const raw = s.snap ? s.snap.raw : {}
   const preventSleep = preventSleepOn(raw)
+  const cache = raw.sessions as { warmRecent?: number; resumeTail?: number } | undefined
+  const warm = cache?.warmRecent ?? 10
+  const tailN = cache?.resumeTail ?? 50
   return (
     <div className="settings-genlist">
       <Setting title={t('gui.settings.general.language')} sub={t('gui.settings.general.language_sub')}>
@@ -90,6 +93,12 @@ export function General(): JSX.Element {
           label={t('gui.settings.general.prevent_sleep')}
           onChange={(on) => { void store.write('runtime.preventSleep', on, { remount: false }) }}
         />
+      </Setting>
+      <Setting title={t('gui.settings.general.warm_recent')} sub={t('gui.settings.general.warm_recent_sub')}>
+        <Stepper value={warm} onBump={(d) => { void store.write('sessions.warmRecent', Math.min(200, Math.max(0, warm + d)), { remount: false }) }} />
+      </Setting>
+      <Setting title={t('gui.settings.general.resume_tail')} sub={t('gui.settings.general.resume_tail_sub')}>
+        <Stepper value={tailN} onBump={(d) => { void store.write('sessions.resumeTail', Math.min(5000, Math.max(0, tailN + 10 * d)), { remount: false }) }} />
       </Setting>
       <Setting title={t('gui.settings.general.theme')} sub={t('gui.settings.general.theme_sub')} below>
         <div className="settings-themes" role="radiogroup" aria-label={t('gui.settings.general.theme')}>

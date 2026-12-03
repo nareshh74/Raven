@@ -19,6 +19,8 @@ import * as lang from '../../state/lang'
 import * as lightbox from '../../state/lightbox'
 import { open as openChip } from '../../state/proseChips'
 import * as reveal from '../../state/reveal'
+import { current as currentSession } from '../../lib/session'
+import { loadEarlier, snapshot as earlierSnapshot, subscribe as earlierSubscribe } from '../../state/session/earlier'
 import { ds, sources } from '../../state/sources'
 import * as dag from '../dag/graph'
 import { getVersion as deliveriesVersion, humanSize, subscribe as deliveriesSubscribe } from '../workspace/deliveries'
@@ -2016,8 +2018,14 @@ export function StageView({ lane }: { lane: Lane }): ReactElement {
   }, [lane])
   const start = startIndex(lane.segs, from)
   const end = endIndex(lane.segs, lane.winTo)
+  const earlier = useSyncExternalStore(earlierSubscribe, earlierSnapshot)
   return (
     <>
+      {lane.main && earlier.has && earlier.id === currentSession() && start === 0 ? (
+        <button type="button" className="transcript-earlier" disabled={earlier.busy} onClick={() => { void loadEarlier() }}>
+          {t('gui.transcript.load_earlier')}
+        </button>
+      ) : null}
       {start > 0 ? <WindowEdge lane={lane} side="top" at={from} anchor={anchor} /> : null}
       {stageRows(lane, start, end)}
       {end < lane.segs.length ? <WindowEdge lane={lane} side="bottom" at={lane.winTo} anchor={anchor} /> : null}

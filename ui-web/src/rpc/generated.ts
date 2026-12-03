@@ -3273,14 +3273,34 @@ export interface SessionResumeParams {
    */
   session_id?: string;
   cols?: number;
+  /**
+   * Load earlier: serve the page of rows that ends just before this row index.
+   */
+  before?: number;
+  /**
+   * Page size for ``before``; defaults to the resume tail.
+   */
+  limit?: number;
 }
 export interface SessionResumeResult {
   session_id: string;
   info: SessionInitInfo;
   /**
-   * Every stored message, not a sliced history: N stored is N on the wire.
+   * The last ``sessions.resume_tail`` stored messages (all of them when that is 0), or the page asked for with ``before``.
    */
   messages: TranscriptMessage[];
+  /**
+   * Stored rows in the whole transcript; absent when all are served.
+   */
+  total_messages?: number;
+  /**
+   * Row index of ``messages[0]`` in the stored transcript.
+   */
+  oldest_index?: number;
+  /**
+   * True when rows older than ``messages[0]`` exist.
+   */
+  has_more?: boolean;
 }
 export interface SessionDeleteParams {
   /**

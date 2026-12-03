@@ -190,6 +190,24 @@
           "schema": {
             "type": "integer"
           }
+        },
+        {
+          "name": "before",
+          "required": false,
+          "schema": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Load earlier: serve the page of rows that ends just before this row index."
+          }
+        },
+        {
+          "name": "limit",
+          "required": false,
+          "schema": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "Page size for ``before``; defaults to the resume tail."
+          }
         }
       ],
       "result": {
@@ -204,11 +222,23 @@
               "$ref": "#/components/schemas/SessionInitInfo"
             },
             "messages": {
-              "description": "Every stored message, not a sliced history: N stored is N on the wire.",
+              "description": "The last ``sessions.resume_tail`` stored messages (all of them when that is 0), or the page asked for with ``before``.",
               "items": {
                 "$ref": "#/components/schemas/TranscriptMessage"
               },
               "type": "array"
+            },
+            "total_messages": {
+              "description": "Stored rows in the whole transcript; absent when all are served.",
+              "type": "integer"
+            },
+            "oldest_index": {
+              "description": "Row index of ``messages[0]`` in the stored transcript.",
+              "type": "integer"
+            },
+            "has_more": {
+              "description": "True when rows older than ``messages[0]`` exist.",
+              "type": "boolean"
             }
           },
           "required": [

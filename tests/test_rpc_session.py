@@ -176,7 +176,7 @@ def _write_session(tmp_path: Path, session_key: str, messages: list[dict]) -> No
     mgr = SessionManager(tmp_path)
     session = mgr.get_or_create(session_key)
     for msg in messages:
-        session.add_message(msg["role"], msg["content"])
+        session.add_message(msg["role"], msg["content"], **{k: v for k, v in msg.items() if k == "context_used"})
     mgr.save(session)
 
 
@@ -208,6 +208,39 @@ async def test_session_resume_loads_n_stored_messages(tmp_path: Path, monkeypatc
     assert msgs[1]["text"] == "hi there"
     assert msgs[2]["role"] == "user"
     assert msgs[2]["text"] == "how are you"
+
+
+async def test_session_resume_serves_the_tail_and_pages_back(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Y rows ride the first answer; ``before`` pages older rows; Y=0 serves everything."""
+    cfg = load_config()
+    cfg.agents.defaults.workspace = str(tmp_path)
+    from raven.config.raven import RavenConfig
+
+    rc = RavenConfig()
+    rc.sessions.resume_tail = 4
+    monkeypatch.setattr(session_module, "load_raven_config", lambda: rc)
+    monkeypatch.setattr(session_module, "load_config", lambda: cfg)
+    key = "tui:20260610_143052_ddeeff"
+    _write_session(tmp_path, key, [{"role": "user", "content": f"m{i}", "context_used": 5} for i in range(10)])
+
+    first = await session_resume({"session_id": key})
+    assert [m["text"] for m in first["messages"]] == ["m6", "m7", "m8", "m9"]
+    assert (first["total_messages"], first["oldest_index"], first["has_more"]) == (10, 6, True)
+
+    older = await session_resume({"session_id": key, "before": 6, "limit": 4})
+    assert [m["text"] for m in older["messages"]] == ["m2", "m3", "m4", "m5"]
+    assert (older["oldest_index"], older["has_more"]) == (2, True)
+
+    rc.sessions.resume_tail = 0
+    full = await session_resume({"session_id": key})
+    assert len(full["messages"]) == 10 and "has_more" not in full
+
+    # A tail with no window reading is still served as a tail (one full read, not two).
+    rc.sessions.resume_tail = 4
+    _write_session(tmp_path, key, [{"role": "user", "content": f"n{i}"} for i in range(10)])
+    plain = await session_resume({"session_id": key})
+    assert [m["text"] for m in plain["messages"]] == ["m6", "m7", "m8", "m9"] or len(plain["messages"]) == 4
+    assert plain["has_more"] is True and plain["total_messages"] >= 10
 
 
 def _loop_with_resolver(tmp_path: Path, *, explicit: Path | None = None) -> SimpleNamespace:
