@@ -8701,6 +8701,26 @@
       "en": "Keep system and screen awake",
       "zh": "任务运行时保持系统和屏幕唤醒"
     },
+    "gui.settings.general.warm_recent": {
+      "en": "Recent conversations kept warm",
+      "zh": "保持预热的最近会话数"
+    },
+    "gui.settings.general.warm_recent_sub": {
+      "en": "Idle conversations whose last messages stay cached so they open fast. Running ones are always kept.",
+      "zh": "保持缓存最近消息的空闲会话数量，便于快速打开。运行中的会话始终保留。"
+    },
+    "gui.settings.general.resume_tail": {
+      "en": "Messages loaded on open",
+      "zh": "打开时加载的消息数"
+    },
+    "gui.settings.general.resume_tail_sub": {
+      "en": "Last messages loaded when a conversation opens; older ones load on request. 0 loads everything.",
+      "zh": "打开会话时加载的最近消息数，更早的消息按需加载。0 表示全部加载。"
+    },
+    "gui.transcript.load_earlier": {
+      "en": "Load earlier messages",
+      "zh": "加载更早的消息"
+    },
     "gui.settings.general.prevent_sleep_sub": {
       "en": "Prevent system and display sleep while Raven has at least one active task.",
       "zh": "当 Raven 有至少一个运行中的任务时，防止系统和屏幕进入休眠。"

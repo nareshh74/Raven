@@ -2067,6 +2067,10 @@ class SessionCreateResult(_Strict):
 class SessionResumeParams(_Strict):
     session_id: str | None = Field(default=None, description="An unknown key falls back to a freshly minted one.")
     cols: int | None = None
+    before: int | None = Field(
+        default=None, ge=0, description="Load earlier: serve the page of rows that ends just before this row index."
+    )
+    limit: int | None = Field(default=None, ge=1, description="Page size for ``before``; defaults to the resume tail.")
 
 
 class SessionResumeResult(_Strict):
@@ -2074,8 +2078,11 @@ class SessionResumeResult(_Strict):
     info: "SessionInitInfo"
     messages: list["TranscriptMessage"] = Field(
         ...,
-        description="Every stored message, not a sliced history: N stored is N on the wire.",
+        description="The last ``sessions.resume_tail`` stored messages (all of them when that is 0), or the page asked for with ``before``.",
     )
+    total_messages: int | None = Field(default=None, description="Stored rows in the whole transcript; absent when all are served.")
+    oldest_index: int | None = Field(default=None, description="Row index of ``messages[0]`` in the stored transcript.")
+    has_more: bool | None = Field(default=None, description="True when rows older than ``messages[0]`` exist.")
 
 
 class SessionDeleteParams(_Strict):

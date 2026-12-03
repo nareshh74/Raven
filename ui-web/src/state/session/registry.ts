@@ -42,6 +42,7 @@ import { noteRow, pitch, readOnly, unpitch } from './conversation'
 import { applyUsage } from './ctxReport'
 import { dropAll as dropHeldHosts } from './hosts'
 import { park, resume as resumeInPlace } from './residency'
+import { note as noteEarlier } from './earlier'
 import { refreshDag, resume as resumeConversation } from './resume'
 import { open as sessionOpen, replace as sessionReplace, rows as sessionRows, sess } from './rows'
 import { drain, SessionRuntime, reset as resetTurnState } from './runtime'
@@ -224,6 +225,7 @@ export async function refreshList(): Promise<void> {
 /* ---- the switch -------------------------------------------------------- */
 
 function resetView(rt: SessionRuntime): void {
+  noteEarlier('', 0, false)
   turn.dispatch({ type: 'idle' }); queueClear()
   stopStream()
   /* The turn state belongs to the conversation, so one that kept a turn while
@@ -432,6 +434,7 @@ export async function switchTo(s: SessRow, turnOver = false): Promise<void> {
     const dagRuns = (r.messages || [])
       .map((m) => (m && m.dag_run_id) || '')
       .filter((id): id is string => !!id)
+    noteEarlier(s.id, (r.messages || []).length, !!r.has_more)
     if (r.messages && r.messages.length) {
       renderHistory(r.messages)
       /* Rebuild what the panel can from the replay. Stored messages keep the
