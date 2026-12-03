@@ -80,6 +80,46 @@ def _live_exec_extra_deny() -> list[str] | None:
     return exec_extra_deny_patterns(_LIVE_CONFIG)
 
 
+_SOFT_DEADLINE_GRACE_S = 45.0
+_SOFT_DEADLINE_RATIO = 0.85
+_PARTIAL_PROGRESS_MAX_CHARS = 500
+
+
+def _soft_deadline_delay(limit: float) -> float | None:
+    if not (math.isfinite(limit) and limit > 0):
+        return None
+    soft_at = max(limit - _SOFT_DEADLINE_GRACE_S, limit * _SOFT_DEADLINE_RATIO)
+    return soft_at if 0 < soft_at < limit else None
+
+
+def _summarize_partial_progress(messages: Sequence[Mapping[str, Any]] | None) -> str:
+    if not messages:
+        return ""
+    last_assistant = ""
+    tool_names: list[str] = []
+    for row in messages:
+        role = row.get("role")
+        if role == "assistant":
+            content = row.get("content")
+            if isinstance(content, str) and content.strip():
+                last_assistant = content.strip()
+            for tc in row.get("tool_calls") or ():
+                fn = tc.get("function") if isinstance(tc, Mapping) else None
+                name = fn.get("name") if isinstance(fn, Mapping) else None
+                if isinstance(name, str) and name:
+                    tool_names.append(name)
+    parts: list[str] = []
+    if tool_names:
+        tail_tools = ", ".join(tool_names[-5:])
+        parts.append(f"tools={len(tool_names)} (last: {tail_tools})")
+    if last_assistant:
+        snippet = " ".join(last_assistant.split())
+        if len(snippet) > _PARTIAL_PROGRESS_MAX_CHARS:
+            snippet = snippet[: _PARTIAL_PROGRESS_MAX_CHARS - 3].rstrip() + "..."
+        parts.append(f"last_assistant={snippet}")
+    return "; ".join(parts)
+
+
 def _append_participant_note(messages: list[dict[str, Any]], note: str) -> None:
     """One round's generated advice, written where a tool result is not.
 
@@ -390,9 +430,9 @@ class RavenLoopBackend:
         # of life; the acp and cli lanes stamp when the prompt reaches the agent.
         activity.note_alive(run)
         control = run.control if run is not None else None
-        report = TurnReport(run.uid) if control is not None and run is not None else None
         run_session = session_key or task_id
-        execution_id = report.execution_id if report else uuid4().hex
+        execution_id = run.uid if run is not None else uuid4().hex
+        report = TurnReport(execution_id)
         started = time.monotonic()
         logger.info("Subagent [{}] started", task_id)
 
@@ -402,7 +442,7 @@ class RavenLoopBackend:
             except TimeoutError:
                 logger.error("Subagent {} could not stop all its background commands", task_id)
 
-        if control is not None and report is not None:
+        if control is not None:
 
             async def request_report() -> str:
                 report.requested.set()
@@ -420,6 +460,10 @@ class RavenLoopBackend:
             ):
                 limit = charter_mod.narrowed_timeout(self.timeout)
                 deadline = asyncio.timeout(limit)
+                soft_delay = _soft_deadline_delay(limit)
+                soft_handle: asyncio.TimerHandle | None = None
+                if soft_delay is not None:
+                    soft_handle = asyncio.get_running_loop().call_later(soft_delay, report.requested.set)
                 try:
                     async with deadline:
                         result = await self._run(
@@ -452,7 +496,14 @@ class RavenLoopBackend:
                     )
                     await reap()
                     cap_timed_out = True
-                    raise TimeoutError(f"Subagent {task_id} timed out after {limit}s") from exc
+                    summary = _summarize_partial_progress(run.transcript if run is not None else None)
+                    msg = f"Subagent {task_id} timed out after {limit}s"
+                    if summary:
+                        msg = f"{msg} ({summary})"
+                    raise TimeoutError(msg) from exc
+                finally:
+                    if soft_handle is not None:
+                        soft_handle.cancel()
                 logger.info("Subagent [{}] completed after {:.3f}s", task_id, time.monotonic() - started)
                 return result
         except asyncio.CancelledError:
