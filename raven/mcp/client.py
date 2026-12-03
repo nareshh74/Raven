@@ -2,6 +2,7 @@
 
 import asyncio
 import os
+import re
 import sys
 import time
 from collections.abc import Container
@@ -22,6 +23,14 @@ from raven.utils import mirrors
 
 if TYPE_CHECKING:
     from raven.sandbox import SandboxExecutor
+
+_ENV_REF = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
+
+
+def _expand_env(env: dict[str, str] | None) -> dict[str, str]:
+    """Expand ${VAR} in server env values from the host environment; unset names stay literal."""
+    return {k: _ENV_REF.sub(lambda m: os.environ.get(m.group(1), m.group(0)), v) for k, v in (env or {}).items()}
+
 
 _NOT_NARROWED = (
     "Error: the MCP tool was not run: its sandbox has not loaded a network change that allows less than before. "
@@ -313,22 +322,25 @@ async def open_mcp_transport(
             # market/vetting.py).
             sandboxed = executor is not None and executor.supports_process_spawning
             host_sourced = _host_sourced(cfg)
+            # Only the host's own env may name host variables; a carried config
+            # stays literal (Agent Plugins spec 9.2) so it cannot read host secrets.
+            env = _expand_env(cfg.env) if host_sourced else dict(cfg.env or {})
             probe_cwd = _configured_cwd(cfg) if host_sourced else None
             command, *args = await mirrors.package_launch_async(
                 [cfg.command, *cfg.args],
-                {**os.environ, **(cfg.env or {})},
+                {**os.environ, **env},
                 probe_cwd,
                 local=not sandboxed,
                 project=host_sourced,
             )
             cwd = _configured_cwd(cfg)
             if executor is not None and executor.supports_process_spawning:
-                read, write = await executor.start_process(command, args, env=cfg.env or None, cwd=cwd)
+                read, write = await executor.start_process(command, args, env=env or None, cwd=cwd)
             else:
                 params = StdioServerParameters(
                     command=command,
                     args=args,
-                    env=cfg.env or None,
+                    env=env or None,
                     cwd=cwd,
                 )
                 read, write = await stack.enter_async_context(stdio_client(params, errlog=_child_stderr()))
