@@ -215,16 +215,7 @@ def _routes_payload(cfg: Any, config: Any, raw: dict | None = None) -> list[dict
     return out
 
 
-async def _rows(*, probe: bool = True) -> list[dict]:
-    """Every row the overlay shows: configured entries first, then presets that
-    have no configured entry of their own.
-
-    ``probe`` False skips the network availability check entirely: every result
-    reports ``probe_status="unknown"``, which is enough to still resolve `group`
-    correctly (an openai entry is grouped by its api key, not the probe; a cli
-    entry without a "ready" probe is uninstalled) without the up-to-10s-per-entry
-    round trip a mutation's follow-up list call has no reason to pay for.
-    """
+def _prepare_rows_sync() -> tuple[list[tuple[Any, str]], dict[str, Any], Any, Any, dict[str, Any]]:
     try:
         configured_raw = get_agents(config_path=get_config_path())
     except ValidationError as exc:
@@ -332,31 +323,17 @@ async def _rows(*, probe: bool = True) -> list[dict]:
     entries += [(c, "preset") for c in preset_cfgs]
 
     verdicts = TestStateStore().load(entries)
-    # Built-in rows are excluded from the probe: there is no command to launch and
-    # no endpoint to reach, so probing one would spend its per-entry budget to
-    # learn nothing. They report ``unknown`` and are grouped by kind instead.
-    probeable = [(cfg, source) for cfg, source in entries if source != "builtin"]
-    if probe and probeable:
-        probed = dict(
-            zip(
-                [(cfg.name, source) for cfg, source in probeable],
-                await probe_all(probeable, verdicts=verdicts),
-                strict=True,
-            )
-        )
-        results = [
-            probed.get(
-                (cfg.name, source),
-                ProbeResult(cfg.name, source, cfg.kind, "unknown", "", "", 0, verdicts.get(f"{source}:{cfg.name}")),
-            )
-            for cfg, source in entries
-        ]
-    else:
-        results = [
-            ProbeResult(cfg.name, source, cfg.kind, "unknown", "", "", 0, verdicts.get(f"{source}:{cfg.name}"))
-            for cfg, source in entries
-        ]
+    return entries, verdicts, host, host_raw, unready
 
+
+def _build_rows_sync(
+    entries: list[tuple[Any, str]],
+    results: list[ProbeResult],
+    host: Any,
+    host_raw: Any,
+    unready: dict[str, Any],
+    running_names: set[str],
+) -> list[dict]:
     rows: list[dict] = []
     for (cfg, source), result in zip(entries, results, strict=True):
         # The probe launches nothing: it checks the command's first token, which
@@ -379,7 +356,6 @@ async def _rows(*, probe: bool = True) -> list[dict]:
             elif result.status == "missing":
                 result = replace(result, status="attention")
         last = result.last_test
-        task = _RUNNING.get(cfg.name)
         # One store read per acp row, handed to `agent_meta` so it is not read
         # twice. Not cached across rows or listings: a cache is what keeps
         # serving a stale verdict after a verify has already fixed it.
@@ -440,7 +416,7 @@ async def _rows(*, probe: bool = True) -> list[dict]:
                 "last_test_detail": None if last is None else last.detail,
                 "last_test_remedy": None if last is None or last.remedy is None else last.remedy.to_wire(),
                 "last_test_at_ms": None if last is None else last.tested_at_ms,
-                "test_running": task is not None and not task.done(),
+                "test_running": cfg.name in running_names,
                 "model": getattr(cfg, "model", None),
                 "model_choices": [{"value": c.value, "name": c.name, "group": c.group} for c in meta.model_choices],
                 "effort": getattr(cfg, "effort", None),
@@ -453,6 +429,46 @@ async def _rows(*, probe: bool = True) -> list[dict]:
             }
         )
     return rows
+
+
+async def _rows(*, probe: bool = True) -> list[dict]:
+    """Every row the overlay shows: configured entries first, then presets that
+    have no configured entry of their own.
+
+    ``probe`` False skips the network availability check entirely: every result
+    reports ``probe_status="unknown"``, which is enough to still resolve `group`
+    correctly (an openai entry is grouped by its api key, not the probe; a cli
+    entry without a "ready" probe is uninstalled) without the up-to-10s-per-entry
+    round trip a mutation's follow-up list call has no reason to pay for.
+    """
+    entries, verdicts, host, host_raw, unready = await asyncio.to_thread(_prepare_rows_sync)
+    # Built-in rows are excluded from the probe: there is no command to launch and
+    # no endpoint to reach, so probing one would spend its per-entry budget to
+    # learn nothing. They report ``unknown`` and are grouped by kind instead.
+    probeable = [(cfg, source) for cfg, source in entries if source != "builtin"]
+    if probe and probeable:
+        probed = dict(
+            zip(
+                [(cfg.name, source) for cfg, source in probeable],
+                await probe_all(probeable, verdicts=verdicts),
+                strict=True,
+            )
+        )
+        results = [
+            probed.get(
+                (cfg.name, source),
+                ProbeResult(cfg.name, source, cfg.kind, "unknown", "", "", 0, verdicts.get(f"{source}:{cfg.name}")),
+            )
+            for cfg, source in entries
+        ]
+    else:
+        results = [
+            ProbeResult(cfg.name, source, cfg.kind, "unknown", "", "", 0, verdicts.get(f"{source}:{cfg.name}"))
+            for cfg, source in entries
+        ]
+
+    running_names = {name for name, task in _RUNNING.items() if task is not None and not task.done()}
+    return await asyncio.to_thread(_build_rows_sync, entries, results, host, host_raw, unready, running_names)
 
 
 async def subagents_list(params: dict) -> dict:

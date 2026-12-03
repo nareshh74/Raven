@@ -79,8 +79,37 @@ export function mkToolRow(tool: ExtToolRow): ToolRow {
   return o
 }
 
-export async function loadExt(): Promise<void> {
-  const [ext, cfg] = await Promise.all([gateway().call('ext.list', {}), gateway().call('settings.get', {})])
+/* One settings.get for every overlapping caller (boot, settings store, this file). */
+let settingsGetShared: ReturnType<typeof fetchSettings> | null = null
+let bootShareUntil = 0
+let settingsInFlight = false
+const fetchSettings = () => gateway().call('settings.get', {})
+/* Boot asks from three places, some after the first answer landed. It arms this
+   window once; every read inside it shares the first. Unarmed (every edit, every
+   manual refresh) a read only joins one still in flight, so it is never stale. */
+export function armBootSettingsShare(ms = 3000): void {
+  /* Re-arming extends the window and keeps a read already made in it. */
+  if (Date.now() >= bootShareUntil) settingsGetShared = null
+  bootShareUntil = Date.now() + ms
+}
+export function settingsGet(): ReturnType<typeof fetchSettings> {
+  if (settingsGetShared && (settingsInFlight || Date.now() < bootShareUntil)) return settingsGetShared
+  const p = fetchSettings()
+  settingsGetShared = p
+  settingsInFlight = true
+  const done = (): void => { if (settingsGetShared === p) settingsInFlight = false }
+  void p.then(done, () => { done(); if (settingsGetShared === p) settingsGetShared = null })
+  return p
+}
+export function _resetSettingsGetForTests(): void { settingsGetShared = null; bootShareUntil = 0; settingsInFlight = false }
+/* Concurrent callers (the boot warm and the settings warm) share one read. */
+let extInflight: Promise<void> | null = null
+export function loadExt(): Promise<void> {
+  if (!extInflight) extInflight = loadExtOnce().finally(() => { extInflight = null })
+  return extInflight
+}
+async function loadExtOnce(): Promise<void> {
+  const [ext, cfg] = await Promise.all([gateway().call('ext.list', {}), settingsGet()])
   const raw = (cfg.settings || {}) as { tools?: { disabledTools?: string[] } }
   disabledToolsLive = (raw.tools && raw.tools.disabledTools) || []
   toolsLive = ext.tools.filter((tool) => !tool.mcp_server).map(mkToolRow)

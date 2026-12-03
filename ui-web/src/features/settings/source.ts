@@ -20,7 +20,7 @@ import { setFromConfig as setPermMode } from '../../state/perm'
 import { generation } from '../../state/session/generation'
 import { staging } from '../../state/session/staging'
 import { show as toast } from '../../state/toast'
-import { extMcpRows, extSkillRows, extTools, loadExt } from '../installed/source'
+import { extMcpRows, extSkillRows, extTools, loadExt, settingsGet } from '../installed/source'
 import {
   defaultModel,
   defaultProvider,
@@ -142,8 +142,14 @@ export const savePermMode = (mode: string, sid: string): Promise<boolean> =>
   gateway().call('config.set', { key: 'permissions.mode', value: mode, scope: 'session', session_id: sid })
     .then((r) => !!r.applied)
 
-export async function loadSettings(): Promise<void> {
-  const r = await gateway().call('settings.get', {})
+/* Concurrent callers share one settings.get. */
+let settingsInflight: Promise<void> | null = null
+export function loadSettings(): Promise<void> {
+  if (!settingsInflight) settingsInflight = loadSettingsOnce().finally(() => { settingsInflight = null })
+  return settingsInflight
+}
+async function loadSettingsOnce(): Promise<void> {
+  const r = await settingsGet()
   decisionModel = r.decisionModel ?? {}
   RAW = (r.settings || {}) as Record<string, unknown>
   configPathLive = r.config_path || configPathLive
@@ -175,9 +181,13 @@ export async function loadSettings(): Promise<void> {
    configured vendor -- seconds on a home with several of them -- and no
    settings key changes what it answers. Paying it on every write is what made
    a tools switch sit busy for two seconds while the model list was fetched. */
+export async function loadDefaultProvidersSafe(): Promise<void> {
+  try { await loadDefaultProviders() } catch { /* model options unavailable: keep the rows already shown */ }
+}
+
 export async function loadSettingsWithProviders(): Promise<void> {
   await loadSettings()
-  try { await loadDefaultProviders() } catch { /* model options unavailable: keep the rows already shown */ }
+  await loadDefaultProvidersSafe()
 }
 
 export const settingsSnapshot = (): SettingsSnapshot => ({

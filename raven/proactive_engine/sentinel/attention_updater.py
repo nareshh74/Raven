@@ -23,6 +23,8 @@ the others.
 
 from __future__ import annotations
 
+import asyncio
+import inspect
 from contextlib import contextmanager
 from datetime import datetime
 from typing import TYPE_CHECKING, Callable, Iterator, Sequence
@@ -72,7 +74,11 @@ class AttentionUpdater:
                 )
                 continue
             try:
-                body = await p.compute_body(now)
+                if inspect.iscoroutinefunction(p.compute_body):
+                    body = await p.compute_body(now)
+                else:
+                    result = await asyncio.to_thread(p.compute_body, now)
+                    body = await result if inspect.isawaitable(result) else result
             except Exception as exc:  # noqa: BLE001
                 logger.warning(
                     "AttentionProducer {} compute_body failed: {}",
@@ -82,7 +88,7 @@ class AttentionUpdater:
                 continue
             bodies[header] = body
         # Phase 2: splice (under lock).
-        return self._splice_and_write(bodies)
+        return await asyncio.to_thread(self._splice_and_write, bodies)
 
     def _splice_and_write(self, bodies: dict[str, str]) -> dict[str, bool]:
         if not bodies:
