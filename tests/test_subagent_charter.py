@@ -33,6 +33,7 @@ from raven.agent.subagent.charter_code import (
     run_function,
     run_judge,
 )
+from raven.context_engine.segments.render import RUNTIME_CONTEXT_TAG
 
 OFFERED = ("read_file", "write_file", "web_search", "web_fetch", "exec")
 
@@ -899,7 +900,10 @@ async def test_an_intake_that_replaces_the_task_hands_the_worker_its_text(tmp_pa
             authored_task="Summarise the Q3 revenue table.",
         )
 
-    assert provider.seen[-1][-1] == {"role": "user", "content": "Summarise only the Q4 memo."}
+    message = provider.seen[-1][-1]
+    assert message["role"] == "user"
+    assert message["content"].startswith(f"{RUNTIME_CONTEXT_TAG}\nCurrent Time: ")
+    assert message["content"].partition("\n\n")[2] == "Summarise only the Q4 memo."
 
 
 async def test_an_intake_that_answers_nothing_leaves_the_worker_the_task_it_was_handed(tmp_path) -> None:
@@ -922,7 +926,10 @@ async def test_an_intake_that_answers_nothing_leaves_the_worker_the_task_it_was_
             authored_task="Summarise the Q3 revenue table.",
         )
 
-    assert provider.seen[-1][-1] == {"role": "user", "content": prefixed}
+    message = provider.seen[-1][-1]
+    assert message["role"] == "user"
+    assert message["content"].startswith(f"{RUNTIME_CONTEXT_TAG}\nCurrent Time: ")
+    assert message["content"].partition("\n\n")[2] == prefixed
 
 
 async def test_a_worker_that_carries_no_authored_task_is_asked_what_it_was_handed(tmp_path) -> None:
@@ -1043,7 +1050,9 @@ async def test_an_advise_function_reads_the_task_the_model_wrote(tmp_path) -> No
         )
 
     # The note the advice carried reached the model with the authored task in it.
-    assert provider.seen[-1][-1]["content"] == prefixed + "\n\nquestion: Summarise the Q3 revenue table."
+    content = provider.seen[-1][-1]["content"]
+    assert content.startswith(f"{RUNTIME_CONTEXT_TAG}\nCurrent Time: ")
+    assert content.partition("\n\n")[2] == prefixed + "\n\nquestion: Summarise the Q3 revenue table."
 
 
 async def test_an_advise_after_a_tool_round_reads_the_task_the_model_wrote(tmp_path) -> None:
