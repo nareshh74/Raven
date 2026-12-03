@@ -159,8 +159,8 @@ describe('the page boot order', () => {
   /* The connections hub is warmed at boot, not when its module is opened. All
      three reads are fire-and-forget: nothing on the first screen reads them,
      and the agents one carries no probe. */
-  it('warms the connections hub after releasing the rail, without awaiting it', () => {
-    const at = bootText.indexOf('releaseRail()')
+  it('warms the connections hub after the landing session opens, without awaiting it', () => {
+    const at = bootText.indexOf('else switchToDraft()')
     expect(at).toBeGreaterThan(-1)
     const after = bootText.slice(at)
 
@@ -168,6 +168,23 @@ describe('the page boot order', () => {
     expect(after).toContain('void warmAgents()')
     expect(after).toContain('void machinesStore.load()')
     expect(after).not.toMatch(/await\s+(warmConnections|warmAgents|machinesStore\.load)\(/)
+  })
+
+  /* The gateway answers one request at a time while it is busy, so the heavy reads
+     (full model.options, ext.list, cron.list, machines.list) must not be sent
+     until the landing session has opened -- they used to go out before
+     session.list and delayed session.resume. */
+  it('sends no heavy boot read before the landing session opens', () => {
+    const at = bootText.indexOf('else switchToDraft()')
+    const before = bootText.slice(bootText.indexOf('async function sequence'), at)
+    const after = bootText.slice(at)
+
+    expect(before).not.toMatch(/loadSettingsWithProviders|loadDefaultProvidersSafe|loadExt\(|warmCron\(|machinesStore\.load/)
+    expect(after).toContain('loadDefaultProvidersSafe()')
+    expect(after).toContain('void warmSettings()')
+    /* the first settings draw must not schedule the load itself */
+    expect(moduleText('features/settings/store.ts')).not.toMatch(/setTimeout\(\(\) => \{\s*if \(!get\(\)\.loaded\) void refresh\(\)/)
+    expect(after).toMatch(/loadExt\(\)[\s\S]*warmCron\(\)/)
   })
 
   /* And the queue is written in one place. Two modules could each queue a

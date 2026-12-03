@@ -17,6 +17,7 @@ fall back to their configured list.
 
 from __future__ import annotations
 
+import threading
 from functools import lru_cache
 
 from raven.providers.relay import relayed
@@ -105,7 +106,37 @@ def _litellm_chat_models_by_provider() -> dict[str, tuple[str, ...]]:
     return index
 
 
+_litellm_models_cache: dict[str, tuple[str, ...]] = {}
+_memo_index: object = None
+_memo_lock = threading.Lock()
+
+
 def litellm_models_for(slug: str) -> list[str]:
+    """Per-slug memo of :func:`_litellm_models_for`; ``custom`` has no catalogue rows.
+
+    The memo belongs to one catalogue index: when the index is cleared, rebuilt or
+    replaced (a different object comes back), every memoised answer is dropped
+    with it. Callers get a fresh list, so they cannot edit the memo.
+    """
+    global _memo_index
+    if slug == "custom":
+        return []
+    index = _litellm_chat_models_by_provider()
+    with _memo_lock:
+        if index is not _memo_index:
+            _litellm_models_cache.clear()
+            _memo_index = index
+        hit = _litellm_models_cache.get(slug)
+    if hit is None:
+        hit = tuple(_litellm_models_for(slug))
+        if hit:  # an empty answer may mean the catalogue was not loaded yet
+            with _memo_lock:
+                if index is _memo_index:
+                    _litellm_models_cache[slug] = hit
+    return list(hit)
+
+
+def _litellm_models_for(slug: str) -> list[str]:
     """Chat models LiteLLM knows for this provider, as ids that actually route.
 
     Looked up by every name the provider answers to, not just its own: LiteLLM

@@ -20,13 +20,13 @@ import { warm as warmCron } from '../features/cron/store'
 import * as machinesStore from '../features/extAgents/machines'
 import { warm as warmAgents } from '../features/extAgents/store'
 import { refresh as refreshImportSync } from '../features/importSync/store'
-import { loadExt } from '../features/installed/source'
+import { armBootSettingsShare, loadExt } from '../features/installed/source'
 import { loadSelection, setupState } from '../features/model/source'
 import { open as openOnboard } from '../features/onboard/store'
 import { loadSessions, sessionsSource } from '../features/rail/source'
 import { draw as sessionDraw, hold as holdRail, release as releaseRail } from '../features/rail/store'
-import { loadSettingsWithProviders, pushPermMode } from '../features/settings/source'
-import { redraw as redrawSettings } from '../features/settings/store'
+import { loadDefaultProvidersSafe, loadSettings, pushPermMode } from '../features/settings/source'
+import { redraw as redrawSettings, warm as warmSettings } from '../features/settings/store'
 import { refreshState as refreshTrajectoryState } from '../features/trajectory/store'
 import { hostPlatformSet } from '../lib/platform'
 import { setCurrent as sessionSet } from '../lib/session'
@@ -126,18 +126,6 @@ async function sequence(): Promise<void> {
       .catch(() => {})
     await loadSessions()
     releaseRail()
-    /* The connections hub's three modules, fetched while the reader is still on
-       the first screen: opening it later draws its cards at once and refreshes
-       behind them. The agents read carries no probe -- the page's own open is
-       what re-measures availability -- so this starts no agent process. None is
-       awaited: nothing on this screen reads any of it, and a failed warm is the
-       module's own read to report when the reader goes there. */
-    void warmConnections()
-    void warmAgents()
-    void machinesStore.load()
-    /* Whether the trajectory view is on for this gateway; the poller keeps
-       asking from here on (features/trajectory/poll.ts). */
-    void refreshTrajectoryState()
     /* Home is the new-task screen, never the last session: opening straight
        into someone else's half-finished transcript is a worse first frame than
        an empty composer, and the rail is one click away. A draft writes nothing
@@ -153,6 +141,28 @@ async function sequence(): Promise<void> {
     const back = landing(sessionRows().map((s: SessRow) => s.id))
     if (back) await switchTo(sess(back) as SessRow)
     else switchToDraft()
+    /* The connections hub's three modules, fetched after the landing session
+       opens so they never contend with session.resume on the gateway: opening
+       it later draws its cards at once and refreshes behind them. The agents
+       read carries no probe -- the page's own open is what re-measures
+       availability -- so this starts no agent process. None is awaited:
+       nothing on this screen reads any of it, and a failed warm is the
+       module's own read to report when the reader goes there. */
+    armBootSettingsShare()
+    setTimeout(() => {
+      void warmSettings()
+      void loadDefaultProvidersSafe()
+      Promise.allSettled([loadExt(), warmCron()]).then(() => {
+        const rail = document.querySelector('.rail') as HTMLElement | null
+        if (rail) delete rail.dataset.counts
+      })
+      void warmConnections()
+      void warmAgents()
+      void machinesStore.load()
+      /* Whether the trajectory view is on for this gateway; the poller keeps
+         asking from here on (features/trajectory/poll.ts). */
+      void refreshTrajectoryState()
+    }, 0)
     /* After the conversation is up and the dock with it, so a question waiting
        in another conversation lights the line above the composer. */
     void replayPendingApprovals()
@@ -182,7 +192,9 @@ async function sequence(): Promise<void> {
     /* pushPermMode after the load, same as the settings island's two callers:
        the chip must reflect the server mode on cold boot, not the localStorage
        cache -- the gate enforces the server's answer either way. */
-    loadSettingsWithProviders().then(pushPermMode).catch(() => {})
+    /* Config only: the provider rows (the gateway's heaviest read) come after the
+       landing session opens, with the other warm-ups below. */
+    loadSettings().then(pushPermMode).catch(() => {})
     /* The tier chip's first read. The switch (state/session/registry.ts) reads
        it again for every conversation opened after this, keyed to that
        conversation, but not for the state the page boots into: a page with no
@@ -199,13 +211,8 @@ async function sequence(): Promise<void> {
     /* Refresh the rail badges from real data right away -- until these resolve
        the badges stay suppressed (data-counts="pending") rather than showing
        the demo mock's phantom counts. */
-    Promise.allSettled([
-      loadExt(),
-      warmCron(),
-    ]).then(() => {
-      const rail = document.querySelector('.rail') as HTMLElement | null
-      if (rail) delete rail.dataset.counts
-    })
+    /* Their reads (ext.list, cron.list) start after the landing session opens:
+       see the warm-up block below. */
     watchForUpdates()
     resumeUpgrade()
   } catch (e) {

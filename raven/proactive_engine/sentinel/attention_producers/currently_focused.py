@@ -14,8 +14,11 @@ No LLM call. Cheap enough to run every Sentinel tick.
 
 from __future__ import annotations
 
+import asyncio
 import json
+import os
 from datetime import datetime, timedelta
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 from raven.memory_engine import parse_episode_line
@@ -26,6 +29,9 @@ from raven.proactive_engine.sentinel.attention_producers._base import (
 if TYPE_CHECKING:
     from raven.memory_engine import MemoryStore
     from raven.session.manager import SessionManager
+
+
+_MTIME_SLACK_S = 24 * 3600
 
 
 class CurrentlyFocusedProducer(AttentionProducer):
@@ -54,6 +60,9 @@ class CurrentlyFocusedProducer(AttentionProducer):
         self._top_projects = top_projects
 
     async def compute_body(self, now: datetime) -> str:
+        return await asyncio.to_thread(self._compute_body_sync, now)
+
+    def _compute_body_sync(self, now: datetime) -> str:
         active = self._collect_active_sessions(now)
         topics, projects = self._collect_tag_distribution(now)
         if not active and not topics and not projects:
@@ -87,6 +96,28 @@ class CurrentlyFocusedProducer(AttentionProducer):
 
     # ── Internals ───────────────────────────────────────────────────
 
+    @staticmethod
+    def _iter_session_files(sessions_dir: Path) -> list[Path]:
+        """Yield top-level and per-channel ``*.jsonl`` files, skipping nested
+        subagent transcript directories."""
+        paths: list[Path] = []
+        try:
+            with os.scandir(sessions_dir) as top_entries:
+                for entry in top_entries:
+                    if entry.is_file(follow_symlinks=False) and entry.name.endswith(".jsonl"):
+                        paths.append(Path(entry.path))
+                    elif entry.is_dir(follow_symlinks=False) and entry.name != "subagents":
+                        try:
+                            with os.scandir(entry.path) as sub_entries:
+                                for sub in sub_entries:
+                                    if sub.is_file(follow_symlinks=False) and sub.name.endswith(".jsonl"):
+                                        paths.append(Path(sub.path))
+                        except OSError:
+                            continue
+        except OSError:
+            return []
+        return paths
+
     def _collect_active_sessions(
         self,
         now: datetime,
@@ -94,11 +125,22 @@ class CurrentlyFocusedProducer(AttentionProducer):
         """Return sessions with at least one message in the window,
         sorted by last activity descending."""
         cutoff = now - self._window
+        # A file holding an in-window message was written no earlier than that
+        # message, so an older mtime means nothing in it can count. The day of
+        # slack covers message stamps written in another zone than this host's
+        # (the check below strips tzinfo, so they are not exactly comparable);
+        # shortcut: a file restored with an old mtime is skipped, rare enough to accept.
+        cutoff_ts = cutoff.timestamp() - _MTIME_SLACK_S
         out: list[dict[str, str | int]] = []
         sessions_dir = self._session_manager.sessions_dir
         if not sessions_dir.is_dir():
             return []
-        for path in sessions_dir.rglob("*.jsonl"):
+        for path in self._iter_session_files(sessions_dir):
+            try:
+                if path.stat().st_mtime < cutoff_ts:
+                    continue
+            except OSError:
+                continue
             last_ts: datetime | None = None
             msg_count = 0
             key = self._session_manager.key_from_path(path)

@@ -121,12 +121,53 @@ def _mcp_credential_state(name: str, sc: Any) -> tuple[str, bool]:
     return "none", True
 
 
-async def ext_list(params: dict, *, agent_loop_factory: "AgentLoopFactory | None" = None) -> dict:
+def _live_snapshot(loop: Any) -> dict:
+    """Copy the event-loop-owned state ``ext.list`` reads, so a worker thread never touches it.
+
+    The tool registry, the MCP manager's connections and the pending OAuth
+    entries are all mutated on the event loop with no lock; iterating them from
+    another thread can raise "changed size during iteration". Everything here
+    is in-memory and fast, so it is taken on the loop and handed over as plain
+    data. Only the slow disk reads (config, plugins, skills) move off it.
+    """
+    snap: dict = {"loop": loop, "tools": [], "live": {}, "pending": {}, "registry": None}
+    if loop is None:
+        return snap
+    reg = loop.tools
+    snap["registry"] = reg
+    for name in list(reg.tool_names):
+        ref = reg.origin_of(name)
+        tool = reg.get(name)
+        # Whether a tool is offered is NOT asked here: ``offers_by_name`` re-reads
+        # the off switches (config files, a browser probe) on every call, which
+        # is seconds of blocking for a few hundred tools. The worker asks once.
+        snap["tools"].append((name, ref.server if ref is not None else None, tool))
+    try:
+        snap["live"] = _mcp_live_states(loop)
+    except Exception:
+        logger.exception("ext.list: could not snapshot the mcp manager")
+    try:
+        from raven.mcp.oauth import pending_url
+
+        # A pending authorization belongs to a server the manager is connecting,
+        # so the manager's own names (plus tool origins) cover every one. Asked
+        # through the public reader here, on the loop, where its dict is mutated.
+        names = set(snap["live"]) | {server for _n, server, _t in snap["tools"] if server}
+        for server in names:
+            snap["pending"][server] = pending_url(server)
+    except Exception:
+        logger.exception("ext.list: could not snapshot pending oauth")
+    return snap
+
+
+def _ext_list_sync(agent_loop_factory: "AgentLoopFactory | None" = None, snapshot: dict | None = None) -> dict:
     from raven.config.loader import load_config
     from raven.config.raven import load_raven_config
     from raven.core.plugin_stack import discover_plugins
 
-    loop = _safe_loop(agent_loop_factory)
+    if snapshot is None:  # a direct caller already on the loop's thread
+        snapshot = _live_snapshot(_safe_loop(agent_loop_factory))
+    loop = snapshot["loop"]
     ec = load_raven_config()
 
     skills: list[dict] = []
@@ -226,11 +267,10 @@ async def ext_list(params: dict, *, agent_loop_factory: "AgentLoopFactory | None
             logger.exception("ext.list: could not read the configured mcp servers")
         tool_owner: dict[str, str] = {}
         owned: dict[str, int] = {}
-        for name in loop.tools.tool_names:
-            ref = loop.tools.origin_of(name)
-            if ref is not None:
-                tool_owner[name] = ref.server
-                owned[ref.server] = owned.get(ref.server, 0) + 1
+        for name, server, _tool in snapshot["tools"]:
+            if server is not None:
+                tool_owner[name] = server
+                owned[server] = owned.get(server, 0) + 1
         # The manager is the authority on state, and this pull has to carry it:
         # the `mcp.status` / `oauth.pending` notifications that carry the same
         # facts are dropped when no client is attached, which is every connect
@@ -242,9 +282,7 @@ async def ext_list(params: dict, *, agent_loop_factory: "AgentLoopFactory | None
         # from config alone, so an installed plugin never vanishes from view.
         try:
             from raven.mcp.client import resolve_transport
-            from raven.mcp.oauth import pending_url
-
-            live = _mcp_live_states(loop)
+            live = snapshot["live"]
             for name, sc in servers.items():
                 count = owned.get(name, 0)
                 snap = live.get(name)
@@ -265,7 +303,7 @@ async def ext_list(params: dict, *, agent_loop_factory: "AgentLoopFactory | None
                         "error": None,
                     }
                 row["enabled"] = bool(getattr(sc, "enabled", True))
-                row["auth_url"] = pending_url(name)
+                row["auth_url"] = snapshot["pending"].get(name)
                 row["auth"], row["credentialed"] = _mcp_credential_state(name, sc)
                 mcp.append(row)
         except Exception:
@@ -291,19 +329,31 @@ async def ext_list(params: dict, *, agent_loop_factory: "AgentLoopFactory | None
         from raven.mcp.resources import RESOURCE_TOOL_NAMES
 
         fixed = META_TOOL_NAMES | RESOURCE_TOOL_NAMES | PROMPT_TOOL_NAMES
-        for name in loop.tools.tool_names:
-            tool = loop.tools.get(name)
+        reg = snapshot["registry"]
+        # Asked once for the whole list when the registry can: ``offers_by_name``
+        # re-reads the off switches per tool. Either way this runs on the worker.
+        # Thread-safety: the worker never touches the registry's tool dict. With no
+        # charter active (always so here) ``withheld_names`` reads only the off-switch
+        # source and context vars, and ``offers`` reads only the tool object's own
+        # ``channels`` plus those; the tool objects were taken on the loop above.
+        batched = hasattr(reg, "withheld_names") and hasattr(reg, "offers")
+        withheld = reg.withheld_names() if batched else None
+        for name, _server, tool in snapshot["tools"]:
+            if batched:
+                offered = tool is not None and reg.offers(tool, withheld)
+            else:
+                offered = reg.offers_by_name(name)
+            description = (getattr(tool, "description", "") or "")[:200]
             # Asked, not inferred from membership: a tool the operator switched
             # off -- or one registered without the credential it needs -- stays
             # in the registry by construction, so "registered" stopped meaning
             # "the model can call it". ``offers_by_name`` is the one predicate
             # that answers the latter, and reporting anything else here tells a
             # deployer a capability is on while the model is never offered it.
-            offered = loop.tools.offers_by_name(name)
             tools.append(
                 {
                     "name": name,
-                    "description": (getattr(tool, "description", "") or "")[:200],
+                    "description": description,
                     "enabled": offered,
                     "mcp_server": tool_owner.get(name),
                     "needs": None if offered else _needs_of(name),
@@ -314,6 +364,11 @@ async def ext_list(params: dict, *, agent_loop_factory: "AgentLoopFactory | None
         tools.extend(_absent_meta_tools({t["name"] for t in tools}))
 
     return {"skills": skills, "plugins": plugins, "tools": tools, "mcp": mcp}
+
+
+async def ext_list(params: dict, *, agent_loop_factory: "AgentLoopFactory | None" = None) -> dict:
+    snapshot = _live_snapshot(_safe_loop(agent_loop_factory))  # on the loop: see _live_snapshot
+    return await asyncio.to_thread(_ext_list_sync, agent_loop_factory, snapshot)
 
 
 # Tools the loop withholds from the model until a key exists, and the config

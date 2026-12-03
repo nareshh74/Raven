@@ -25,8 +25,12 @@ providers cannot have keys written from the picker — that is gated to
 from __future__ import annotations
 
 import asyncio
+import copy
+import functools
 import hashlib
 import json
+import os
+import threading
 import time
 from functools import partial
 from typing import TYPE_CHECKING, Any
@@ -295,8 +299,9 @@ def _model_labels(slug: str, models: "list[str]", *, section: Any = _UNLOADED) -
     served = {merge_key(slug, model): facts for model, facts in recall(slug).items()}
     out: dict[str, dict[str, Any]] = {}
     for model in models:
-        facts = served.get(merge_key(slug, model))
-        row = describe(slug, model, overlay=_overlay_for(overlays, slug, model), vendor=_vendor_facts(facts))
+        key = merge_key(slug, model)  # once per model: it was computed twice here
+        facts = served.get(key)
+        row = describe(slug, model, overlay=overlays.get(key), vendor=_vendor_facts(facts))
         window = resolve_context_window(model, allow_fetch=False)
         if not (row.described or row.tagged or window or row.reasoning_efforts):
             # A model only the vendor's own list names still has the kind that
@@ -509,7 +514,107 @@ async def _entry_off_loop(slug: str, current_provider: str | None) -> dict[str, 
     return await asyncio.to_thread(_build_provider_entry, slug, current_provider=current_provider)
 
 
+_ENTRIES_TTL_S = 10.0
+_entries_lock = threading.Lock()
+_entries_gen = 0
+_entries_cache: dict[tuple, tuple[float, list[dict[str, Any]]]] = {}
+
+
+def invalidate_entries_cache() -> None:
+    """Drop cached ``model.options`` provider rows; every ``model.*`` write calls this."""
+    global _entries_gen
+    with _entries_lock:
+        _entries_gen += 1
+        _entries_cache.clear()
+
+
+def _stat_sig(path) -> tuple:
+    """``(mtime_ns, size)`` of a file, or ``(0, 0)`` when it is absent."""
+    try:
+        st = path.stat()
+        return (st.st_mtime_ns, st.st_size)
+    except OSError:
+        return (0, 0)
+
+
+# Set by the process itself during a cold build (token dirs, tiktoken cache), so they
+# must not read as an outside edit; a user-set value is still seen before the first build.
+_ENV_SELF_SET = frozenset({"CHATGPT_TOKEN_DIR", "GITHUB_COPILOT_TOKEN_DIR", "TIKTOKEN_CACHE_DIR"})
+_ENV_HINTS = ("API_KEY", "TOKEN", "_DIR", "API_BASE", "BASE_URL", "HOME")
+
+
+def _config_fingerprint() -> tuple:
+    """Everything outside this process's memory that a provider row is read from.
+
+    The config path is part of the key even when the file is absent, so two
+    homes without a ``config.json`` do not share rows. Also keyed: the served
+    models cache, every provider's OAuth credential files (a sign-in finishing
+    in a background thread touches only those), and the credential-shaped
+    environment, which ``api_key`` resolution reads.
+    """
+    from raven.config.update_providers import oauth_credential_files
+    from raven.home import get_config_path
+    from raven.providers.registry import PROVIDERS
+    from raven.providers.served_models import cache_path
+
+    cred = []
+    for spec in PROVIDERS:
+        try:
+            cred.extend(_stat_sig(f) for f in oauth_credential_files(spec.name))
+        except Exception:  # noqa: BLE001 -- a family without a credential file has none to watch
+            continue
+    env = hash(tuple(sorted((k, v) for k, v in os.environ.items() if k not in _ENV_SELF_SET and any(h in k for h in _ENV_HINTS))))
+    return (str(get_config_path()), _stat_sig(get_config_path()), _stat_sig(cache_path()), tuple(cred), env)
+
+
+_ENTRIES_MAX = 8
+
+
+def _without_served(fp: tuple) -> tuple:
+    """The fingerprint minus the served-models stat (index 2), which a build rewrites itself."""
+    return fp[:2] + fp[3:]
+
+
+def _invalidating(handler):
+    """Wrap a mutating handler so cached provider rows drop before and after it runs."""
+
+    @functools.wraps(handler)
+    async def wrapper(*args, **kwargs):
+        invalidate_entries_cache()
+        try:
+            return await handler(*args, **kwargs)
+        finally:
+            invalidate_entries_cache()
+
+    return wrapper
+
+
 async def _entries_off_loop(current_provider: str | None) -> list[dict[str, Any]]:
+    """Cached wrapper: rows are rebuilt only on config change, write, or TTL expiry."""
+    pre = _config_fingerprint()
+    key = (current_provider, pre)
+    with _entries_lock:
+        gen = _entries_gen
+        hit = _entries_cache.get(key)
+    if hit and time.monotonic() - hit[0] < _ENTRIES_TTL_S:
+        return copy.deepcopy(hit[1])
+    rows = await _build_entries_off_loop(current_provider)
+    # Keyed by the state AFTER the build: a cold build rewrites served-models.json
+    # (new mtime, same bytes), so a key taken before it never matches the next
+    # request and the second call rebuilt all 58 rows for nothing.
+    # An outside edit (config, credentials, env) during the build must not be masked:
+    # compare everything except served-models.json before vs after, skip the store on a change.
+    post = await asyncio.to_thread(_config_fingerprint)
+    key = (current_provider, post)
+    with _entries_lock:
+        if gen == _entries_gen and _without_served(post) == _without_served(pre):
+            _entries_cache[key] = (time.monotonic(), rows)
+            while len(_entries_cache) > _ENTRIES_MAX:
+                _entries_cache.pop(min(_entries_cache, key=lambda k: _entries_cache[k][0]))
+    return copy.deepcopy(rows)
+
+
+async def _build_entries_off_loop(current_provider: str | None) -> list[dict[str, Any]]:
     """Build every picker row in one thread hop rather than one hop per row.
 
     The config is also read once for all rows rather than once per row:
@@ -617,6 +722,7 @@ async def model_options(params: dict, *, agent_loop_factory: "AgentLoopFactory |
     }
 
 
+@_invalidating
 async def model_set_protocol(params: dict) -> dict:
     parsed = _parse(ModelSetProtocolParams, params)
     from raven.config.update_providers import get_provider_config
@@ -651,6 +757,7 @@ def _everos_follows(slug: str, agent_loop_factory: "AgentLoopFactory | None") ->
     everos_follows_provider(slug, agent_loop_factory)
 
 
+@_invalidating
 async def model_save_key(params: dict, *, agent_loop_factory: "AgentLoopFactory | None" = None) -> dict:
     parsed = _parse(ModelSaveKeyParams, params)
 
@@ -712,6 +819,7 @@ async def model_save_key(params: dict, *, agent_loop_factory: "AgentLoopFactory 
     }
 
 
+@_invalidating
 async def model_disconnect(params: dict, *, agent_loop_factory: "AgentLoopFactory | None" = None) -> dict:
     parsed = _parse(ModelDisconnectParams, params)
     try:
@@ -815,6 +923,7 @@ def _stated_overlay(parsed: "ModelAddModelParams") -> dict[str, object]:
 _CHECK_TIMEOUT_S = 10
 
 
+@_invalidating
 async def model_check_key(params: dict) -> dict:
     """What the vendor says about a credential before it is stored.
 
@@ -979,6 +1088,7 @@ async def _remember_served(slug: str, served: dict[str, dict[str, Any]]) -> None
     await asyncio.to_thread(remember, slug, served)
 
 
+@_invalidating
 async def model_fetch_models(params: dict) -> dict:
     """What this provider can serve: the bundled catalogue, plus whatever it says.
 
@@ -1032,6 +1142,7 @@ async def model_fetch_models(params: dict) -> dict:
     }
 
 
+@_invalidating
 async def model_add_model(params: dict) -> dict:
     parsed = _parse(ModelAddModelParams, params)
     try:
@@ -1049,6 +1160,7 @@ async def model_add_model(params: dict) -> dict:
     }
 
 
+@_invalidating
 async def model_add_models(params: dict) -> dict:
     parsed = _parse(ModelAddModelsParams, params)
     stored = list(dict.fromkeys(_stored_spelling(parsed.slug, m) for m in parsed.models if m.strip()))
@@ -1065,6 +1177,7 @@ async def model_add_models(params: dict) -> dict:
 _SETTABLE_FIELDS = frozenset({"api_base", "deployment", "api_version", "extra_headers"})
 
 
+@_invalidating
 async def model_set_fields(params: dict, *, agent_loop_factory: "AgentLoopFactory | None" = None) -> dict:
     """Patch a provider's non-credential fields; the key stays with save_key.
 
@@ -1111,6 +1224,7 @@ async def model_set_fields(params: dict, *, agent_loop_factory: "AgentLoopFactor
     return {"previous": previous}
 
 
+@_invalidating
 async def model_oauth_login(params: dict) -> dict:
     """Start an OAuth provider's device flow for a page; see providers.oauth_login."""
     parsed = _parse(ModelOauthLoginParams, params)
@@ -1129,6 +1243,7 @@ async def model_oauth_login(params: dict) -> dict:
         raise ConfigValidationError(f"device sign-in could not start: {exc}", data={"slug": parsed.slug}) from exc
 
 
+@_invalidating
 async def model_remove_model(params: dict) -> dict:
     parsed = _parse(ModelRemoveModelParams, params)
     try:
@@ -1154,6 +1269,7 @@ async def model_endpoints(params: dict) -> dict:
     return {"endpoints": await _endpoints_off_loop(parsed.slug)}
 
 
+@_invalidating
 async def model_add_endpoint(params: dict, *, agent_loop_factory: "AgentLoopFactory | None" = None) -> dict:
     parsed = _parse(ModelAddEndpointParams, params)
     try:
@@ -1175,6 +1291,7 @@ async def model_add_endpoint(params: dict, *, agent_loop_factory: "AgentLoopFact
     return {"endpoints": await _endpoints_off_loop(parsed.slug)}
 
 
+@_invalidating
 async def model_remove_endpoint(params: dict, *, agent_loop_factory: "AgentLoopFactory | None" = None) -> dict:
     parsed = _parse(ModelRemoveEndpointParams, params)
     try:

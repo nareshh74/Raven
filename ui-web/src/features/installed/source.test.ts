@@ -33,3 +33,76 @@ describe('a tool row built from the wire', () => {
     expect(mkToolRow(wire({ name: 'cancel_dag', enabled: true, builtin: false })).on).toBe(true)
   })
 })
+
+describe('concurrent loads share one read', () => {
+  it('sends one ext.list and one settings.get for two overlapping loadExt calls', async () => {
+    const { FixtureTransport } = await import('../../rpc/fixtureTransport')
+    const { setGateway } = await import('../../rpc/gateway')
+    const { loadExt } = await import('./source')
+    const t = new FixtureTransport({
+      'ext.list': { skills: [], plugins: [], tools: [], mcp: [] },
+      'settings.get': { settings: {} },
+    } as never)
+    setGateway(t)
+    await Promise.all([loadExt(), loadExt()])
+    expect(t.calls.filter((c) => c.method === 'ext.list')).toHaveLength(1)
+    expect(t.calls.filter((c) => c.method === 'settings.get')).toHaveLength(1)
+    setGateway(null)
+  })
+})
+
+describe('settings.get is shared across callers', () => {
+  it('sends one settings.get for loadExt and loadSettings overlapping', async () => {
+    const { FixtureTransport } = await import('../../rpc/fixtureTransport')
+    const { setGateway } = await import('../../rpc/gateway')
+    const { loadExt } = await import('./source')
+    const { loadSettings } = await import('../settings/source')
+    const t = new FixtureTransport({
+      'ext.list': { skills: [], plugins: [], tools: [], mcp: [] },
+      'settings.get': { settings: {} },
+    } as never)
+    setGateway(t)
+    await Promise.all([loadExt(), loadSettings()])
+    expect(t.calls.filter((c) => c.method === 'settings.get')).toHaveLength(1)
+    setGateway(null)
+  })
+})
+
+describe('settings.get at boot', () => {
+  it('sequential callers inside the boot window share one read; a later one refetches', async () => {
+    const { FixtureTransport } = await import('../../rpc/fixtureTransport')
+    const { setGateway } = await import('../../rpc/gateway')
+    const { settingsGet, armBootSettingsShare, _resetSettingsGetForTests } = await import('./source')
+    _resetSettingsGetForTests(); armBootSettingsShare()
+    const t = new FixtureTransport({ 'settings.get': { settings: {} } } as never)
+    setGateway(t)
+    await settingsGet(); await settingsGet(); await settingsGet()
+    expect(t.calls.filter((c) => c.method === 'settings.get')).toHaveLength(1)
+    _resetSettingsGetForTests()
+    await settingsGet()
+    await settingsGet()
+    expect(t.calls.filter((c) => c.method === 'settings.get')).toHaveLength(3)
+    setGateway(null)
+  })
+})
+
+describe('boot ordering', () => {
+  it('warm, ext and settings loads with a re-arm in between send one settings.get', async () => {
+    const { FixtureTransport } = await import('../../rpc/fixtureTransport')
+    const { setGateway } = await import('../../rpc/gateway')
+    const { loadExt, settingsGet, armBootSettingsShare, _resetSettingsGetForTests } = await import('./source')
+    const { loadSettings } = await import('../settings/source')
+    _resetSettingsGetForTests()
+    const t = new FixtureTransport({
+      'ext.list': { skills: [], plugins: [], tools: [], mcp: [] },
+      'settings.get': { settings: {} },
+    } as never)
+    setGateway(t)
+    armBootSettingsShare()
+    await settingsGet() // the warm-up, already settled
+    armBootSettingsShare() // setup.status resolving re-arms
+    await Promise.all([loadExt(), loadSettings()])
+    expect(t.calls.filter((c) => c.method === 'settings.get')).toHaveLength(1)
+    setGateway(null)
+  })
+})

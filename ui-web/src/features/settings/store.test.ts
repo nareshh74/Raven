@@ -307,3 +307,17 @@ describe('settings store, the inventory push', () => {
     vi.useRealTimers()
   })
 })
+
+describe('settings store first load', () => {
+  it('redraw alone starts no load; warm starts it once', async () => {
+    let loads = 0
+    setSources({ settings: { load: async () => { loads += 1; return snapOf('m') } } as unknown as SettingsSource })
+    store.redraw()
+    await new Promise((r) => setTimeout(r, 5))
+    expect(loads).toBe(0)
+    store.warm()
+    store.warm()
+    await new Promise((r) => setTimeout(r, 5))
+    expect(loads).toBe(1)
+  })
+})

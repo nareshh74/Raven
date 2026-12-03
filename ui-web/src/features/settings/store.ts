@@ -266,12 +266,17 @@ export async function refresh(): Promise<void> {
    and the deferral lets the real one win it before anything is fetched. */
 export function redraw(): void {
   set({ tab: curTab(), epoch: get().epoch + 1 })
-  if (!lazy) {
-    lazy = true
-    setTimeout(() => {
-      if (!get().loaded) void refresh()
-    }, 0)
-  }
+}
+
+/* The first load of the dialog's values (settings.get, ext.list, the provider
+   rows), once. Asked by the boot AFTER the landing session has opened: it used
+   to be scheduled by the first redraw, which put the gateway's heaviest reads
+   ahead of session.list and session.resume. Opening the dialog still loads
+   whatever is not here yet (`open` awaits `refresh`). */
+export function warm(): void {
+  if (lazy) return
+  lazy = true
+  if (!get().loaded) void refresh()
 }
 
 /* The veil first, the values after: `settings.get` is quick but the model
