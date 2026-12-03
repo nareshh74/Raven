@@ -268,90 +268,57 @@ def test_cli_agent_tail_from_chunks_slices_trailing_bytes_utf8_safely() -> None:
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows cmd.exe command-line overflow protection")
-async def test_direct_executor_windows_long_command_with_percent_and_exit_code(
+async def test_direct_executor_windows_case2_direct_createprocess_bypass(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     created_scripts: list[str] = []
     real_write = DirectExecutor._write_win_temp_script
 
-    def tracking_write(command: str, env: dict[str, str]) -> str:
-        path = real_write(command, env)
+    def tracking_write(escaped: str) -> str:
+        path = real_write(escaped)
         created_scripts.append(path)
         return path
 
     monkeypatch.setattr(DirectExecutor, "_write_win_temp_script", staticmethod(tracking_write))
 
-    payload = "x" * 10500
+    utf8_prefix = "caf\u00e9 \u2014 \u03b1\u03b2\u03b3 "
+    payload = utf8_prefix + ("x" * 10500)
     cmd = (
-        f'"{sys.executable}" -c '
+        f'"{sys.executable}" -X utf8 -c '
         f'"import sys; s = {payload!r}; '
-        f"print('%s:%d:%d' % ('ok', len(s), 10 % 3)); "
-        f'sys.exit(7)"'
+        f"print('%s:%d:%d:%s' % ('ok', len(s), 10 % 3, s[:10])); "
+        f'sys.exit(42)"'
     )
     assert len(cmd) > _WIN_CMD_SPILL_THRESHOLD
 
     executor = DirectExecutor()
     result = await executor.exec(cmd, cwd=str(tmp_path), timeout=30)
 
-    assert result.exit_code == 7
-    assert result.stdout.strip() == "ok:10500:1"
-    assert len(created_scripts) == 1
-    assert not os.path.exists(created_scripts[0])
+    assert result.exit_code == 42
+    assert result.stdout.strip() == f"ok:{len(payload)}:1:{utf8_prefix[:10]}"
+    assert created_scripts == []
+
+    sleep_pad = "a" * 8000
+    timeout_cmd = f'"{sys.executable}" -c "import time; _ = {sleep_pad!r}; time.sleep(10)"'
+    timeout_res = await executor.exec(timeout_cmd, cwd=str(tmp_path), timeout=1)
+    assert timeout_res.exit_code == -1
+    assert "Timed out after 1s" in timeout_res.stderr
+    assert created_scripts == []
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows cmd.exe command-line overflow protection")
-async def test_direct_executor_windows_long_command_deletes_temp_script_on_timeout_and_cancel(
+async def test_direct_executor_windows_case3_multiline_cmd_spill_and_cleanup(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     created_scripts: list[str] = []
     real_write = DirectExecutor._write_win_temp_script
 
-    def tracking_write(command: str, env: dict[str, str]) -> str:
-        path = real_write(command, env)
+    def tracking_write(escaped: str) -> str:
+        path = real_write(escaped)
         created_scripts.append(path)
         return path
 
     monkeypatch.setattr(DirectExecutor, "_write_win_temp_script", staticmethod(tracking_write))
-
-    pad = "a" * 8000
-    cmd = f'"{sys.executable}" -c "import time; _ = {pad!r}; time.sleep(10)"'
-    assert len(cmd) > _WIN_CMD_SPILL_THRESHOLD
-
-    executor = DirectExecutor()
-    res = await executor.exec(cmd, cwd=str(tmp_path), timeout=1)
-    assert res.exit_code == -1
-    assert "Timed out after 1s" in res.stderr
-    assert len(created_scripts) == 1
-    assert not os.path.exists(created_scripts[0])
-
-    task = asyncio.create_task(executor.exec(cmd, cwd=str(tmp_path), timeout=30))
-    await asyncio.sleep(0.25)
-    task.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await task
-    assert len(created_scripts) == 2
-    assert not os.path.exists(created_scripts[1])
-
-
-@pytest.mark.skipif(sys.platform != "win32", reason="Windows cmd.exe command-line overflow protection")
-async def test_direct_executor_windows_long_command_pipes_utf8_and_batch_vars(tmp_path: Path) -> None:
-    executor = DirectExecutor()
-    pad = "x" * 10200
-    pipe_cmd = (
-        f'"{sys.executable}" -c "print({pad!r}[:12])" | '
-        f'"{sys.executable}" -c "import sys; print(sys.stdin.read().strip())"'
-    )
-    assert len(pipe_cmd) > _WIN_CMD_SPILL_THRESHOLD
-    pipe_res = await executor.exec(pipe_cmd, cwd=str(tmp_path), timeout=30)
-    assert pipe_res.exit_code == 0
-    assert pipe_res.stdout.strip() == "xxxxxxxxxxxx"
-
-    utf8_text = "caf\u00e9 \u2014 \u03b1\u03b2\u03b3 " + ("z" * 8500)
-    utf8_cmd = f'"{sys.executable}" -X utf8 -c "s = {utf8_text!r}; print(s[:11], len(s))"'
-    assert len(utf8_cmd) > _WIN_CMD_SPILL_THRESHOLD
-    utf8_res = await executor.exec(utf8_cmd, cwd=str(tmp_path), timeout=30)
-    assert utf8_res.exit_code == 0
-    assert utf8_res.stdout.strip() == f"caf\u00e9 \u2014 \u03b1\u03b2\u03b3  {len(utf8_text)}"
 
     escaped = DirectExecutor._escape_win_batch_command(
         "set FOO=bar\necho %FOO% %ERRORLEVEL% %CD% %ProgramFiles(x86)% 100%",
@@ -363,9 +330,70 @@ async def test_direct_executor_windows_long_command_pipes_utf8_and_batch_vars(tm
     assert "%ProgramFiles(x86)%" in escaped
     assert "100%%" in escaped
 
-    var_pad = "v" * 8000
-    var_cmd = f"set MY_LOCAL=ok\nrem {var_pad}\necho %MY_LOCAL%:%ERRORLEVEL%"
-    assert len(var_cmd) > _WIN_CMD_SPILL_THRESHOLD
-    var_res = await executor.exec(var_cmd, cwd=str(tmp_path), timeout=30)
-    assert var_res.exit_code == 0
-    assert var_res.stdout.strip() == "ok:0"
+    out_file = tmp_path / "redir.txt"
+    pad_lines = "\n".join(f"rem {'v' * 2000}" for _ in range(5))
+    cmd = (
+        f"set LOCAL_X=ok\n"
+        f"{pad_lines}\n"
+        f'echo %LOCAL_X%:%ERRORLEVEL% > "{out_file}"\n'
+        f'"{sys.executable}" -c "print(\'piped\')" | "{sys.executable}" -c "import sys; print(sys.stdin.read().strip())"\n'
+        f'"{sys.executable}" -c "import sys; sys.exit(7)"'
+    )
+    assert len(cmd) > 10000
+
+    executor = DirectExecutor()
+    res = await executor.exec(cmd, cwd=str(tmp_path), timeout=30)
+    assert res.exit_code == 7
+    assert res.stdout.strip() == "piped"
+    assert out_file.read_text(encoding="utf-8").strip() == "ok:0"
+    assert len(created_scripts) == 1
+    assert not os.path.exists(created_scripts[0])
+
+    sleep_cmd = f"{pad_lines}\n\"{sys.executable}\" -c \"import time; time.sleep(10)\""
+    res_to = await executor.exec(sleep_cmd, cwd=str(tmp_path), timeout=1)
+    assert res_to.exit_code == -1
+    assert "Timed out after 1s" in res_to.stderr
+    assert len(created_scripts) == 2
+    assert not os.path.exists(created_scripts[1])
+
+    task = asyncio.create_task(executor.exec(sleep_cmd, cwd=str(tmp_path), timeout=30))
+    await asyncio.sleep(0.25)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert len(created_scripts) == 3
+    assert not os.path.exists(created_scripts[2])
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows cmd.exe command-line overflow protection")
+async def test_direct_executor_windows_case4_over_limit_single_line_shell_fails_loudly(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    created_scripts: list[str] = []
+    real_write = DirectExecutor._write_win_temp_script
+
+    def tracking_write(escaped: str) -> str:
+        path = real_write(escaped)
+        created_scripts.append(path)
+        return path
+
+    monkeypatch.setattr(DirectExecutor, "_write_win_temp_script", staticmethod(tracking_write))
+
+    executor = DirectExecutor()
+    pad = "x" * 8500
+    pipe_cmd = (
+        f'"{sys.executable}" -c "print({pad!r}[:12])" | '
+        f'"{sys.executable}" -c "import sys; sys.exit(42)"'
+    )
+    pipe_res = await executor.exec(pipe_cmd, cwd=str(tmp_path), timeout=30)
+    assert pipe_res.exit_code == 1
+    assert "8,191-character single-line limit" in pipe_res.stderr
+    assert pipe_res.stdout == ""
+
+    echo_cmd = f"echo {'A' * 10000} && echo AFTER"
+    echo_res = await executor.exec(echo_cmd, cwd=str(tmp_path), timeout=30)
+    assert echo_res.exit_code == 1
+    assert "8,191-character single-line limit" in echo_res.stderr
+    assert echo_res.stdout == ""
+
+    assert created_scripts == []

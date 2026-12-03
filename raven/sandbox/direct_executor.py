@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import ctypes
 import os
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -16,6 +18,10 @@ _DEFAULT_TIMEOUT = 60
 _MAX_TIMEOUT = 600
 _READ_CHUNK = 65536
 _WIN_CMD_SPILL_THRESHOLD = 7500
+_WIN_CMD_LINE_LIMIT = 8000
+_WIN_CREATEPROCESS_LIMIT = 32500
+_WIN_SHELL_METACHARS = frozenset("|&><^()")
+_WIN_BATCH_SUFFIXES = (".bat", ".cmd")
 _WIN_TASKKILL_TIMEOUT_S = 5.0
 _WIN_DYNAMIC_VARS = frozenset({
     "CD",
@@ -225,6 +231,57 @@ class DirectExecutor(SandboxExecutor):
             pass
 
     @staticmethod
+    def _has_unquoted_win_metachars(command: str) -> bool:
+        in_quotes = False
+        for ch in command:
+            if ch == '"':
+                in_quotes = not in_quotes
+            elif not in_quotes and ch in _WIN_SHELL_METACHARS:
+                return True
+        return in_quotes
+
+    @staticmethod
+    def _has_win_env_expansion(command: str, env: dict[str, str]) -> bool:
+        known_vars = {k.upper() for k in env} | _WIN_DYNAMIC_VARS
+        return any(match.group(1).upper() in known_vars for match in _WIN_ENV_VAR_RE.finditer(command))
+
+    @staticmethod
+    def _win_split_argv(command: str) -> list[str] | None:
+        if sys.platform != "win32":
+            return None
+        shell32 = ctypes.windll.shell32
+        kernel32 = ctypes.windll.kernel32
+        shell32.CommandLineToArgvW.argtypes = [ctypes.c_wchar_p, ctypes.POINTER(ctypes.c_int)]
+        shell32.CommandLineToArgvW.restype = ctypes.POINTER(ctypes.c_wchar_p)
+        kernel32.LocalFree.argtypes = [ctypes.c_void_p]
+        kernel32.LocalFree.restype = ctypes.c_void_p
+        argc = ctypes.c_int(0)
+        ptr = shell32.CommandLineToArgvW(command, ctypes.byref(argc))
+        if not ptr:
+            return None
+        try:
+            return [ptr[i] for i in range(argc.value)]
+        finally:
+            kernel32.LocalFree(ptr)
+
+    @classmethod
+    def _resolve_win_direct_argv(cls, command: str, env: dict[str, str]) -> list[str] | None:
+        if "\n" in command or "\r" in command:
+            return None
+        if cls._has_unquoted_win_metachars(command) or cls._has_win_env_expansion(command, env):
+            return None
+        argv = cls._win_split_argv(command)
+        if not argv or not argv[0]:
+            return None
+        resolved = shutil.which(argv[0], path=env.get("PATH"))
+        if not resolved or resolved.lower().endswith(_WIN_BATCH_SUFFIXES):
+            return None
+        direct_argv = [resolved, *argv[1:]]
+        if len(subprocess.list2cmdline(direct_argv)) > _WIN_CREATEPROCESS_LIMIT:
+            return None
+        return direct_argv
+
+    @staticmethod
     def _escape_win_batch_command(command: str, env: dict[str, str]) -> str:
         known_vars = {k.upper() for k in env} | _WIN_DYNAMIC_VARS
         for m in _WIN_SET_VAR_RE.finditer(command):
@@ -242,9 +299,7 @@ class DirectExecutor(SandboxExecutor):
         return "".join(out)
 
     @classmethod
-    def _write_win_temp_script(cls, command: str, env: dict[str, str]) -> str:
-        normalized = command.replace("\r\n", "\n").replace("\r", "\n").replace("\n", "\r\n")
-        escaped = cls._escape_win_batch_command(normalized, env)
+    def _write_win_temp_script(cls, escaped: str) -> str:
         fd, path = tempfile.mkstemp(prefix="raven_exec_", suffix=".cmd")
         try:
             with os.fdopen(fd, "wb") as handle:
@@ -264,10 +319,23 @@ class DirectExecutor(SandboxExecutor):
         env: dict[str, str],
         *,
         script_path: str | None = None,
+        direct_argv: list[str] | None = None,
     ) -> tuple[asyncio.subprocess.Process, asyncio.Event, asyncio.SubprocessTransport]:
         """``create_subprocess_shell`` with the exit event wired in; see ``_ExitNotifyingProtocol``."""
         loop = asyncio.get_running_loop()
         exited = asyncio.Event()
+        if direct_argv is not None:
+            transport, protocol = await loop.subprocess_exec(
+                lambda: _ExitNotifyingProtocol(exited, limit=_STREAM_LIMIT, loop=loop),
+                *direct_argv,
+                stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                cwd=cwd,
+                env=env,
+                start_new_session=True,
+            )
+            return asyncio.subprocess.Process(transport, protocol, loop), exited, transport
         if script_path is not None:
             comspec = env.get("COMSPEC") or os.environ.get("COMSPEC") or "cmd.exe"
             transport, protocol = await loop.subprocess_exec(
@@ -337,11 +405,34 @@ class DirectExecutor(SandboxExecutor):
             _MAX_TIMEOUT,
         )
         merged_env = {**baseline_env(), **(env or {})}
+        direct_argv: list[str] | None = None
         script_path: str | None = None
         if sys.platform == "win32" and len(command) >= _WIN_CMD_SPILL_THRESHOLD:
-            script_path = self._write_win_temp_script(command, merged_env)
+            direct_argv = self._resolve_win_direct_argv(command, merged_env)
+            if direct_argv is None:
+                normalized = command.replace("\r\n", "\n").replace("\r", "\n").replace("\n", "\r\n")
+                escaped = self._escape_win_batch_command(normalized, merged_env)
+                max_line_len = max((len(line) for line in escaped.split("\r\n")), default=0)
+                if max_line_len > _WIN_CMD_LINE_LIMIT:
+                    return ExecResult(
+                        stdout="",
+                        stderr=(
+                            f"Command line exceeds Windows cmd.exe 8,191-character single-line limit "
+                            f"(longest line is {max_line_len} chars) and contains shell syntax or "
+                            f"built-ins that cannot bypass cmd.exe. Split across multiple lines or "
+                            f"run via a script file.\n"
+                        ),
+                        exit_code=1,
+                    )
+                script_path = self._write_win_temp_script(escaped)
         try:
-            process, exited, transport = await self._spawn(command, cwd, merged_env, script_path=script_path)
+            process, exited, transport = await self._spawn(
+                command,
+                cwd,
+                merged_env,
+                script_path=script_path,
+                direct_argv=direct_argv,
+            )
             # Read before the first await: this is the last point where the pid is
             # guaranteed to still belong to the shell we just spawned.
             pgid = process.pid
