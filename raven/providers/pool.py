@@ -279,9 +279,12 @@ class ProviderPool:
         verify = getattr(provider, "tls_verify", getattr(section, "tls_verify", True))
         client = self._decision_clients.get(verify)
         if client is None or client.is_closed:
-            client = httpx.AsyncClient(verify=verify, follow_redirects=False, limits=httpx.Limits(
-                max_connections=4, max_keepalive_connections=4,
-            ))
+            client = httpx.AsyncClient(
+                verify=verify,
+                follow_redirects=False,
+                timeout=httpx.Timeout(connect=10.0, read=60.0, write=10.0, pool=10.0),
+                limits=httpx.Limits(max_connections=4, max_keepalive_connections=4),
+            )
             self._decision_clients[verify] = client
         capability = self.decision_capability(binding, config=config)
         if capability.auth_header and capability.auth_header != "Authorization":

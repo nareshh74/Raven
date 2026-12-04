@@ -1701,17 +1701,22 @@ class AcpAgentBackend:
                     )
                 yield []
                 return
-            paths = {
-                server.name: str(
-                    await endpoints.open(
-                        node_id,
-                        server.name,
-                        server.config,
-                        http_auth=await _bridged_auth(server.name, server.config, scope=server.scope),
-                    )
-                )
-                for server in grant.granted
-            }
+            async def _open_server(server: Any) -> tuple[str, str]:
+                auth = await _bridged_auth(server.name, server.config, scope=server.scope)
+                return server.name, str(await endpoints.open(node_id, server.name, server.config, http_auth=auth))
+
+            outcomes = await asyncio.gather(*(_open_server(server) for server in grant.granted), return_exceptions=True)
+            paths: dict[str, str] = {}
+            failure: BaseException | None = None
+            for outcome in outcomes:
+                if isinstance(outcome, BaseException):
+                    if failure is None or (isinstance(failure, Exception) and not isinstance(outcome, Exception)):
+                        failure = outcome
+                else:
+                    server_name, endpoint_path = outcome
+                    paths[server_name] = endpoint_path
+            if failure is not None:
+                raise failure
             if launched is None:
                 yield grant.with_endpoints(paths).for_acp(argv or [])
                 return

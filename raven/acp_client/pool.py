@@ -97,6 +97,10 @@ _STALE_AFTER_S = 300.0
 # the caller would otherwise spend finding out.
 _PROBE_TIMEOUT_S = 5.0
 
+# Short window during which a successful liveness probe stands for back-to-back
+# reuses of the same idle connection, avoiding redundant RPC round-trips.
+_PROBE_CACHE_TTL_S = 3.0
+
 # How long an agent about to be closed for idleness has to say it holds resident
 # work. Answered from the agent's dispatcher like the probe, so the same budget.
 _RESIDENT_ASK_TIMEOUT_S = _PROBE_TIMEOUT_S
@@ -507,6 +511,7 @@ class _Connection:
         """When the pool last handed this connection out. A caller sends its
         request right after taking it, so the idle check leaves a connection
         alone for a full budget after a lease even if the agent has said nothing."""
+        self._last_probe_ok_at: float | None = None
 
     @property
     def alive(self) -> bool:
@@ -561,6 +566,7 @@ class AcpConnectionPool:
             weakref.WeakKeyDictionary()
         )
         self._idle_tasks: dict[asyncio.AbstractEventLoop, asyncio.Task] = {}
+        self._idle_wakes: dict[asyncio.AbstractEventLoop, asyncio.Event] = {}
         self._registry_lock = threading.Lock()
         """Guards the three tables above, because more than one thread writes them.
 
@@ -727,7 +733,9 @@ class AcpConnectionPool:
                 if existing.alive and existing.launch_key == key and _usable_by(existing, loop):
                     if await self._responsive(existing):
                         existing.leased_at = time.monotonic()
+                        self._wake_idle(loop)
                         return existing
+                    existing._last_probe_ok_at = None
                     # Alive by its process and unchanged by its key, yet not answering:
                     # a wedged worker is replaced rather than hit again (see _responsive).
                     logger.info("acp agent {!r}: connection is unresponsive, relaunching", name)
@@ -914,6 +922,10 @@ class AcpConnectionPool:
                 connections = list((self._connections.pop(name, None) or {}).values())
         if not connections:
             return
+        for connection in connections:
+            connection._last_probe_ok_at = None
+            if connection.loop is not None:
+                self._wake_idle(connection.loop)
         # Started together, not one after another: a close handed to another
         # loop can use the whole timeout, and the connections behind it would
         # never be started at all. `close_all` bounds the wait around this.
@@ -976,13 +988,27 @@ class AcpConnectionPool:
         both idle and long silent pays for one probe round trip.
         """
         client = existing.client
+        if not existing.alive:
+            existing._last_probe_ok_at = None
+            return False
         holds = getattr(existing, "holds_a_session", None)
         if getattr(client, "prompting", False) or (callable(holds) and holds()):
             return True
         if client.idle_seconds < _STALE_AFTER_S:
             return True
-        ok = await client.probe(_PROBE_TIMEOUT_S)
-        if not ok:
+        now = time.monotonic()
+        last_ok = getattr(existing, "_last_probe_ok_at", None)
+        if _PROBE_CACHE_TTL_S > 0 and last_ok is not None and (now - last_ok) < _PROBE_CACHE_TTL_S:
+            return True
+        try:
+            ok = await client.probe(_PROBE_TIMEOUT_S)
+        except Exception:
+            existing._last_probe_ok_at = None
+            raise
+        if ok:
+            existing._last_probe_ok_at = time.monotonic()
+        else:
+            existing._last_probe_ok_at = None
             logger.warning(
                 "acp agent {!r}: silent for {:.0f}s and did not answer a {:.0f}s probe",
                 client.name,
@@ -1097,6 +1123,8 @@ class AcpConnectionPool:
         for name, connection in closing:
             if connection.alive:
                 logger.info("acp agent {!r}: idle for {:.0f}s, closing its process", name, budget)
+        for _, connection in closing:
+            connection._last_probe_ok_at = None
         outcomes = await asyncio.gather(*(connection.client.close() for _, connection in closing), return_exceptions=True)
         failure: BaseException | None = None
         for (name, _), outcome in zip(closing, outcomes):
@@ -1110,6 +1138,49 @@ class AcpConnectionPool:
             raise failure
         return [name for name, _ in closing]
 
+    def _wake_idle(self, loop: asyncio.AbstractEventLoop | None = None) -> None:
+        target = loop or _running_loop()
+        if target is None:
+            return
+        with self._registry_lock:
+            wake = self._idle_wakes.get(target)
+        if wake is None:
+            return
+        if _running_loop() is target:
+            wake.set()
+        elif not target.is_closed():
+            with contextlib.suppress(RuntimeError):
+                target.call_soon_threadsafe(wake.set)
+
+    def _next_idle_sleep(self, loop: asyncio.AbstractEventLoop, budget: float | None) -> float:
+        max_wait = (
+            min(max(budget / _IDLE_CHECK_SHARE, _IDLE_CHECK_MIN_S), _IDLE_CHECK_MAX_S)
+            if budget is not None
+            else _IDLE_CHECK_MAX_S
+        )
+        if budget is None:
+            return max_wait
+        now = time.monotonic()
+        with self._registry_lock:
+            connections = [
+                conn
+                for held in self._connections.values()
+                for conn in held.values()
+                if conn.loop is None or conn.loop is loop
+            ]
+        earliest: float | None = None
+        for conn in connections:
+            if not conn.alive:
+                return _IDLE_CHECK_MIN_S
+            remaining = budget - conn.idle_for(now)
+            if remaining <= 0:
+                return _IDLE_CHECK_MIN_S
+            if earliest is None or remaining < earliest:
+                earliest = remaining
+        if earliest is None:
+            return max_wait
+        return min(max(earliest, _IDLE_CHECK_MIN_S), _IDLE_CHECK_MAX_S)
+
     def _watch_idle(self) -> None:
         """Start this loop's idle check if it is not running; it ends once the loop holds nothing."""
         loop = asyncio.get_running_loop()
@@ -1118,21 +1189,37 @@ class AcpConnectionPool:
             # that finds it gone is the other thread having done it.
             for other in [other for other in self._idle_tasks if other is not loop and other.is_closed()]:
                 self._idle_tasks.pop(other, None)
+                self._idle_wakes.pop(other, None)
+            wake = self._idle_wakes.get(loop)
+            if wake is None:
+                wake = asyncio.Event()
+                self._idle_wakes[loop] = wake
             task = self._idle_tasks.get(loop)
             if task is not None and not task.done():
+                wake.set()
                 return
             self._idle_tasks[loop] = loop.create_task(self._idle_loop(), name="acp-idle-close")
 
     async def _idle_loop(self) -> None:
         loop = asyncio.get_running_loop()
+        with self._registry_lock:
+            wake = self._idle_wakes.setdefault(loop, asyncio.Event())
         while True:
             with self._registry_lock:
                 holding = any(_on(held.values(), loop) for held in list(self._connections.values()))
             if not holding:
+                with self._registry_lock:
+                    if self._idle_wakes.get(loop) is wake:
+                        self._idle_wakes.pop(loop, None)
                 return
             budget = self._idle_budget()
-            share = budget / _IDLE_CHECK_SHARE if budget is not None else _IDLE_CHECK_MAX_S
-            await asyncio.sleep(min(max(share, _IDLE_CHECK_MIN_S), _IDLE_CHECK_MAX_S))
+            wait_s = self._next_idle_sleep(loop, budget)
+            wake.clear()
+            try:
+                await asyncio.wait_for(wake.wait(), timeout=wait_s)
+                continue
+            except asyncio.TimeoutError:
+                pass
             try:
                 await self.close_idle(budget)
             except Exception as exc:  # noqa: BLE001 - a failed check must not end the next one
@@ -1149,8 +1236,15 @@ class AcpConnectionPool:
         """
         with self._registry_lock:
             tasks, self._idle_tasks = self._idle_tasks, {}
+            wakes, self._idle_wakes = self._idle_wakes, {}
             names = list(self._connections)
         running = asyncio.get_running_loop()
+        for loop, wake in wakes.items():
+            if loop is running:
+                wake.set()
+            elif not loop.is_closed():
+                with contextlib.suppress(RuntimeError):
+                    loop.call_soon_threadsafe(wake.set)
         for loop, task in tasks.items():
             if loop is running:
                 task.cancel()

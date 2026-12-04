@@ -371,6 +371,7 @@ class LiteLLMProvider(LiteLLMShape):
         if self._verify_off_client is None:
             from openai import AsyncOpenAI
 
+            http_timeout = httpx_timeout(self.generation) or httpx.Timeout(self.generation.timeout)
             self._verify_off_client = AsyncOpenAI(
                 # A literal, not None: None sends the process's OPENAI_API_KEY
                 # (some other section's) as this one's key. A keyless local
@@ -378,7 +379,7 @@ class LiteLLMProvider(LiteLLMShape):
                 # way, so nothing here can misread as success.
                 api_key=self.api_key or "no-key",
                 base_url=self.api_base,
-                http_client=httpx.AsyncClient(verify=False),
+                http_client=httpx.AsyncClient(verify=False, timeout=http_timeout),
                 timeout=self.generation.timeout,
             )
         return self._verify_off_client
