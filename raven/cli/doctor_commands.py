@@ -244,8 +244,11 @@ class DoctorReport:
     tools: Optional[ToolsInfo] = None
     probe: Optional[LlmProbeResult] = None
     config_health: Optional[ConfigHealth] = None
+    skill_engine_error: Optional[str] = None
 
     def exit_code(self) -> int:
+        if self.skill_engine_error is not None:
+            return 1
         # Ahead of every config verdict: on a half-written installation those
         # verdicts describe whichever half survived.
         if self.install is not None and not self.install.complete:
@@ -934,6 +937,10 @@ def _render_human_output(report: DoctorReport) -> None:
             console.print(f"Fix [cyan]{paths.config_path}[/cyan] or run [cyan]raven onboard --reset[/cyan].")
         return
 
+    if report.skill_engine_error is not None:
+        console.print("\n[bold red]Skill engine negotiation failed[/bold red]")
+        console.print(report.skill_engine_error, markup=False)
+
     routing = report.routing
     if routing is not None:
         console.print("\n[bold]Routing[/bold]")
@@ -1141,14 +1148,27 @@ def register(app: typer.Typer) -> None:
             from raven.config.raven import load_raven_config
 
             config = load_config()
-            report.memory = _probe_memory(load_raven_config(), config.workspace_path)
+            raven_config = load_raven_config()
+            if raven_config.skill_forge.engine != "legacy":
+                from raven.core.plugin_stack import build_plugin_registry
+                from raven.plugins import PluginNegotiationError
+
+                try:
+                    build_plugin_registry(raven_config, notify=lambda _message: None)
+                except PluginNegotiationError as exc:
+                    report.skill_engine_error = str(exc)
+            if report.skill_engine_error is None:
+                report.memory = _probe_memory(raven_config, config.workspace_path)
             report.config_health = _inspect_config_health(config, fix=fix)
 
         if probe and report.routing is not None and report.routing.provider is not None:
             report.probe = _run_llm_probe(timeout_s=timeout)
 
         if json_output:
-            console.print_json(json.dumps(asdict(report)))
+            payload = asdict(report)
+            if report.skill_engine_error is None:
+                del payload["skill_engine_error"]
+            console.print_json(json.dumps(payload))
         else:
             _render_human_output(report)
 

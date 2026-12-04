@@ -74,6 +74,48 @@ def _make_discovered(
 # ---------------------------------------------------------------------------
 
 
+class TestSkillEngineNegotiation:
+    def test_legacy_skips_kernel_import(self) -> None:
+        manifest = PluginManifest(id="raven-skill-kernel", version="1", contributes={
+            "skill_engines": [{"id": "v2", "entrypoint": "missing_module:create", "api_version": 1}],
+        })
+        registry = PluginRegistry()
+        registry.activate([DiscoveredPlugin(manifest=manifest, source=ManifestOrigin.USER, location=None)])
+        assert registry.activated_ids() == []
+        assert registry.negotiate_skill_engine("legacy") is None
+
+    def test_optional_header_and_version_negotiation(self) -> None:
+        from raven.plugins.registry import PluginNegotiationError
+
+        factory = lambda: None
+        _install_test_module("_test_engine", {"create": factory})
+        for header in (None, 1, 2):
+            manifest = PluginManifest(id="engine", version="1", skill_engine_api_version=header, contributes={
+                "skill_engines": [{"id": "v2", "entrypoint": "_test_engine:create", "api_version": 1}],
+            })
+            registry = PluginRegistry()
+            registry.activate([DiscoveredPlugin(manifest=manifest, source=ManifestOrigin.USER, location=None)], skill_engine="v2")
+            if header == 2:
+                with pytest.raises(PluginNegotiationError):
+                    registry.negotiate_skill_engine("v2")
+            else:
+                assert registry.negotiate_skill_engine("v2") is factory
+
+    def test_missing_and_incompatible_engines_fail(self) -> None:
+        from raven.plugins.registry import PluginNegotiationError
+
+        registry = PluginRegistry()
+        with pytest.raises(PluginNegotiationError):
+            registry.negotiate_skill_engine("v2")
+        _install_test_module("_test_engine", {"create": lambda: None})
+        manifest = PluginManifest(id="engine", version="1", skill_engine_api_version=1, contributes={
+            "skill_engines": [{"id": "v2", "entrypoint": "_test_engine:create", "api_version": 2}],
+        })
+        registry.activate([DiscoveredPlugin(manifest=manifest, source=ManifestOrigin.USER, location=None)], skill_engine="v2")
+        with pytest.raises(PluginNegotiationError):
+            registry.negotiate_skill_engine("v2")
+
+
 class TestActivation:
     def test_activates_single_plugin_with_one_backend(self) -> None:
         def fake_factory(ctx):

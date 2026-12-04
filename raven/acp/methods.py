@@ -53,6 +53,7 @@ from raven.home import is_subagent_process
 from raven.providers.usage import reported_cost
 from raven.security import redact
 from raven.session.manager import BUDGET_STOP_TURN_AT, OUTPUT_LIMIT_TURN_AT
+from raven.skills.protocol import resolve_input
 from raven.spine.turn import TurnReport
 
 # Methods in the stable manifest that raven does not serve yet. Answered with
@@ -788,6 +789,7 @@ class AcpMethods:
         the stop reason alone.
         """
         text, media, notes = self._read_prompt(params.get("prompt"))
+        text = resolve_input(text, "acp").remainder_text
         for note in notes:
             logger.info("acp: prompt content degraded: {}", note)
         if not text.strip() and not media:

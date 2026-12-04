@@ -37,7 +37,7 @@ from raven.contracts.plugin_surface import BindDeclinedError, RuntimeHandles, Se
 
 @dataclass(frozen=True)
 class PluginContext:
-    """What a plugin factory sees at activation time."""
+    """Read-only factory inputs; contribution registration is manifest-owned."""
 
     config: dict[str, Any]
     services: ServiceLocator

@@ -4,7 +4,7 @@ import asyncio
 import json
 import re
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
@@ -30,7 +30,9 @@ from raven.agent.subagent.prompt_capabilities import check_path_placeholders
 from raven.agent.subagent.prompt_errors import DagValidationError
 from raven.agent.subagent.prompt_placeholders import parse_placeholders
 from raven.agent.subagent.prompt_render import render_template
+from raven.contracts.loop_hooks import AgentSpawnHookContext, SpawnHookDecision
 from raven.contracts.tool import Tool
+from raven.skills.protocol import LegacySkillEngine, SpawnSkillRequest
 
 if TYPE_CHECKING:
     from raven.agent.subagent import SubagentManager
@@ -76,10 +78,12 @@ class SpawnTool(Tool):
         *,
         control_advert: Callable[[], str | None] | None = None,
         decision_binding: "Callable[[], ModelBinding | None] | None" = None,
+        before_spawn: "Callable[[AgentSpawnHookContext], Awaitable[SpawnHookDecision]] | None" = None,
     ):
         self._manager = manager
         self._control_advert = control_advert
         self._decision_binding = decision_binding
+        self._before_spawn = before_spawn
         self._default = _SpawnOrigin(channel="cli", chat_id="direct", session_key="cli:direct")
         self._origin: ContextVar[_SpawnOrigin] = ContextVar("spawn_origin")
         self._tool_call_id: ContextVar[str | None] = ContextVar("spawn_tool_call_id", default=None)
@@ -619,6 +623,11 @@ class SpawnTool(Tool):
             if detail and detail[-1] not in ".!?":
                 detail += "."
             return f"Error: {detail} Call spawn again with the corrected prompt_template."
+        if self._before_spawn is not None:
+            request = SpawnSkillRequest(node_id, subagent or GENERIC_AGENT)
+            decision = await self._before_spawn(AgentSpawnHookContext(org.session_key, request))
+            if decision.block:
+                return f"Error: {decision.reason or 'Subagent launch denied by policy.'}"
         # Minted rather than left empty so every run of a resumable sub-agent is
         # addressable afterwards. Filling the field the model would have filled
         # is what keeps the rest of the dispatch path unchanged.

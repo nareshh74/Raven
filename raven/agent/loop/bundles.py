@@ -72,6 +72,7 @@ class EngineWiring:
     # The instance socket beside the config socket: a built ContextEngine the
     # shell binds as-is instead of building its own.
     context_engine: Any = None
+    plugin_registry: Any = None
 
 
 @dataclass

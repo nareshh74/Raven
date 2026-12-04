@@ -96,7 +96,9 @@ from raven.agent.subagent_memory import MemoryScope
 from raven.config.agent_names import canonical_agent_name
 from raven.config.raven import SubagentDagConfig
 from raven.config.schema import MCPServerConfig
+from raven.contracts.loop_hooks import AgentSpawnHookContext, SpawnHookDecision
 from raven.contracts.tool import Tool, ToolResult
+from raven.skills.protocol import LegacySkillEngine, SkillRef, SpawnSkillRequest
 from raven.stint.record import STINTS_DIRNAME, StintRef
 from raven.tracing import trace
 
@@ -727,6 +729,7 @@ class SubAgentDagTool(Tool):
         verdict_config: "SubagentDagConfig | None" = None,
         stint_driver: StintDriver | None = None,
         decision_binding: "Callable[[], ModelBinding | None] | None" = None,
+        before_spawn: "Callable[[AgentSpawnHookContext], Awaitable[SpawnHookDecision]] | None" = None,
     ) -> None:
         # Read through to SubagentManager's flag rather than mirroring it: this
         # tool dispatches to its own backends without ever calling ``spawn``, so
@@ -735,6 +738,7 @@ class SubAgentDagTool(Tool):
         self._is_paused = is_paused
         self._guide_skill_id = guide_skill_id
         self._workspace = workspace
+        self._before_spawn = before_spawn
         self._session_dir = session_dir
         self._fallback_sessions: Any = None
         self._backend = LocalFileBackend()
@@ -1672,7 +1676,9 @@ class SubAgentDagTool(Tool):
         one that never ran because a skills directory was unreadable.
         """
         try:
-            return fold_skills(spec, capabilities, self._skill_catalog(), workdir=run_workdir)
+            return LegacySkillEngine().fold_skills(
+                fold_skills, spec, capabilities, self._skill_catalog(), workdir=run_workdir,
+            )
         except Exception as exc:  # noqa: BLE001 - the fold is a courtesy to the step, not its gate
             logger.warning("DAG skills could not be handed to the nodes that named them: {}", exc)
             named = [node.id for node in spec.nodes if node.skills]
@@ -3060,6 +3066,12 @@ class SubAgentDagTool(Tool):
                 f"node '{node.id}' names agent '{node.subagent}', which is turned off on this "
                 "machine -- enable it in the agents settings, or point the node at another agent"
             )
+        if self._before_spawn is not None:
+            request = SpawnSkillRequest(node.id, node.subagent, tuple(SkillRef(skill) for skill in node.skills or ()))
+            preload = LegacySkillEngine().plan_spawn(request, node)
+            decision = await self._before_spawn(AgentSpawnHookContext(self._turn_conversation() or "", request, preload))
+            if decision.block:
+                raise DagValidationError(decision.reason or f"node '{node.id}' launch denied by policy")
         backend = self._resolve_node(node)
         if backend is None:
             raise DagValidationError(f"node '{node.id}' names unknown subagent '{node.subagent}'")

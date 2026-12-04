@@ -373,6 +373,7 @@ def build_runtime(
             task_board_config=config.agents.defaults.task_board,
             playbook_config=config.playbooks,
             skill_forge_config=ec_config.skill_forge,
+            plugin_registry=plugin_registry,
             skill_forge_router_config=ec_config.skill_forge.router,
             context_config=ec_config.context,
             runtime_config=ec_config.runtime,

@@ -44,6 +44,19 @@ def register(app: typer.Typer) -> None:
         console.print(f"Config: {config_path} {config_state}")
         console.print(f"Workspace: {workspace} {'[green]✓[/green]' if workspace.exists() else '[red]✗[/red]'}")
 
+        if config_path.exists() and config_state == "[green]✓[/green]":
+            from raven.config.raven import load_raven_config
+            from raven.core.plugin_stack import build_plugin_registry
+            from raven.plugins import PluginNegotiationError
+
+            raven_config = load_raven_config()
+            if raven_config.skill_forge.engine != "legacy":
+                try:
+                    build_plugin_registry(raven_config, notify=lambda _message: None)
+                except PluginNegotiationError as exc:
+                    console.print(str(exc), markup=False)
+                    raise typer.Exit(1) from exc
+
         if config_path.exists():
             from raven.config.update_providers import list_providers
 

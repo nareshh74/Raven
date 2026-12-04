@@ -62,6 +62,7 @@ from raven.context_engine.segments import (
 from raven.contracts.context import ContextEngine
 from raven.contracts.llm_provider import LLMProvider
 from raven.home import is_subagent_process
+from raven.skills.protocol import LegacySkillEngine
 
 if TYPE_CHECKING:
     from raven.agent.subagent.backends import AgentMeta
@@ -73,6 +74,7 @@ if TYPE_CHECKING:
     )
     from raven.contracts.memory import MemoryBackend
     from raven.memory_engine import SkillForgeRouter
+    from raven.plugins.registry import PluginRegistry
     from raven.providers.pool import ProviderPool
     from raven.skill_hub import SkillHubClient
 
@@ -99,6 +101,7 @@ def build_context_engine(
     blocklist_reader: "Callable[[], frozenset[str]] | None" = None,
     task_board: bool = False,
     live_config: LiveConfig | None = None,
+    plugin_registry: PluginRegistry | None = None,
 ) -> ContextEngine:
     """Build the one :class:`ContextAssembler` from a flat SegmentBuilder list.
 
@@ -107,6 +110,23 @@ def build_context_engine(
     history strategy's, and it is resolved by the registry, which raises on a
     name it does not know -- at startup, not at the first turn.
     """
+    skill_mode = getattr(skill_forge_config, "engine", "legacy")
+    if skill_mode != "legacy":
+        from raven.plugins.context import ServiceLocator
+        from raven.plugins.registry import PluginRegistry
+
+        registry = plugin_registry if plugin_registry is not None else PluginRegistry()
+        registry.build_skill_engine(
+            skill_mode,
+            config=skill_forge_config.model_dump(),
+            services=ServiceLocator(
+                workspace=workspace,
+                user_id=memory_config.user_id if memory_config is not None else "default",
+                agent_id=memory_config.agent_id if memory_config is not None else "default",
+                provider=provider,
+            ),
+        )
+
     from raven.config.raven import (
         MemoryConfig as _MemoryConfig,
     )
@@ -157,7 +177,9 @@ def build_context_engine(
             user_id=memory_config.user_id,
             memory_top_k=memory_config.memory_top_k,
         ),
-        ActiveSkillsSegmentBuilder(builder.skills, get_tool_definitions=get_tool_definitions),
+        ActiveSkillsSegmentBuilder(
+            LegacySkillEngine().build_startup_catalog(builder.skills), get_tool_definitions=get_tool_definitions,
+        ),
     ]
     strategy = history_strategies.resolve(config.history.strategy)
     builders.append(

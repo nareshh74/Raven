@@ -74,6 +74,9 @@ async def command_dispatch(
     if not name:
         return {"type": "exec", "output": "(empty command)"}
 
+    from raven.skills.protocol import resolve_input
+
+    command = resolve_input(f"{name} {arg}".strip(), "rpc").remainder_text
     if (body := _skill_body(name, agent_loop_factory)) is not None:
         # The arg is appended rather than dropped: `/review the auth module`
         # has to reach the model, and the skill body alone would lose it.
@@ -81,7 +84,7 @@ async def command_dispatch(
         return {"type": "skill", "name": name, "message": message}
 
     try:
-        argv = shlex.split(f"{name} {arg}".strip())
+        argv = shlex.split(command)
     except ValueError as exc:
         return {"type": "exec", "output": f"could not parse command: {exc}"}
 

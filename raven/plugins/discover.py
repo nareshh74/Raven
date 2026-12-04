@@ -21,7 +21,8 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from enum import IntEnum
 from importlib import metadata
-from importlib.resources import as_file, files
+from importlib.machinery import PathFinder
+from importlib.resources import as_file
 from pathlib import Path
 
 from raven.plugins.manifest import PluginManifest
@@ -159,12 +160,8 @@ class PluginDiscovery:
         """Resolve every entry point in ``group`` and read the manifest
         shipped inside that entry point's package.
 
-        Entry-point value is the bare package name (e.g. a third-party
-        ``raven_mem0``). We use ``importlib.resources`` to locate
-        ``raven-plugin.toml`` inside that package. The package's
-        ``__init__.py`` is imported as part of resource resolution —
-        side-effects there would betray the "manifest-only" promise, so
-        plugin packages are expected to keep ``__init__`` empty / cheap.
+        Locate package resources without executing package initializers.
+        Loaders that cannot expose resources without importing are skipped.
         """
         out: list[DiscoveredPlugin] = []
         try:
@@ -176,7 +173,19 @@ class PluginDiscovery:
         for ep in eps:
             package_name = ep.value.split(":", 1)[0]
             try:
-                resource_root = files(package_name)
+                search_path = None
+                for index, _part in enumerate(package_name.split(".")):
+                    fullname = ".".join(package_name.split(".")[: index + 1])
+                    spec = PathFinder.find_spec(fullname, search_path)
+                    if spec is None or spec.submodule_search_locations is None:
+                        raise ImportError(f"cannot locate package {fullname!r} without importing it")
+                    search_path = spec.submodule_search_locations
+                if spec.loader is None or not hasattr(spec.loader, "get_resource_reader"):
+                    raise ImportError(f"package {package_name!r} has no resource reader")
+                reader = spec.loader.get_resource_reader(package_name)
+                if reader is None:
+                    raise ImportError(f"package {package_name!r} has no resource reader")
+                resource_root = reader.files()
                 manifest_resource = resource_root.joinpath(_MANIFEST_FILENAME)
                 with as_file(manifest_resource) as manifest_path:
                     if not manifest_path.is_file():

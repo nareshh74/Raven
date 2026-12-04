@@ -83,6 +83,8 @@ def test_the_manifest_kinds_are_ledgered() -> None:
         "onboard",
         "services",
         "session_observers",
+        "skill_engines",
+        "slash_commands",
         "tool_gates",
         "tools",
     ], (
@@ -96,6 +98,7 @@ def test_the_manifest_kinds_are_ledgered() -> None:
         "display_name",
         "id",
         "raven",
+        "skill_engine_api_version",
         "version",
     ], "the manifest header is the plugin file format: a new key is a format change, ledger it"
 
