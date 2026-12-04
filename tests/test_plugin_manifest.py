@@ -386,6 +386,40 @@ class TestFromTomlPath:
 # ---------------------------------------------------------------------------
 
 
+class TestSkillContributions:
+    def test_nested_contributions(self) -> None:
+        manifest = PluginManifest.from_toml_str('''
+            [plugin]
+            id = "raven-skill-kernel"
+            version = "0.1"
+            skill_engine_api_version = 1
+            [[plugin.contributes.skill_engines]]
+            id = "v2"
+            entrypoint = "kernel.engine:create"
+            api_version = 1
+            capabilities = ["preload"]
+            [[plugin.contributes.slash_commands]]
+            id = "dynamic-skills"
+            provider = "kernel.slash:list_commands"
+            priority = 50
+        ''')
+        assert manifest.skill_engine_api_version == 1
+        assert manifest.contributes.skill_engines[0].capabilities == ["preload"]
+        assert manifest.contributes.slash_commands[0].priority == 50
+
+    @pytest.mark.parametrize("kind,field", [("skill_engines", "entrypoint"), ("slash_commands", "provider")])
+    def test_invalid_reference(self, kind: str, field: str) -> None:
+        contribution = {"id": "x", field: "invalid", "api_version": 1}
+        with pytest.raises(ValidationError, match="module.path:callable"):
+            PluginManifest(id="x", version="1", contributes={kind: [contribution]})
+
+    @pytest.mark.parametrize("kind,field", [("skill_engines", "entrypoint"), ("slash_commands", "provider")])
+    def test_duplicate_ids(self, kind: str, field: str) -> None:
+        contribution = {"id": "x", field: "module:factory", "api_version": 1}
+        with pytest.raises(ValidationError, match="duplicate"):
+            PluginManifest(id="x", version="1", contributes={kind: [contribution, contribution]})
+
+
 class TestDirectConstruction:
     def test_construct_with_contributes_dataclass_style(self) -> None:
         mf = PluginManifest(

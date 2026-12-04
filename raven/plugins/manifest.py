@@ -228,6 +228,37 @@ class OnboardContribution(_ManifestBase):
         return v
 
 
+class SkillEngineContribution(_ManifestBase):
+    """One skill engine contribution."""
+
+    id: str = Field(min_length=1)
+    entrypoint: str = Field(min_length=1)
+    api_version: int
+    capabilities: list[str] = Field(default_factory=list)
+
+    @field_validator("entrypoint")
+    @classmethod
+    def _entrypoint_is_module_path(cls, value: str) -> str:
+        if not _FACTORY_REF_RE.match(value):
+            raise ValueError(f"entrypoint must be 'module.path:callable', got {value!r}")
+        return value
+
+
+class SlashCommandContribution(_ManifestBase):
+    """One slash command provider contribution."""
+
+    id: str = Field(min_length=1)
+    provider: str = Field(min_length=1)
+    priority: int = 50
+
+    @field_validator("provider")
+    @classmethod
+    def _provider_is_module_path(cls, value: str) -> str:
+        if not _FACTORY_REF_RE.match(value):
+            raise ValueError(f"provider must be 'module.path:callable', got {value!r}")
+        return value
+
+
 class Contributes(_ManifestBase):
     """All contribution arrays for a single manifest.
 
@@ -244,6 +275,8 @@ class Contributes(_ManifestBase):
     tool_gates: list[ToolGateContribution] = Field(default_factory=list)
     session_observers: list[SessionObserverContribution] = Field(default_factory=list)
     onboard: list[OnboardContribution] = Field(default_factory=list)
+    skill_engines: list[SkillEngineContribution] = Field(default_factory=list)
+    slash_commands: list[SlashCommandContribution] = Field(default_factory=list)
 
 
 class PluginManifest(_ManifestBase):
@@ -258,6 +291,7 @@ class PluginManifest(_ManifestBase):
     display_name: str | None = None
     raven: str | None = None  # the host version the plugin declares; nothing enforces it
     bundled: bool = False
+    skill_engine_api_version: int | None = None
     contributes: Contributes = Field(default_factory=Contributes)
     config_schema: dict[str, Any] = Field(default_factory=dict)
     """Per-key declarations admission reads (type, default, required, choices,
@@ -277,8 +311,10 @@ class PluginManifest(_ManifestBase):
             ("tool_gate", self.contributes.tool_gates),
             ("session_observer", self.contributes.session_observers),
             ("onboard", self.contributes.onboard),
+            ("skill_engine", self.contributes.skill_engines),
+            ("slash_command", self.contributes.slash_commands),
         ):
-            names = [c.name for c in items]
+            names = [getattr(c, "name", None) or c.id for c in items]
             if len(names) != len(set(names)):
                 dupes = sorted({n for n in names if names.count(n) > 1})
                 raise ValueError(
@@ -340,5 +376,7 @@ __all__ = [
     "MemoryBackendContribution",
     "OnboardContribution",
     "PluginManifest",
+    "SkillEngineContribution",
+    "SlashCommandContribution",
     "ToolContribution",
 ]

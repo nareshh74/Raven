@@ -25,6 +25,7 @@ def assemble_plugin_registry(
     entry_points_group: str | None = "raven.plugins",
     disabled: frozenset[str] = frozenset(),
     extra_dirs: Sequence[Path] = (),
+    skill_engine: str = "legacy",
 ) -> PluginRegistry:
     """Discover all manifests, admit the enabled ones, return the registry.
 
@@ -41,7 +42,8 @@ def assemble_plugin_registry(
         extra_dirs=extra_dirs,
     )
     registry = PluginRegistry()
-    registry.activate(discovery.discover(), disabled=disabled)
+    registry.activate(discovery.discover(), disabled=disabled, skill_engine=skill_engine)
+    registry.negotiate_skill_engine(skill_engine)
     return registry
 
 

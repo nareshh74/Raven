@@ -57,6 +57,33 @@ PHASES = [
 ]
 
 
+async def test_spawn_hooks_chain_and_block():
+    from raven.contracts.loop_hooks import AgentSpawnHookContext, SpawnHookDecision
+
+    calls = []
+
+    class First(AgentHook):
+        async def before_spawn(self, ctx):
+            calls.append("first")
+            return SpawnHookDecision(preload="bundle")
+
+    class Second(AgentHook):
+        async def before_spawn(self, ctx):
+            calls.append(ctx.preload)
+            return SpawnHookDecision(block=True, reason="denied")
+
+    class Third(AgentHook):
+        async def before_spawn(self, ctx):
+            calls.append("third")
+            return SpawnHookDecision()
+
+    ctx = AgentSpawnHookContext(session_key="test")
+    assert await AgentHook().before_spawn(ctx) == SpawnHookDecision()
+    result = await CompositeHook([First(), Second(), Third()]).before_spawn(ctx)
+    assert result.block and result.reason == "denied"
+    assert calls == ["first", "bundle"]
+
+
 class TestAgentHookDefaults:
     """All phases on the bare ``AgentHook`` are pass-through no-ops."""
 
@@ -740,6 +767,7 @@ def test_the_factory_loop_surface_is_versioned() -> None:
 
     # 4 changed when ``after_send`` fires (on a silent turn too), not the vocabulary.
     pinned[4] = pinned[3]
+    pinned[5] = {**pinned[4], "phases": sorted([*pinned[4]["phases"], "before_spawn"])}
 
     assert lh.FACTORY_LOOP_SURFACE_VERSION in pinned, (
         "a new surface version needs its roster pinned here in the same change"
@@ -751,9 +779,8 @@ def test_the_factory_loop_surface_is_versioned() -> None:
     )
 
 
-def test_the_surface_version_is_4() -> None:
-    """``after_send`` fires on a silent turn too, with no outbound text: a hook that assumed
-    one on every turn is a hook written against 3, and the number is how it learns that."""
+def test_the_surface_version_is_5() -> None:
+    """The spawn hook extends the factory loop surface."""
     import raven.contracts.loop_hooks as lh
 
-    assert lh.FACTORY_LOOP_SURFACE_VERSION == 4
+    assert lh.FACTORY_LOOP_SURFACE_VERSION == 5

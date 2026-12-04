@@ -481,6 +481,7 @@ class OrganGlueMixin:
         if router is None or not current_message:
             return
         from raven.agent.skills.router import render_skill_context_block
+        from raven.skills.protocol import LegacySkillEngine
 
         tracker = getattr(self, "_skill_read_tracker", None)
         resident_keys = tracker.resident_keys(session_key=session_key) if tracker is not None else ()
@@ -488,7 +489,8 @@ class OrganGlueMixin:
         workspace = getattr(self, "workspace", None)
         try:
             plan = await asyncio.to_thread(
-                router.route,
+                LegacySkillEngine().route_turn,
+                router,
                 current_message,
                 workspace=workspace,
                 resident_keys=resident_keys,

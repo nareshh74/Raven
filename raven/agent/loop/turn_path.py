@@ -164,12 +164,14 @@ from raven.session.manager import BUDGET_STOP_TURN_AT, OUTPUT_LIMIT_TURN_AT, Ses
 from raven.session.refs import cap_tool_result, tool_result_view
 from raven.session.tool_output import bound_tool_result, direction_for
 from raven.session.turn_shape import REPLIED_VIA_TOOL, TakeBack, TakeBackStep
+from raven.skills.protocol import SurfaceName, resolve_input
 from raven.spine.events import bound_failure_text
 from raven.spine.scheduler import describe_failure
 from raven.spine.turn import AnswerlessTurnError
 from raven.token_wise import usage_context
 from raven.token_wise.turn_spend import TurnSpend
 from raven.tracing import config as tracing_config
+from raven.tracing.spans import surface_for
 from raven.utils.tokens import estimate_message_tokens, estimate_prompt_tokens
 
 if TYPE_CHECKING:
@@ -3862,6 +3864,15 @@ class TurnPathMixin:
         session = self.sessions.get_or_create(key)
 
         # Slash commands
+        surface: SurfaceName = "cli"
+        front_end = req.source.surface or surface_for(channel)
+        if front_end == "tui":
+            surface = "tui"
+        elif front_end in ("page", "web", "web_gateway", "web_ui"):
+            surface = "web_gateway"
+        elif channel == "acp":
+            surface = "acp"
+        content = resolve_input(content, surface, req).remainder_text
         cmd = content.strip().lower()
         if cmd == "/new":
             try:

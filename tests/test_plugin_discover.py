@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import sys
 import textwrap
+from importlib.metadata import EntryPoint
 from pathlib import Path
 
 from raven.plugins import (
@@ -10,6 +12,25 @@ from raven.plugins import (
     ManifestOrigin,
     PluginDiscovery,
 )
+
+
+def test_entry_point_manifest_does_not_import_dotted_package(tmp_path, monkeypatch):
+    parent = tmp_path / "isolated_plugin_parent"
+    package = parent / "kernel"
+    package.mkdir(parents=True)
+    marker = tmp_path / "imported"
+    (parent / "__init__.py").write_text(f"open({str(marker)!r}, 'w').close()", encoding="utf-8")
+    (package / "__init__.py").write_text(f"open({str(marker)!r}, 'w').close()", encoding="utf-8")
+    (package / "raven-plugin.toml").write_text('[plugin]\nid = "raven-skill-kernel"\nversion = "1"\n', encoding="utf-8")
+    monkeypatch.syspath_prepend(str(tmp_path))
+    monkeypatch.setattr("raven.plugins.discover.metadata.entry_points", lambda **kw: [
+        EntryPoint(name="an-alias", value="isolated_plugin_parent.kernel", group="raven.plugins")
+    ])
+    discovered = PluginDiscovery(entry_points_group="raven.plugins").discover()
+    assert [item.manifest.id for item in discovered] == ["raven-skill-kernel"]
+    assert not marker.exists()
+    assert "isolated_plugin_parent" not in sys.modules
+    assert "isolated_plugin_parent.kernel" not in sys.modules
 
 
 def _write_manifest(root: Path, plugin_id: str, *, extra: str = "") -> Path:

@@ -1236,6 +1236,31 @@ class ProjectSkillsConfig(_Base):
 DEFAULT_BOOTSTRAP_FULL_BODY_MAX_TOKENS = 8_192
 
 
+class SkillForgeBudgetsConfig(_Base):
+    """Limits for skill activation and discovery."""
+
+    startup_metadata_max_pct: float = Field(default=0.02, ge=0, le=1)
+    startup_metadata_fallback_chars: int = Field(default=8000, ge=0)
+    startup_metadata_max_tokens: int = Field(default=10000, ge=0)
+    explicit_stack_max: int = Field(default=5, ge=0)
+    session_start_skills: list[str] = Field(default_factory=list)
+    session_start_warn_tokens: int = Field(default=24000, ge=0)
+    auto_inject_max_per_turn: int = Field(default=3, ge=0)
+    read_skill_max_per_session: int | None = Field(default=None, ge=0)
+    supporting_files_sample_limit: int = Field(default=10, ge=0)
+
+
+class SkillForgeSafetyConfig(_Base):
+    """Safety settings for the skill engine."""
+
+    strict_plugin_negotiation: bool = True
+    strip_untrusted_execution_controls: bool = True
+    materialization_root: str = "~/.raven/r"
+    blob_cache_root: str = "~/.raven/skillpack/blobs"
+    run_dir_retention_hours: int = Field(default=24, ge=0)
+    cleanup_materialized_on_exit: bool = True
+
+
 class SkillForgeConfig(_Base):
     """SkillForge configuration.
 
@@ -1256,6 +1281,12 @@ class SkillForgeConfig(_Base):
     are placeholders from the original spec. No local code reads them;
     preserved for now to avoid breaking user configs.
     """
+
+    engine: Literal["legacy", "shadow", "v2"] = "legacy"
+    shadow_timeout_ms: int = Field(default=25, ge=0)
+    shadow_log_path: str = "~/.raven/telemetry/skill_shadow_diffs.jsonl"
+    budgets: SkillForgeBudgetsConfig = Field(default_factory=SkillForgeBudgetsConfig)
+    safety: SkillForgeSafetyConfig = Field(default_factory=SkillForgeSafetyConfig)
 
     # --- Master switch + location ---
     enabled: bool = True

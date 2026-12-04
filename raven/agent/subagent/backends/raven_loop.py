@@ -723,14 +723,17 @@ class RavenLoopBackend:
         # A resumed instance brings its own history, system prompt included;
         # rebuilding the prompt here would append a second system turn. A
         # fresh run's prompt carries the role's skill whitelist.
+        from raven.skills.protocol import LegacySkillEngine
+
         messages: list[dict[str, Any]] = (
             list(history)
             if history
             else [
                 {
                     "role": "system",
-                    "content": build_subagent_prompt(
-                        self.agent_home, workspace, tools.tool_names, self.skills_allow, catalog=skill_catalog
+                    "content": LegacySkillEngine().build_subagent_prompt(
+                        build_subagent_prompt, self.agent_home, workspace, tools.tool_names, self.skills_allow,
+                        catalog=skill_catalog,
                     )
                     + _autopilot_subagent_rule(),
                 }
@@ -782,7 +785,7 @@ class RavenLoopBackend:
                     return str(intake["reply"])
                 if isinstance(intake.get("text"), str):
                     task = intake["text"]
-        user_content = with_attachment_note(task, media)
+        user_content = with_attachment_note(LegacySkillEngine.resolve_input(task, "subagent_loop").remainder_text, media)
         if not history:
             user_content = with_runtime_context(build_runtime_context(datetime.now, None, None), user_content)
         messages.append({"role": "user", "content": user_content})

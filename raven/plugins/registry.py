@@ -60,6 +60,10 @@ class PluginError(Exception):
     CLI / host startup can render a unified diagnostic banner."""
 
 
+class PluginNegotiationError(PluginError):
+    """The selected skill engine is missing or incompatible."""
+
+
 class PluginConflictError(PluginError):
     """Two activated plugins contributed the same name into one slot."""
 
@@ -108,6 +112,8 @@ class PluginRegistry:
         self._tool_gates: dict[str, _ActivatedFactory] = {}
         self._session_observers: dict[str, _ActivatedFactory] = {}
         self._onboard: dict[str, _ActivatedFactory] = {}
+        self._skill_engines: dict[str, _ActivatedFactory] = {}
+        self._slash_commands: dict[str, _ActivatedFactory] = {}
         self._failures: dict[str, PluginActivationFailure] = {}
 
     # ── Activation ───────────────────────────────────────────────
@@ -117,6 +123,7 @@ class PluginRegistry:
         discovered: list[DiscoveredPlugin],
         *,
         disabled: frozenset[str] = frozenset(),
+        skill_engine: str = "legacy",
     ) -> None:
         """Resolve and register every contribution from every admitted plugin.
 
@@ -127,6 +134,8 @@ class PluginRegistry:
         """
         for d in discovered:
             mf = d.manifest
+            if skill_engine == "legacy" and mf.id == "raven-skill-kernel":
+                continue
             if mf.id in disabled:
                 logger.info("plugin %s disabled by user config", mf.id)
                 continue
@@ -134,7 +143,7 @@ class PluginRegistry:
             snapshot = [dict(t) for t in tables]
             path_len = len(sys.path)
             try:
-                self._activate_one(mf, source=d.source, location=d.location)
+                self._activate_one(mf, source=d.source, location=d.location, skill_engine=skill_engine)
             except PluginError as e:
                 for table, before in zip(tables, snapshot):
                     table.clear()
@@ -146,6 +155,73 @@ class PluginRegistry:
                 self._failures[mf.id] = PluginActivationFailure(plugin_id=mf.id, reason=str(e), manifest=mf)
                 logger.warning("plugin %s was not activated: %s", mf.id, e)
 
+    def negotiate_skill_engine(self, engine: str) -> Callable[..., Any] | None:
+        """Require a compatible activated engine for non-legacy operation."""
+        if engine == "legacy":
+            return None
+        from raven.skills.protocol import SKILL_ENGINE_API_VERSION
+
+        name = "v2" if engine == "shadow" else engine
+        activated = self._skill_engines.get(name)
+        remediation = 'set skillForge.engine = "legacy" or install/upgrade raven-skill-kernel'
+        if activated is None:
+            raise PluginNegotiationError(
+                f"skill engine {engine!r} is not available; {remediation}"
+            )
+        manifest = self._manifests[activated.plugin_id]
+        contribution = next(c for c in manifest.contributes.skill_engines if c.id == name)
+        if (
+            manifest.skill_engine_api_version not in (None, SKILL_ENGINE_API_VERSION)
+            or contribution.api_version != SKILL_ENGINE_API_VERSION
+        ):
+            raise PluginNegotiationError(
+                f"skill engine {engine!r} has an incompatible API version; {remediation}"
+            )
+        return activated.factory
+
+    def skill_engine_names(self) -> list[str]:
+        return sorted(self._skill_engines)
+
+    def slash_command_provider_names(self) -> list[str]:
+        return sorted(self._slash_commands)
+
+    def get_slash_command_provider(self, name: str) -> Callable[..., Any]:
+        try:
+            return self._slash_commands[name].factory
+        except KeyError as exc:
+            raise PluginNotFoundError(f"no slash command provider named {name!r}") from exc
+
+    def build_skill_engine(self, mode: str, *, config: dict[str, Any], services: ServiceLocator) -> Any:
+        from raven.skills.protocol import LegacySkillEngine, SKILL_ENGINE_API_VERSION, SkillActivation
+
+        factory = self.negotiate_skill_engine(mode)
+        if factory is None:
+            return LegacySkillEngine()
+        entry = self._skill_engines["v2" if mode == "shadow" else mode]
+        try:
+            engine = factory(self._skill_context(entry, config, services))
+        except Exception as exc:
+            raise PluginNegotiationError(
+                f'could not build skill engine {mode!r}; set skillForge.engine = "legacy" '
+                'or install/upgrade raven-skill-kernel',
+            ) from exc
+        if not isinstance(engine, SkillActivation) or engine.api_version != SKILL_ENGINE_API_VERSION:
+            raise PluginNegotiationError(
+                f'invalid skill engine {mode!r}; set skillForge.engine = "legacy" '
+                'or install/upgrade raven-skill-kernel',
+            )
+        return engine
+
+    def build_slash_command_provider(self, name: str, *, config: dict[str, Any], services: ServiceLocator) -> Any:
+        factory = self.get_slash_command_provider(name)
+        return factory(self._skill_context(self._slash_commands[name], config, services))
+
+    def _skill_context(self, entry: _ActivatedFactory, config: dict[str, Any], services: ServiceLocator) -> PluginContext:
+        return PluginContext(
+            config=self._admit(entry, config), services=services,
+            logger=logging.getLogger(f"raven.plugins.{entry.plugin_id}"),
+        )
+
     def _tables(self) -> list[dict[str, Any]]:
         return [
             self._manifests,
@@ -156,6 +232,8 @@ class PluginRegistry:
             self._tool_gates,
             self._session_observers,
             self._onboard,
+            self._skill_engines,
+            self._slash_commands,
         ]
 
     def _activate_one(
@@ -164,6 +242,7 @@ class PluginRegistry:
         *,
         source: ManifestOrigin,
         location: Path | None,
+        skill_engine: str,
     ) -> None:
         if mf.id in self._manifests:
             # Discovery should have deduped this already; defensive.
@@ -273,6 +352,22 @@ class PluginRegistry:
                 factory=factory,
             )
             logger.debug("registered onboard %s from %s", step.name, mf.id)
+
+        for contributions, table, reference in (
+            (mf.contributes.skill_engines if skill_engine != "legacy" else (), self._skill_engines, "entrypoint"),
+            (mf.contributes.slash_commands if skill_engine != "legacy" else (), self._slash_commands, "provider"),
+        ):
+            for contribution in contributions:
+                if contribution.id in table:
+                    prev = table[contribution.id]
+                    raise PluginConflictError(
+                        f"contribution {contribution.id!r} contributed by both {prev.plugin_id!r} and {mf.id!r}",
+                    )
+                table[contribution.id] = _ActivatedFactory(
+                    plugin_id=mf.id,
+                    name=contribution.id,
+                    factory=self._resolve_factory(mf.id, getattr(contribution, reference)),
+                )
 
     @staticmethod
     def _ensure_importable(source: ManifestOrigin, location: Path | None) -> None:

@@ -36,7 +36,9 @@ import logging
 from dataclasses import replace
 from typing import Iterable
 
-from raven.contracts.loop_hooks import AgentHook, AgentHookContext, HookDecision
+from raven.contracts.loop_hooks import (
+    AgentHook, AgentHookContext, AgentSpawnHookContext, HookDecision, SpawnHookDecision,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -76,6 +78,16 @@ class CompositeHook(AgentHook):
     # ─────────────────────────────────────────────────────────────────
     # Phase dispatchers
     # ─────────────────────────────────────────────────────────────────
+
+    async def before_spawn(self, ctx: AgentSpawnHookContext) -> SpawnHookDecision:
+        preload = None
+        for hook in self._hooks:
+            decision = await hook.before_spawn(ctx)
+            if decision.block:
+                return decision
+            if decision.preload is not None:
+                preload = ctx.preload = decision.preload
+        return SpawnHookDecision(preload=preload)
 
     async def before_user_inbound(self, ctx: AgentHookContext) -> HookDecision:
         return await self._run_phase("before_user_inbound", ctx)

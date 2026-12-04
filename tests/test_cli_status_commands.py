@@ -26,6 +26,19 @@ def tmp_config(tmp_path: Path) -> Path:
     set_config_path(None)  # type: ignore[arg-type]
 
 
+def test_status_reports_missing_skill_engine(tmp_config: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from raven.core import plugin_stack
+    from raven.plugins import PluginNegotiationError
+
+    tmp_config.write_text('{"skillForge": {"engine": "v2"}}', encoding="utf-8")
+    def fail(*args, **kwargs):
+        raise PluginNegotiationError("install/upgrade raven-skill-kernel")
+    monkeypatch.setattr(plugin_stack, "build_plugin_registry", fail)
+    result = runner.invoke(app, ["status"])
+    assert result.exit_code == 1
+    assert "install/upgrade raven-skill-kernel" in result.stdout
+
+
 def test_status_help_works() -> None:
     """``raven status --help`` lists the command without error."""
     r = runner.invoke(app, ["status", "--help"])

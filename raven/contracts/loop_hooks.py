@@ -228,6 +228,24 @@ class HookDecision:
 # ---------------------------------------------------------------------------
 
 
+@dataclass
+class AgentSpawnHookContext:
+    """State passed to hooks before launching a subagent."""
+
+    session_key: str
+    request: Any = None
+    preload: Any = None
+
+
+@dataclass(frozen=True)
+class SpawnHookDecision:
+    """Allow, modify, or block a subagent launch."""
+
+    block: bool = False
+    reason: str | None = None
+    preload: Any = None
+
+
 class AgentHook(ABC):
     """Base class for AgentLoop lifecycle hooks.
 
@@ -257,6 +275,10 @@ class AgentHook(ABC):
         a glance).
         """
         return type(self).__name__
+
+    async def before_spawn(self, ctx: AgentSpawnHookContext) -> SpawnHookDecision:
+        """Run before a subagent launch."""
+        return SpawnHookDecision()
 
     # ── User-inbound phase ─────────────────────────────────────────────
 
@@ -397,7 +419,7 @@ class AgentHook(ABC):
 #: fingerprint test (tests/test_agent_hook_contract.py) pins the field and
 #: phase rosters to this number, so growth is a bump a reviewer -- and a
 #: product hook author -- sees, rather than a drift nobody counted.
-FACTORY_LOOP_SURFACE_VERSION = 4
+FACTORY_LOOP_SURFACE_VERSION = 5
 
 __tier__ = "factory_loop"
-__all__ = ["AgentHook", "AgentHookContext", "FACTORY_LOOP_SURFACE_VERSION", "HookDecision"]
+__all__ = ["AgentHook", "AgentHookContext", "AgentSpawnHookContext", "FACTORY_LOOP_SURFACE_VERSION", "HookDecision", "SpawnHookDecision"]

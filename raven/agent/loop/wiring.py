@@ -1900,6 +1900,7 @@ class WiringMixin:
         self.tools.register(
             SpawnTool(
                 manager=self.subagents,
+                before_spawn=self.hooks.before_spawn if self._skill_engine_mode != "legacy" else None,
                 control_advert=lambda: (
                     self.dag_control_advert("cancel_subagent") if self.subagent_control_reachable() else None
                 ),
@@ -1931,6 +1932,7 @@ class WiringMixin:
         self.tools.register(
             SubAgentDagTool(
                 workspace=self.subagents.workspace,
+                before_spawn=self.hooks.before_spawn if self._skill_engine_mode != "legacy" else None,
                 registry=self.subagents.registry,
                 guide_skill_id=self._dag_guide_skill_id(),
                 session_dir=self.sessions.session_dir,
@@ -2252,6 +2254,7 @@ class WiringMixin:
         user_layer = Path(cfg.dir) if cfg.dir else (self.subagents.workspace / "playbooks")
         dag_tool = SubAgentDagTool(
             workspace=self.subagents.workspace,
+            before_spawn=self.hooks.before_spawn if self._skill_engine_mode != "legacy" else None,
             registry=self.subagents.registry,
             guide_skill_id=None,
             session_dir=self.sessions.session_dir,

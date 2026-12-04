@@ -167,6 +167,7 @@ def build_plugin_registry(
         **plugin_discovery_sources(),
         extra_dirs=named_plugin_roots(config),
         disabled=frozenset(config.plugins.disabled),
+        skill_engine=getattr(getattr(config, "skill_forge", None), "engine", "legacy"),
     )
     for failure in registry.activation_failures():
         message = plugin_failure_note(failure)

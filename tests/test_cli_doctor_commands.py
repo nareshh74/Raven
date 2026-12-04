@@ -77,6 +77,29 @@ def healthy_config(tmp_config: Path, tmp_path: Path) -> Path:
 # --------------------------------------------------------------------------- help
 
 
+@pytest.mark.parametrize("json_output", [False, True])
+def test_doctor_reports_missing_skill_engine(
+    healthy_config: Path, monkeypatch: pytest.MonkeyPatch, json_output: bool,
+) -> None:
+    from raven.core import plugin_stack
+    from raven.plugins import PluginNegotiationError
+
+    data = json.loads(healthy_config.read_text(encoding="utf-8"))
+    data["skillForge"] = {"engine": "v2"}
+    healthy_config.write_text(json.dumps(data), encoding="utf-8")
+
+    def fail(*args, **kwargs):
+        raise PluginNegotiationError("install/upgrade raven-skill-kernel")
+
+    monkeypatch.setattr(plugin_stack, "build_plugin_registry", fail)
+    result = runner.invoke(app, ["doctor", *( ["--json"] if json_output else [] )])
+    assert result.exit_code == 1
+    if json_output:
+        assert json.loads(result.stdout)["skill_engine_error"] == "install/upgrade raven-skill-kernel"
+    else:
+        assert "install/upgrade raven-skill-kernel" in result.stdout
+
+
 def test_doctor_help_lists_all_flags() -> None:
     """``--help`` exposes the full flag surface."""
     r = runner.invoke(app, ["doctor", "--help"])
