@@ -3156,6 +3156,9 @@ class AcpAgentBackend:
         """
         if journal is None or start is None:
             return {}
+        flush = getattr(journal, "flush", None)
+        if callable(flush):
+            flush()
         initialize = getattr(connection, "initialize", None)
         info = initialize.get("agentInfo") if isinstance(initialize, dict) else None
         return {

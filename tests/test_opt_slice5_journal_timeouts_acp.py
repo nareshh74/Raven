@@ -330,3 +330,135 @@ async def test_pool_idle_reaper_deadline_sleep_and_immediate_wake(monkeypatch: p
     assert elapsed < 1.0
     assert worker.closed is True
     assert loop not in pool._idle_wakes
+
+
+async def test_pool_idle_sleep_skips_non_closable_and_backs_off_resident_work(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pool = AcpConnectionPool()
+    monkeypatch.setattr(pool_mod, "_IDLE_CHECK_MIN_S", 1.0)
+    monkeypatch.setattr(pool_mod, "_IDLE_CHECK_MAX_S", 60.0)
+    budget = 120.0
+    expected_max_wait = 30.0
+    loop = asyncio.get_running_loop()
+
+    class _Worker:
+        def __init__(self, *, busy: bool = False, resident: bool = False) -> None:
+            self.name = "agent"
+            self.alive = True
+            self.busy = busy
+            self.idle_seconds = 500.0
+            self.resident = resident
+            self.resident_calls = 0
+
+        async def request(self, method: str, params: dict[str, Any], *, timeout: float) -> dict[str, Any]:
+            self.resident_calls += 1
+            return {"resident": self.resident}
+
+        async def close(self) -> None:
+            self.alive = False
+
+    def _conn(worker: _Worker, *, initialize: dict[str, Any] | None = None, seen: tuple[str, ...] = ()) -> _Connection:
+        router = _SessionRouter("agent")
+        for sid in seen:
+            router.seen.add(sid)
+        c = _Connection(worker, router, _SessionElicitors("agent"), initialize=initialize)
+        c.leased_at = time.monotonic() - 500.0
+        return c
+
+    busy_conn = _conn(_Worker(busy=True), initialize={"agentCapabilities": {"loadSession": True}})
+    pool._connections["busy"] = {("", "", ""): busy_conn}
+    assert pool._next_idle_sleep(loop, budget) == expected_max_wait
+    pool._connections.clear()
+
+    held_conn = _conn(_Worker(), initialize={"agentCapabilities": {"loadSession": True}})
+    async with held_conn.session_lock("s1"):
+        pool._connections["held"] = {("", "", ""): held_conn}
+        assert pool._next_idle_sleep(loop, budget) == expected_max_wait
+    pool._connections.clear()
+
+    stateless_conn = _conn(_Worker(), initialize={"agentCapabilities": {}}, seen=("s1",))
+    pool._connections["no-reopen"] = {("", "", ""): stateless_conn}
+    assert pool._next_idle_sleep(loop, budget) == expected_max_wait
+    pool._connections.clear()
+
+    resident_worker = _Worker(resident=True)
+    resident_conn = _conn(
+        resident_worker,
+        initialize={
+            "agentCapabilities": {
+                "loadSession": True,
+                "_meta": {"raven.residentWork": True},
+            }
+        },
+    )
+    pool._connections["resident"] = {("", "", ""): resident_conn}
+    assert await pool.close_idle(budget) == []
+    assert resident_worker.resident_calls == 1
+    assert resident_conn._idle_backoff_until is not None
+    sleep_after_close = pool._next_idle_sleep(loop, budget)
+    assert 25.0 <= sleep_after_close <= expected_max_wait
+
+
+def test_journal_frames_flushes_buffered_updates_and_bind_respects_full(tmp_path: Path) -> None:
+    path = tmp_path / "frames.jsonl"
+    j = FrameJournal(path, max_bytes=4096)
+    start = j.offset
+    j.note("in", frame={"method": "session/update", "params": {"text": "buffered-tail"}})
+    assert j._buffered_bytes > 0
+
+    conn = SimpleNamespace(initialize={"agentInfo": {"name": "stub"}}, handshake_bytes=0)
+    frames = acp_agent_mod.AcpAgentBackend._frames(j, conn, "s1", start)
+    assert j._buffered_bytes == 0
+    raw = path.read_bytes()
+    assert frames["end"] == len(raw)
+    sliced = raw[frames["start"] : frames["end"]].decode("utf-8")
+    assert "buffered-tail" in sliced
+    j.close()
+
+    full_path = tmp_path / "full_bind.jsonl"
+    jf = FrameJournal(full_path, max_bytes=200)
+    for i in range(10):
+        jf.note("in", frame={"method": "session/update", "params": {"i": i, "pad": "x" * 40}})
+    assert jf._full is True
+    size_before = full_path.stat().st_size
+    offset_before = jf.offset
+    jf.bind({"task_id": "t-after-full"})
+    assert full_path.stat().st_size == size_before
+    assert jf.offset == offset_before
+    records = [json.loads(line) for line in full_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert sum(1 for r in records if r["_type"] == journal_mod.MARKER) == 1
+    jf.close()
+
+
+async def test_pool_idle_loop_atomic_exit_allows_clean_rewatch(monkeypatch: pytest.MonkeyPatch) -> None:
+    pool = AcpConnectionPool()
+    monkeypatch.setattr(AcpConnectionPool, "_idle_budget", staticmethod(lambda: 10.0))
+    loop = asyncio.get_running_loop()
+
+    pool._watch_idle()
+    first_task = pool._idle_tasks[loop]
+    await first_task
+    assert loop not in pool._idle_tasks
+    assert loop not in pool._idle_wakes
+
+    class _Worker:
+        name = "agent"
+        alive = True
+        busy = False
+        idle_seconds = 0.0
+
+        async def close(self) -> None:
+            self.alive = False
+
+    conn = _Connection(_Worker(), _SessionRouter("agent"), _SessionElicitors("agent"))
+    pool._connections["agent"] = {("", "", ""): conn}
+    pool._watch_idle()
+    second_task = pool._idle_tasks[loop]
+    assert second_task is not first_task
+    assert not second_task.done()
+    assert loop in pool._idle_wakes
+
+    await pool.close_all()
+    assert loop not in pool._idle_tasks
+    assert loop not in pool._idle_wakes

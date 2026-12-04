@@ -171,6 +171,8 @@ class FrameJournal:
     @property
     def offset(self) -> int:
         """Bytes written so far -- the cursor a call marks its range with."""
+        if self._buffered_bytes > 0:
+            self.flush()
         return self._offset
 
     def _open(self) -> TextIO | None:
@@ -206,8 +208,9 @@ class FrameJournal:
 
         Called from the connection's read loop and from whichever task is
         sending, so it is synchronous and short: one ``json.dumps`` and one
-        line-buffered write, which flushes on the newline so a killed process
-        keeps everything up to its last complete line.
+        buffered write. Flushes are batched by byte and time thresholds, and
+        forced on ``err`` frames, ``CALL``/terminal frames, truncation, offset
+        reads, explicit ``flush()``, and ``close()``.
         """
         if self._closed or self._full:
             return
@@ -238,6 +241,8 @@ class FrameJournal:
         and for a stateless agent, which never registers an instance row, that
         join has no other side.
         """
+        if self._closed or self._full:
+            return
         if identity:
             self._write({"_type": CALL, "timestamp": _stamp(), **dict(identity)})
 
