@@ -6,6 +6,7 @@ import os
 import re
 import shutil
 import sys
+import threading
 from collections.abc import Iterable, Iterator, Mapping
 from pathlib import Path
 from typing import Any, Literal, NamedTuple
@@ -138,12 +139,15 @@ __all__ = [
     "ConfigReadError",
     "get_config_path",
     "load_config",
+    "load_config_cached",
     "raven_home",
     "read_raw_or_raise",
     "set_config_path",
 ]
 
 _warned_paths: set[str] = set()
+_config_cache: dict[str, tuple[bytes, Config]] = {}
+_config_cache_lock = threading.Lock()
 
 # User-facing lines produced by a migration that actually changed something,
 # waiting to be printed by whichever CLI entry point owns the terminal.
@@ -464,6 +468,8 @@ def _persist_migrations(path: Path, from_version: int = 0, *, refresh_interprete
     except OSError as exc:
         logging.getLogger(__name__).debug("Could not persist config migration to %s: %s", path, exc)
         return
+    finally:
+        _invalidate_config_cache(path)
 
     if parsed:
         target = CURRENT_CONFIG_VERSION
@@ -603,6 +609,63 @@ def load_config(config_path: Path | None = None) -> Config:
     return config
 
 
+_ORIG_LOAD_CONFIG = load_config
+
+
+def _invalidate_config_cache(path: Path | None = None) -> None:
+    with _config_cache_lock:
+        if path is None:
+            _config_cache.clear()
+        else:
+            try:
+                _config_cache.pop(str(path.resolve()), None)
+            except OSError:
+                _config_cache.clear()
+
+
+def _snapshot(path: Path) -> tuple[tuple[int, int], bytes] | None:
+    try:
+        st = path.stat()
+        return (st.st_mtime_ns, st.st_size), path.read_bytes()
+    except OSError:
+        return None
+
+
+def load_config_cached(config_path: Path | None = None) -> Config:
+    """Return a read-only Config snapshot, reusing it while the file bytes are unchanged.
+
+    Freshness is decided by the raw bytes, so same-tick same-length rewrites and
+    writers that bypass ``save_config`` are always seen. ``load_config`` reads
+    only this file (plus migration side files, which matter on the first load),
+    no environment overlay. Callers must not mutate the result.
+    """
+    if load_config is not _ORIG_LOAD_CONFIG:  # a test patched the loader: honour it
+        return load_config(config_path)
+    path = config_path or get_config_path()
+    try:
+        cache_key = str(path.resolve())
+    except OSError:
+        return load_config(config_path)
+    pre = _snapshot(path)
+    if pre is None:
+        _invalidate_config_cache(path)
+        return load_config(config_path)
+    with _config_cache_lock:
+        cached = _config_cache.get(cache_key)
+        if cached is not None and cached[0] == pre[1]:
+            return cached[1]
+    config = load_config(config_path)
+    post = _snapshot(path)
+    # Store only if the file did not move during the load (a migration rewrite
+    # or another writer): the next call then caches the settled file.
+    if post is not None and post == pre:
+        with _config_cache_lock:
+            _config_cache[cache_key] = (pre[1], config)
+    else:
+        _invalidate_config_cache(path)
+    return config
+
+
 def save_config(config: Config, config_path: Path | None = None) -> None:
     """
     Save configuration to file.
@@ -627,6 +690,7 @@ def save_config(config: Config, config_path: Path | None = None) -> None:
 
     data = config.model_dump(by_alias=True, exclude_defaults=True)
     atomic_replace(path, json.dumps(data, indent=2, ensure_ascii=False))
+    _invalidate_config_cache(path)
 
 
 def _migrate_retired_gateway_web(data: dict[str, Any], *, notify: bool = False) -> bool:

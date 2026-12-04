@@ -1132,7 +1132,9 @@ async def _replannable_tool(
     await _wait_until(lambda: bool(tool._desks))
     run_id = next(iter(tool._desks))
     await _wait_until(
-        lambda: tool._desks[run_id].is_open("a") and tool._run_contexts[run_id].state.status.get("b") == "completed"
+        lambda: tool._desks[run_id].is_open("a")
+        and tool._run_contexts[run_id].state.status.get("b") == "completed"
+        and "b" not in tool._run_contexts[run_id].state.active_attempts
     )
     live = await read_run_reconciled(tool, run_id, None, live_runs=lambda: set(tool.active_run_ids()))
     return tool, run_id, live

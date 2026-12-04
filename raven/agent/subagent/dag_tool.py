@@ -1567,31 +1567,41 @@ class SubAgentDagTool(Tool):
         if not enabled_names:
             return nodes
         roster_text = self._registry.roster_text()
-        resolved: list[dict] = []
-        for raw in nodes:
+        resolved: list[dict] = list(nodes)
+        pending: list[tuple[int, dict, str]] = []
+        for idx, raw in enumerate(nodes):
             if not isinstance(raw, dict):
-                resolved.append(raw)
                 continue
             val = raw.get("subagent")
             if isinstance(val, str):
                 val = val.strip()
             if val is not None and val != "" and val != "auto":
-                resolved.append(raw)
                 continue
             pinned = self._pinned_node_agent(conversation, raw.get("instance"))
             if pinned is not None:
-                resolved.append({**raw, "subagent": pinned})
+                resolved[idx] = {**raw, "subagent": pinned}
                 continue
             summary = str(raw.get("node_summary") or raw.get("nodeSummary") or "").strip()
             prompt = str(raw.get("prompt_template") or raw.get("promptTemplate") or "").strip()
             parts = [p for p in (task_summary.strip(), summary, prompt) if p]
-            task_text = "\n\n".join(parts)
-            chosen = await select_specialist_with_decision_model(
-                binding,
-                task_text,
-                roster_text,
-                enabled_names,
-            )
+            pending.append((idx, raw, "\n\n".join(parts)))
+
+        if not pending:
+            return resolved
+
+        sem = asyncio.Semaphore(8)
+
+        async def _select_one(task_text: str) -> str | None:
+            async with sem:
+                return await select_specialist_with_decision_model(
+                    binding,
+                    task_text,
+                    roster_text,
+                    enabled_names,
+                )
+
+        choices = await asyncio.gather(*(_select_one(task_text) for _, _, task_text in pending))
+        for (idx, raw, _), chosen in zip(pending, choices):
             if chosen is not None and chosen not in enabled_names:
                 chosen = None
             if chosen is None and GENERIC_AGENT in enabled_names:
@@ -1599,12 +1609,12 @@ class SubAgentDagTool(Tool):
             if chosen is not None:
                 updated = dict(raw)
                 updated["subagent"] = chosen
-                resolved.append(updated)
+                resolved[idx] = updated
             else:
                 updated = dict(raw)
                 if isinstance(updated.get("subagent"), str) and updated["subagent"].strip() == "auto":
                     updated["subagent"] = ""
-                resolved.append(updated)
+                resolved[idx] = updated
         return resolved
 
     def _node_schema(self) -> dict[str, Any]:
@@ -3030,6 +3040,10 @@ class SubAgentDagTool(Tool):
         return SessionNodes(owner=dict(known.owner), state=state, has_output=has_output)
 
     async def _node_backend(self, node: DagNodeSpec) -> tuple[Any, list[str]]:
+        row, backend = self._node_check(node)
+        return await self._node_grant(node, row, backend)
+
+    def _node_check(self, node: DagNodeSpec) -> tuple[Any, Any]:
         """One node's dispatch backend, and the downgrade notices it earned.
 
         The single site both a submission and a reassignment build from. A node
@@ -3049,6 +3063,9 @@ class SubAgentDagTool(Tool):
         backend = self._resolve_node(node)
         if backend is None:
             raise DagValidationError(f"node '{node.id}' names unknown subagent '{node.subagent}'")
+        return row, backend
+
+    async def _node_grant(self, node: DagNodeSpec, row: Any, backend: Any) -> tuple[Any, list[str]]:
         notices: list[str] = []
         resolver = getattr(backend, "resolve_mcp_grant", None)
         if row.injectable.mcps and resolver is not None:
@@ -3119,8 +3136,40 @@ class SubAgentDagTool(Tool):
         # which a backgrounded call has already returned from. Checked here
         # as well so a misspelled name is still a refusal the model can fix
         # in the same turn, not an announcement a turn later.
-        for node in spec.nodes:
-            backend, node_notices = await self._node_backend(node)
+        sem = asyncio.Semaphore(8)
+
+        async def _resolve_backend(node: DagNodeSpec, row: Any, backend: Any) -> tuple[Any, list[str]]:
+            async with sem:
+                return await self._node_grant(node, row, backend)
+
+        checked = [(node, *self._node_check(node)) for node in spec.nodes]  # fail fast, in order
+        # A node with no MCP grant to resolve never suspends: run it inline, as
+        # before, so the common path yields to the loop exactly as it used to.
+        results: list[Any] = [None] * len(checked)
+        slow: list[int] = []
+        for i, (node, row, backend) in enumerate(checked):
+            if row.injectable.mcps and getattr(backend, "resolve_mcp_grant", None) is not None:
+                slow.append(i)
+            else:
+                try:
+                    results[i] = await self._node_grant(node, row, backend)
+                except Exception as exc:  # noqa: BLE001 - re-raised in input order below
+                    results[i] = exc
+        tasks = [asyncio.ensure_future(_resolve_backend(*checked[i])) for i in slow]
+        try:
+            gathered = await asyncio.gather(*tasks, return_exceptions=True)
+        except BaseException:  # cancelled: stop the siblings, never swallow it
+            for t in tasks:
+                t.cancel()
+            raise
+        for i, r in zip(slow, gathered):
+            if isinstance(r, asyncio.CancelledError):
+                raise r
+            results[i] = r
+        for node, result in zip(spec.nodes, results):
+            if isinstance(result, BaseException):
+                raise result
+            backend, node_notices = result
             notices.extend(node_notices)
             if worker := workers.get(node.id):
                 backend = _WorkerBackend(backend, charter=worker.charter, payload=worker.payload)

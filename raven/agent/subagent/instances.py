@@ -17,14 +17,17 @@ import uuid
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
+import threading
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 
 from loguru import logger
 
 from raven.config.agent_names import canonical_agent_name
 from raven.utils.atomic_io import atomic_replace, write_transaction
 from raven.utils.paths import mint_slug
+
+_T = TypeVar("_T")
 
 _FILENAME = "subagent_instances.json"
 
@@ -114,6 +117,8 @@ class InstanceRegistry:
     def __init__(self, path: Path | None = None) -> None:
         self._path = path or default_registry_path()
         self._lock = asyncio.Lock()
+        # Guards _records/_stamp/file I/O between the worker thread and sync readers.
+        self._state_lock = threading.RLock()
         self._records: dict[_Key, dict[str, Any]] | None = None
         self._stamp: tuple[int, int] | None = None
 
@@ -185,6 +190,14 @@ class InstanceRegistry:
         # Our own write is not a reason to re-read on the next call.
         self._stamp = self._file_stamp()
 
+    async def _run_io(self, fn: Callable[[], _T]) -> _T:
+        def _locked() -> _T:
+            with self._state_lock:
+                return fn()
+
+        async with self._lock:
+            return await asyncio.to_thread(_locked)
+
     async def lookup(self, session_key: str, agent: str, handle: str, *, kind: str = "cli") -> str | None:
         """The transport session id bound to this handle, or ``None``.
 
@@ -193,16 +206,20 @@ class InstanceRegistry:
         over another -- a cli session id cannot be resumed by ``session/load``.
         Defaults to ``cli`` so every existing caller keeps its behaviour.
         """
-        async with self._lock:
-            rec = self._load().get((session_key, canonical_agent_name(agent), handle))
+        key = (session_key, canonical_agent_name(agent), handle)
+        rec = await self._run_io(lambda: self._load().get(key))
         if not rec or rec.get("kind") != kind:
             return None
         return rec.get("agentId")
 
     async def commit(self, session_key: str, agent: str, handle: str, agent_id: str, *, kind: str = "cli") -> None:
-        async with self._lock:
+        key = (session_key, canonical_agent_name(agent), handle)
+
+        def _op() -> None:
             with write_transaction(self._path):
-                self._bind(self._load(), (session_key, canonical_agent_name(agent), handle), agent_id, kind)
+                self._bind(self._load(), key, agent_id, kind)
+
+        await self._run_io(_op)
 
     async def bind_if_absent(
         self, session_key: str, agent: str, handle: str, agent_id: str, *, kind: str = "cli"
@@ -224,16 +241,19 @@ class InstanceRegistry:
         ``running`` the manager put on it when the turn began -- or the
         instance reads as interrupted after a reply that was announced.
         """
-        async with self._lock:
+        key = (session_key, canonical_agent_name(agent), handle)
+
+        def _op() -> str:
             with write_transaction(self._path):
                 records = self._load()
-                key = (session_key, canonical_agent_name(agent), handle)
                 rec = records.get(key)
                 if rec and rec.get("kind") == kind and rec.get("agentId") and rec["agentId"] != agent_id:
                     return str(rec["agentId"])
                 # Unbound, or bound to this very id: this run's own row either way.
                 self._bind(records, key, agent_id, kind)
                 return agent_id
+
+        return await self._run_io(_op)
 
     def _bind(self, records: dict[_Key, dict[str, Any]], key: _Key, agent_id: str, kind: str) -> None:
         """Write ``key``'s binding into ``records`` and to disk; the caller holds the lock and the transaction."""
@@ -272,7 +292,8 @@ class InstanceRegistry:
         erase the session id ``commit`` already stored for that handle.
         """
         agent = canonical_agent_name(agent)
-        async with self._lock:
+
+        def _op() -> None:
             with write_transaction(self._path):
                 records = self._load()
                 key = (session_key, agent, handle)
@@ -300,6 +321,8 @@ class InstanceRegistry:
                         "will not survive restart): {}",
                         e,
                     )
+
+        await self._run_io(_op)
 
     async def upsert_dag_node(
         self,
@@ -340,7 +363,8 @@ class InstanceRegistry:
         """
         agent = canonical_agent_name(agent)
         handle = f"{run_id}/{node_id}"
-        async with self._lock:
+
+        def _op() -> None:
             with write_transaction(self._path):
                 records = self._load()
                 key = (session_key, agent, handle)
@@ -369,6 +393,8 @@ class InstanceRegistry:
                         "will not survive restart): {}",
                         e,
                     )
+
+        await self._run_io(_op)
 
     async def move_dag_node(
         self,
@@ -411,7 +437,8 @@ class InstanceRegistry:
         old_agent = canonical_agent_name(old_agent)
         new_agent = canonical_agent_name(new_agent)
         handle = f"{run_id}/{node_id}"
-        async with self._lock:
+
+        def _op() -> None:
             with write_transaction(self._path):
                 records = self._load()
                 previous = records.pop((session_key, old_agent, handle), None)
@@ -439,6 +466,8 @@ class InstanceRegistry:
                     self._records = None
                     raise
 
+        await self._run_io(_op)
+
     async def move_dag_node_run(
         self, session_key: str, *, agent: str, node_id: str, old_run_id: str, new_run_id: str
     ) -> None:
@@ -456,7 +485,8 @@ class InstanceRegistry:
         agent = canonical_agent_name(agent)
         old_handle = f"{old_run_id}/{node_id}"
         new_handle = f"{new_run_id}/{node_id}"
-        async with self._lock:
+
+        def _op() -> None:
             with write_transaction(self._path):
                 records = self._load()
                 source = records.pop((session_key, agent, old_handle), None)
@@ -476,6 +506,8 @@ class InstanceRegistry:
                     self._records = None
                     raise
 
+        await self._run_io(_op)
+
     async def link_dag_node(self, session_key: str, agent: str, handle: str, run_id: str, node_id: str) -> None:
         """Mark the instance a DAG node is running on as belonging to that node.
 
@@ -493,7 +525,8 @@ class InstanceRegistry:
         report the graph twice.
         """
         agent = canonical_agent_name(agent)
-        async with self._lock:
+
+        def _op() -> None:
             with write_transaction(self._path):
                 records = self._load()
                 key = (session_key, agent, handle)
@@ -524,6 +557,8 @@ class InstanceRegistry:
                         e,
                     )
 
+        await self._run_io(_op)
+
     async def unbind(self, session_key: str, agent: str, handle: str) -> bool:
         """Drop only the transport session id, keeping the instance itself.
 
@@ -534,10 +569,11 @@ class InstanceRegistry:
         recovering it, and permanently if that turn then failed, since only a
         *successful* turn commits the replacement id.
         """
-        async with self._lock:
+        key = (session_key, canonical_agent_name(agent), handle)
+
+        def _op() -> bool:
             with write_transaction(self._path):
                 records = self._load()
-                key = (session_key, canonical_agent_name(agent), handle)
                 rec = records.get(key)
                 if rec is None or rec.get("agentId") is None:
                     return False
@@ -550,13 +586,16 @@ class InstanceRegistry:
                     )
                 return True
 
+        return await self._run_io(_op)
+
     async def forget(self, session_key: str, agent: str, handle: str) -> bool:
         """Drop one record (e.g. after its CLI-side session was pruned). Returns
         whether a record was actually removed."""
-        async with self._lock:
+        key = (session_key, canonical_agent_name(agent), handle)
+
+        def _op() -> bool:
             with write_transaction(self._path):
                 records = self._load()
-                key = (session_key, canonical_agent_name(agent), handle)
                 if key not in records:
                     return False
                 del records[key]
@@ -568,9 +607,12 @@ class InstanceRegistry:
                     )
                 return True
 
+        return await self._run_io(_op)
+
     async def delete_session(self, session_key: str) -> int:
         """Drop every record for a deleted chat session. Returns the count removed."""
-        async with self._lock:
+
+        def _op() -> int:
             with write_transaction(self._path):
                 records = self._load()
                 doomed = [k for k in records if k[0] == session_key]
@@ -586,9 +628,12 @@ class InstanceRegistry:
                         )
                 return len(doomed)
 
+        return await self._run_io(_op)
+
     def list_instances(self, session_key: str | None = None) -> list[dict[str, Any]]:
         """Most-recently-used first, optionally scoped to one session."""
-        records = list(self._load().values())
+        with self._state_lock:
+            records = [dict(r) for r in self._load().values()]
         if session_key is not None:
             records = [r for r in records if r.get("sessionKey") == session_key]
         return sorted(records, key=lambda r: r.get("updatedAtMs") or 0, reverse=True)
