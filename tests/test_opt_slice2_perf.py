@@ -240,3 +240,16 @@ def test_perf5_mcp_config_changed_skips_redundant_model_dump_and_detects_edit() 
     assert mgr.config_changed({"s1": edited}) is True
     assert srv.dump_calls == 1
     assert edited.dump_calls == 1
+
+
+def test_perf5_save_config_invalidates_cached_snapshot(tmp_path: Path) -> None:
+    cfg_path = tmp_path / "config.json"
+    cfg_path.write_text(json.dumps({"acp": {"maxBackgroundHoldSeconds": 120}}), encoding="utf-8")
+    config_loader._invalidate_config_cache(cfg_path)
+
+    first = config_loader.load_config_cached(cfg_path)
+    updated = first.model_copy(deep=True)
+    updated.acp.max_background_hold_seconds = 333
+    config_loader.save_config(updated, cfg_path)
+
+    assert config_loader.load_config_cached(cfg_path).acp.max_background_hold_seconds == 333

@@ -6,6 +6,7 @@ import os
 import re
 import shutil
 import sys
+import threading
 from collections.abc import Iterable, Iterator, Mapping
 from pathlib import Path
 from typing import Any, Literal, NamedTuple
@@ -146,6 +147,7 @@ __all__ = [
 
 _warned_paths: set[str] = set()
 _config_cache: dict[str, tuple[tuple[int, int, int, int], Config]] = {}
+_config_cache_lock = threading.Lock()
 
 # User-facing lines produced by a migration that actually changed something,
 # waiting to be printed by whichever CLI entry point owns the terminal.
@@ -466,6 +468,8 @@ def _persist_migrations(path: Path, from_version: int = 0, *, refresh_interprete
     except OSError as exc:
         logging.getLogger(__name__).debug("Could not persist config migration to %s: %s", path, exc)
         return
+    finally:
+        _invalidate_config_cache(path)
 
     if parsed:
         target = CURRENT_CONFIG_VERSION
@@ -614,10 +618,11 @@ def _config_stat_key(path: Path) -> tuple[int, int, int, int] | None:
 
 
 def _invalidate_config_cache(path: Path | None = None) -> None:
-    if path is None:
-        _config_cache.clear()
-    else:
-        _config_cache.pop(str(path.resolve()), None)
+    with _config_cache_lock:
+        if path is None:
+            _config_cache.clear()
+        else:
+            _config_cache.pop(str(path.resolve()), None)
 
 
 def load_config_cached(config_path: Path | None = None) -> Config:
@@ -625,19 +630,21 @@ def load_config_cached(config_path: Path | None = None) -> Config:
     path = config_path or get_config_path()
     cache_key = str(path.resolve())
     stat_key = _config_stat_key(path)
-    if stat_key is not None:
-        cached = _config_cache.get(cache_key)
-        if cached is not None and cached[0] == stat_key:
-            return cached[1]
-    else:
-        _config_cache.pop(cache_key, None)
+    with _config_cache_lock:
+        if stat_key is not None:
+            cached = _config_cache.get(cache_key)
+            if cached is not None and cached[0] == stat_key:
+                return cached[1]
+        else:
+            _config_cache.pop(cache_key, None)
 
     config = load_config(config_path)
     post_stat = _config_stat_key(path)
-    if post_stat is not None:
-        _config_cache[cache_key] = (post_stat, config)
-    else:
-        _config_cache.pop(cache_key, None)
+    with _config_cache_lock:
+        if post_stat is not None:
+            _config_cache[cache_key] = (post_stat, config)
+        else:
+            _config_cache.pop(cache_key, None)
     return config
 
 
