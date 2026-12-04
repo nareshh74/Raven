@@ -1153,7 +1153,14 @@ class AcpClient:
                 # is recorded rather than dropped with only a debug line.
                 if self._journal is not None:
                     self._journal.note("in", frame=frame, session=self._frame_session(frame))
-                await self._dispatch(frame)
+                try:
+                    await self._dispatch(frame)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:  # noqa: BLE001 - one bad frame must not end the read loop
+                    logger.opt(exception=True).warning(
+                        "acp agent {!r}: dropped frame that failed dispatch: {}", self.name, exc
+                    )
                 # Told after the frame is dealt with, so what an endpoint
                 # records as read is what was read: a channel to a machine
                 # keeps the count a later attach goes on from.

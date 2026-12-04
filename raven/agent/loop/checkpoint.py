@@ -169,7 +169,29 @@ _STAGE_INDEX_STALE_SECONDS = 7 * 24 * 3600
 # The staging running on each index, across every service in this process: two
 # services for one directory share the index file, so they share its one run.
 _STAGING: dict[Path, "concurrent.futures.Future[str | None]"] = {}
-_STAGE_LOCKS: dict[Path, threading.Lock] = {}
+_STAGE_LOCKS: dict[Path, list] = {}  # index -> [lock, users]; users counts holders and waiters
+_STAGE_LOCKS_GUARD = threading.Lock()
+_STAGE_LOCKS_MAX = 64
+
+
+@contextlib.contextmanager
+def _stage_lock(index: Path):
+    """Hold the staging lock for ``index``; idle entries past the cap are evicted."""
+    with _STAGE_LOCKS_GUARD:
+        entry = _STAGE_LOCKS.setdefault(index, [threading.Lock(), 0])
+        entry[1] += 1
+        if len(_STAGE_LOCKS) > _STAGE_LOCKS_MAX:
+            for key in [k for k, v in _STAGE_LOCKS.items() if v[1] == 0 and not v[0].locked()]:
+                del _STAGE_LOCKS[key]
+    try:
+        with entry[0]:
+            yield
+    finally:
+        with _STAGE_LOCKS_GUARD:
+            entry[1] -= 1
+            if len(_STAGE_LOCKS) > _STAGE_LOCKS_MAX:
+                for key in [k for k, v in _STAGE_LOCKS.items() if v[1] == 0 and not v[0].locked()]:
+                    del _STAGE_LOCKS[key]
 
 
 class StagingTimeoutError(TimeoutError):
@@ -570,7 +592,7 @@ class CheckpointService:
         beside it fails on the index lock.
         """
         try:
-            with _STAGE_LOCKS.setdefault(index, threading.Lock()):
+            with _stage_lock(index):
                 if self._stage_step(("add", "-A"), index, timeout=_STAGE_ADD_TIMEOUT_SECONDS) is None:
                     return
                 tree = self._stage_step(("write-tree",), index)
