@@ -3040,6 +3040,10 @@ class SubAgentDagTool(Tool):
         return SessionNodes(owner=dict(known.owner), state=state, has_output=has_output)
 
     async def _node_backend(self, node: DagNodeSpec) -> tuple[Any, list[str]]:
+        row, backend = self._node_check(node)
+        return await self._node_grant(node, row, backend)
+
+    def _node_check(self, node: DagNodeSpec) -> tuple[Any, Any]:
         """One node's dispatch backend, and the downgrade notices it earned.
 
         The single site both a submission and a reassignment build from. A node
@@ -3059,6 +3063,9 @@ class SubAgentDagTool(Tool):
         backend = self._resolve_node(node)
         if backend is None:
             raise DagValidationError(f"node '{node.id}' names unknown subagent '{node.subagent}'")
+        return row, backend
+
+    async def _node_grant(self, node: DagNodeSpec, row: Any, backend: Any) -> tuple[Any, list[str]]:
         notices: list[str] = []
         resolver = getattr(backend, "resolve_mcp_grant", None)
         if row.injectable.mcps and resolver is not None:
@@ -3131,14 +3138,34 @@ class SubAgentDagTool(Tool):
         # in the same turn, not an announcement a turn later.
         sem = asyncio.Semaphore(8)
 
-        async def _resolve_backend(node: DagNodeSpec) -> tuple[Any, list[str]]:
+        async def _resolve_backend(node: DagNodeSpec, row: Any, backend: Any) -> tuple[Any, list[str]]:
             async with sem:
-                return await self._node_backend(node)
+                return await self._node_grant(node, row, backend)
 
-        results = await asyncio.gather(
-            *(_resolve_backend(node) for node in spec.nodes),
-            return_exceptions=True,
-        )
+        checked = [(node, *self._node_check(node)) for node in spec.nodes]  # fail fast, in order
+        # A node with no MCP grant to resolve never suspends: run it inline, as
+        # before, so the common path yields to the loop exactly as it used to.
+        results: list[Any] = [None] * len(checked)
+        slow: list[int] = []
+        for i, (node, row, backend) in enumerate(checked):
+            if row.injectable.mcps and getattr(backend, "resolve_mcp_grant", None) is not None:
+                slow.append(i)
+            else:
+                try:
+                    results[i] = await self._node_grant(node, row, backend)
+                except Exception as exc:  # noqa: BLE001 - re-raised in input order below
+                    results[i] = exc
+        tasks = [asyncio.ensure_future(_resolve_backend(*checked[i])) for i in slow]
+        try:
+            gathered = await asyncio.gather(*tasks, return_exceptions=True)
+        except BaseException:  # cancelled: stop the siblings, never swallow it
+            for t in tasks:
+                t.cancel()
+            raise
+        for i, r in zip(slow, gathered):
+            if isinstance(r, asyncio.CancelledError):
+                raise r
+            results[i] = r
         for node, result in zip(spec.nodes, results):
             if isinstance(result, BaseException):
                 raise result

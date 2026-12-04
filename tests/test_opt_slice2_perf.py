@@ -201,6 +201,7 @@ def test_perf5_load_config_cached_parses_once_and_reloads_on_change(
         return orig_load(path)
 
     monkeypatch.setattr(config_loader, "load_config", counted_load)
+    monkeypatch.setattr(config_loader, "_ORIG_LOAD_CONFIG", counted_load)
 
     first = config_loader.load_config_cached(cfg_path)
     assert first.acp.max_background_hold_seconds == 120
@@ -253,3 +254,107 @@ def test_perf5_save_config_invalidates_cached_snapshot(tmp_path: Path) -> None:
     config_loader.save_config(updated, cfg_path)
 
     assert config_loader.load_config_cached(cfg_path).acp.max_background_hold_seconds == 333
+
+
+@pytest.mark.asyncio
+async def test_perf2_list_instances_is_safe_against_worker_thread_writes(tmp_path: Path) -> None:
+    reg = InstanceRegistry(tmp_path / "subagent_instances.json")
+    errors: list[BaseException] = []
+    stop = False
+
+    async def reader() -> None:
+        while not stop:
+            try:
+                for row in reg.list_instances():
+                    assert "sessionKey" in row
+            except BaseException as exc:  # noqa: BLE001
+                errors.append(exc)
+                return
+            await asyncio.sleep(0)
+
+    task = asyncio.create_task(reader())
+    for i in range(40):
+        await reg.upsert_dag_node("tui:s1", "run1", f"n{i}", "codex", "running")
+        if i % 3 == 0:
+            await reg.forget("tui:s1", "codex", f"n{i}")
+    stop = True
+    await task
+    assert errors == []
+
+
+@pytest.mark.asyncio
+async def test_perf3_preflight_fails_fast_and_propagates_cancellation() -> None:
+    probes: list[str] = []
+
+    class _Backend:
+        kind = "acp"
+
+        def resolve_mcp_grant(self, mcps: Any) -> Any:
+            raise AssertionError("sync resolver unused")
+
+        async def resolve_mcp_grant_async(self, mcps: Any) -> Any:
+            probes.append("probe")
+            await asyncio.sleep(10)
+
+    rows = {"a0": SimpleNamespace(enabled=True, injectable=SimpleNamespace(mcps=True))}
+    tool = _make_dag_tool(rows, {"a0": _Backend()})
+    bad = SubAgentDagSpec(
+        task_summary="x",
+        nodes=[
+            DagNodeSpec(id="n0", subagent="missing", prompt_template="p"),
+            DagNodeSpec(id="n1", subagent="a0", prompt_template="p"),
+        ],
+    )
+    with pytest.raises(DagValidationError, match="node 'n0'"):
+        await tool._preflight(bad)
+    assert probes == []
+
+    good = SubAgentDagSpec(task_summary="x", nodes=[DagNodeSpec(id="n1", subagent="a0", prompt_template="p")])
+    task = asyncio.create_task(tool._preflight(good))
+    await asyncio.sleep(0.05)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+
+def test_perf5_cache_bypassed_when_load_config_patched(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    cfg_path = tmp_path / "config.json"
+    cfg_path.write_text("{}", encoding="utf-8")
+    sentinel = Config()
+    monkeypatch.setattr(config_loader, "load_config", lambda path=None: sentinel)
+    assert config_loader.load_config_cached(cfg_path) is sentinel
+    assert config_loader.load_config_cached(cfg_path) is sentinel
+
+
+def test_perf5_same_length_back_to_back_writes_are_seen(tmp_path: Path) -> None:
+    cfg_path = tmp_path / "config.json"
+    cfg_path.write_text(json.dumps({"acp": {"maxBackgroundHoldSeconds": 111}}), encoding="utf-8")
+    config_loader._invalidate_config_cache(cfg_path)
+    assert config_loader.load_config_cached(cfg_path).acp.max_background_hold_seconds == 111
+    st = cfg_path.stat()
+    cfg_path.write_text(json.dumps({"acp": {"maxBackgroundHoldSeconds": 222}}), encoding="utf-8")
+    os.utime(cfg_path, ns=(st.st_atime_ns, st.st_mtime_ns))  # identical stat tuple
+    assert config_loader.load_config_cached(cfg_path).acp.max_background_hold_seconds == 222
+
+
+def test_perf5_concurrent_modification_during_load_is_not_cached(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg_path = tmp_path / "config.json"
+    cfg_path.write_text(json.dumps({"acp": {"maxBackgroundHoldSeconds": 111}}), encoding="utf-8")
+    config_loader._invalidate_config_cache(cfg_path)
+    orig = config_loader.load_config
+    fired = False
+
+    def racing(path: Path | None = None) -> Config:
+        nonlocal fired
+        cfg = orig(path)
+        if not fired:
+            fired = True
+            cfg_path.write_text(json.dumps({"acp": {"maxBackgroundHoldSeconds": 222}}), encoding="utf-8")
+        return cfg
+
+    monkeypatch.setattr(config_loader, "load_config", racing)
+    monkeypatch.setattr(config_loader, "_ORIG_LOAD_CONFIG", racing)
+    assert config_loader.load_config_cached(cfg_path).acp.max_background_hold_seconds == 111
+    assert config_loader.load_config_cached(cfg_path).acp.max_background_hold_seconds == 222

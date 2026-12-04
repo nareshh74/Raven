@@ -146,7 +146,7 @@ __all__ = [
 ]
 
 _warned_paths: set[str] = set()
-_config_cache: dict[str, tuple[tuple[int, int, int, int], Config]] = {}
+_config_cache: dict[str, tuple[bytes, Config]] = {}
 _config_cache_lock = threading.Lock()
 
 # User-facing lines produced by a migration that actually changed something,
@@ -609,12 +609,7 @@ def load_config(config_path: Path | None = None) -> Config:
     return config
 
 
-def _config_stat_key(path: Path) -> tuple[int, int, int, int] | None:
-    try:
-        st = path.stat()
-    except OSError:
-        return None
-    return (st.st_mtime_ns, st.st_size, st.st_ino, st.st_ctime_ns)
+_ORIG_LOAD_CONFIG = load_config
 
 
 def _invalidate_config_cache(path: Path | None = None) -> None:
@@ -622,29 +617,52 @@ def _invalidate_config_cache(path: Path | None = None) -> None:
         if path is None:
             _config_cache.clear()
         else:
-            _config_cache.pop(str(path.resolve()), None)
+            try:
+                _config_cache.pop(str(path.resolve()), None)
+            except OSError:
+                _config_cache.clear()
+
+
+def _snapshot(path: Path) -> tuple[tuple[int, int], bytes] | None:
+    try:
+        st = path.stat()
+        return (st.st_mtime_ns, st.st_size), path.read_bytes()
+    except OSError:
+        return None
 
 
 def load_config_cached(config_path: Path | None = None) -> Config:
-    """Return a read-only mtime-cached Config snapshot for ``config_path``."""
-    path = config_path or get_config_path()
-    cache_key = str(path.resolve())
-    stat_key = _config_stat_key(path)
-    with _config_cache_lock:
-        if stat_key is not None:
-            cached = _config_cache.get(cache_key)
-            if cached is not None and cached[0] == stat_key:
-                return cached[1]
-        else:
-            _config_cache.pop(cache_key, None)
+    """Return a read-only Config snapshot, reusing it while the file bytes are unchanged.
 
-    config = load_config(config_path)
-    post_stat = _config_stat_key(path)
+    Freshness is decided by the raw bytes, so same-tick same-length rewrites and
+    writers that bypass ``save_config`` are always seen. ``load_config`` reads
+    only this file (plus migration side files, which matter on the first load),
+    no environment overlay. Callers must not mutate the result.
+    """
+    if load_config is not _ORIG_LOAD_CONFIG:  # a test patched the loader: honour it
+        return load_config(config_path)
+    path = config_path or get_config_path()
+    try:
+        cache_key = str(path.resolve())
+    except OSError:
+        return load_config(config_path)
+    pre = _snapshot(path)
+    if pre is None:
+        _invalidate_config_cache(path)
+        return load_config(config_path)
     with _config_cache_lock:
-        if post_stat is not None:
-            _config_cache[cache_key] = (post_stat, config)
-        else:
-            _config_cache.pop(cache_key, None)
+        cached = _config_cache.get(cache_key)
+        if cached is not None and cached[0] == pre[1]:
+            return cached[1]
+    config = load_config(config_path)
+    post = _snapshot(path)
+    # Store only if the file did not move during the load (a migration rewrite
+    # or another writer): the next call then caches the settled file.
+    if post is not None and post == pre:
+        with _config_cache_lock:
+            _config_cache[cache_key] = (pre[1], config)
+    else:
+        _invalidate_config_cache(path)
     return config
 
 

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import itertools
+import json
 import sys
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
@@ -69,14 +70,15 @@ def _turn_pools() -> tuple[int, int, int]:
     rather than through ``load_config`` because that path creates a default
     file when none exists, which a factory must not do as a side effect.
     """
-    from raven.config.loader import get_config_path, load_config_cached
+    from raven.config.loader import get_config_path
     from raven.config.schema import GatewayConfig
 
     gateway = GatewayConfig()
     path = get_config_path()
     try:
         if path.exists():
-            gateway = load_config_cached(path).gateway
+            section = json.loads(path.read_text(encoding="utf-8")).get("gateway") or {}
+            gateway = GatewayConfig.model_validate(section)
     except Exception as exc:  # noqa: BLE001 - a bad section must not take the stack down with it
         logger.warning("rpc: gateway pool sizes unreadable in {} ({}); using the defaults", path, exc)
     return gateway.user_pool, gateway.system_pool, gateway.direct_pool

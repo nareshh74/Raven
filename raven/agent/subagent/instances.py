@@ -17,6 +17,7 @@ import uuid
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
+import threading
 from pathlib import Path
 from typing import Any, TypeVar
 
@@ -116,6 +117,8 @@ class InstanceRegistry:
     def __init__(self, path: Path | None = None) -> None:
         self._path = path or default_registry_path()
         self._lock = asyncio.Lock()
+        # Guards _records/_stamp/file I/O between the worker thread and sync readers.
+        self._state_lock = threading.RLock()
         self._records: dict[_Key, dict[str, Any]] | None = None
         self._stamp: tuple[int, int] | None = None
 
@@ -188,8 +191,12 @@ class InstanceRegistry:
         self._stamp = self._file_stamp()
 
     async def _run_io(self, fn: Callable[[], _T]) -> _T:
+        def _locked() -> _T:
+            with self._state_lock:
+                return fn()
+
         async with self._lock:
-            return await asyncio.to_thread(fn)
+            return await asyncio.to_thread(_locked)
 
     async def lookup(self, session_key: str, agent: str, handle: str, *, kind: str = "cli") -> str | None:
         """The transport session id bound to this handle, or ``None``.
@@ -625,7 +632,8 @@ class InstanceRegistry:
 
     def list_instances(self, session_key: str | None = None) -> list[dict[str, Any]]:
         """Most-recently-used first, optionally scoped to one session."""
-        records = list(self._load().values())
+        with self._state_lock:
+            records = [dict(r) for r in self._load().values()]
         if session_key is not None:
             records = [r for r in records if r.get("sessionKey") == session_key]
         return sorted(records, key=lambda r: r.get("updatedAtMs") or 0, reverse=True)
