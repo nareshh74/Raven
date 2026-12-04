@@ -638,7 +638,7 @@ SECTIONS: tuple[Section, ...] = (
             ),
             Setting("skillForge.engine", "Skill activation engine", "enum", _E.RESTART, choices=("legacy", "shadow", "v2")),
             Setting("skillForge.shadowTimeoutMs", "Shadow engine timeout in milliseconds", "int", _E.INERT, low=0),
-            Setting("skillForge.shadowLogPath", "Shadow diff log path", "str", _E.INERT),
+            Setting("skillForge.shadowLogPath", "Shadow diff log path", "str", _E.INERT, nullable=True),
             Setting("skillForge.budgets.startupMetadataMaxPct", "Startup metadata window fraction", "float", _E.INERT, low=0, high=1),
             Setting("skillForge.budgets.startupMetadataFallbackChars", "Fallback metadata character limit", "int", _E.INERT, low=0),
             Setting("skillForge.budgets.startupMetadataMaxTokens", "Startup metadata token limit", "int", _E.INERT, low=0),

@@ -1284,7 +1284,7 @@ class SkillForgeConfig(_Base):
 
     engine: Literal["legacy", "shadow", "v2"] = "legacy"
     shadow_timeout_ms: int = Field(default=25, ge=0)
-    shadow_log_path: str = "~/.raven/telemetry/skill_shadow_diffs.jsonl"
+    shadow_log_path: str | None = "~/.raven/telemetry/skill_shadow_diffs.jsonl"
     budgets: SkillForgeBudgetsConfig = Field(default_factory=SkillForgeBudgetsConfig)
     safety: SkillForgeSafetyConfig = Field(default_factory=SkillForgeSafetyConfig)
 
