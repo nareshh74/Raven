@@ -68,7 +68,10 @@ async def build_benchmark_data() -> BenchmarkData:
 
     Returns a dict mapping model ID → ModelBenchmark.
     """
-    async with httpx.AsyncClient() as client:
+    async with httpx.AsyncClient(
+        timeout=httpx.Timeout(connect=10.0, read=FETCH_TIMEOUT_S, write=10.0, pool=10.0),
+        limits=httpx.Limits(max_connections=FETCH_CONCURRENCY + 2, max_keepalive_connections=FETCH_CONCURRENCY),
+    ) as client:
         leaderboard = await fetch_leaderboard(client)
         logger.info("PinchBench leaderboard: {} entries", len(leaderboard))
 
