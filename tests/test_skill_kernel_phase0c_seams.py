@@ -8,6 +8,9 @@ from typing import get_args
 import pytest
 
 from raven.agent.hook.composite import CompositeHook
+from raven.agent.subagent.dag_graph import DagNodeSpec
+from raven.agent.subagent.dag_tool import SubAgentDagTool
+from raven.agent.subagent.prompt_errors import DagValidationError
 from raven.config.loader import EXTENSION_KEYS
 from raven.config.raven import ContextConfig, SkillForgeConfig, load_raven_config
 from raven.config.self_surface import validation_error
@@ -174,7 +177,7 @@ def test_recovery_matrix(failure, committed, error, calls):
 
 
 @pytest.mark.asyncio
-async def test_spawn_hook_chain():
+async def test_spawn_hook_chain(tmp_path):
     request = SpawnSkillRequest("child", "generic")
     preload = LegacySkillEngine().plan_spawn(request, None)
     ctx = AgentSpawnHookContext("test:direct", request, preload)
@@ -197,3 +200,38 @@ async def test_spawn_hook_chain():
     denied = await CompositeHook([Modify(), Deny(), Unreachable()]).before_spawn(ctx)
     assert allowed == SpawnHookDecision(preload="amended")
     assert denied == SpawnHookDecision(block=True, reason="policy")
+
+    class _Row:
+        name = "generic"
+        enabled = True
+        caps = type("_Caps", (), {"stateful": False, "reads_local_files": True})()
+        injectable = type("_Injectable", (), {"mcps": False, "skills": False})()
+
+    class _Registry:
+        def enabled(self):
+            return [_Row()]
+
+        def get(self, _name):
+            return _Row()
+
+        def backend(self, _name, build=None):
+            return object()
+
+    seen = []
+
+    async def _allow(hook_ctx):
+        seen.append((hook_ctx.request.spawn_id, hook_ctx.request.target_runtime))
+        return SpawnHookDecision()
+
+    node = DagNodeSpec(id="child", subagent="generic", prompt_template="do work")
+    allow_tool = SubAgentDagTool(workspace=tmp_path, registry=_Registry(), before_spawn=_allow)
+    row, backend = await allow_tool._node_check(node)
+    assert row.enabled is True and backend is not None and seen == [("child", "generic")]
+
+    tool = SubAgentDagTool(
+        workspace=tmp_path,
+        registry=_Registry(),
+        before_spawn=CompositeHook([Modify(), Deny()]).before_spawn,
+    )
+    with pytest.raises(DagValidationError, match="policy"):
+        await tool._node_check(node)
