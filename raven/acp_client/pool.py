@@ -38,10 +38,11 @@ import itertools
 import json
 import os
 import posixpath
+import shlex
 import threading
 import time
 import weakref
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from typing import Any
 
 from loguru import logger
@@ -104,6 +105,50 @@ _PROBE_CACHE_TTL_S = 3.0
 # How long an agent about to be closed for idleness has to say it holds resident
 # work. Answered from the agent's dispatcher like the probe, so the same budget.
 _RESIDENT_ASK_TIMEOUT_S = _PROBE_TIMEOUT_S
+_COLD_START_CONCURRENCY = 2
+_MAX_IDLE_CONNECTIONS = 16
+
+
+def _harness_kind(command: str | Sequence[str]) -> str:
+    if isinstance(command, str):
+        try:
+            parts = shlex.split(command, posix=os.name != "nt")
+        except ValueError:
+            parts = command.split()
+    else:
+        parts = list(command)
+    parts = [str(part).strip("\"'") for part in parts if str(part).strip().strip("\"'")]
+    if not parts:
+        return "default"
+    head = posixpath.basename(parts[0].replace("\\", "/")).lower()
+    if head.endswith(".exe") or head.endswith(".cmd") or head.endswith(".bat"):
+        head = head[:-4]
+    if head in {"npx", "node", "python", "python3", "uv", "uvx", "cmd", "pwsh", "powershell"}:
+        index = 1
+        while index < len(parts):
+            part = parts[index]
+            if part.lower() in {
+                "--directory", "--project", "--python", "--with", "--with-editable", "--with-requirements",
+                "--require", "--import", "--cache", "--registry", "--userconfig", "--prefix",
+                "-r", "-w", "-x", "-executionpolicy", "-inputformat", "-outputformat", "-workingdirectory", "-windowstyle",
+            }:
+                index += 2
+                continue
+            if (
+                part.startswith("-")
+                or (head == "cmd" and part.lower() in {"/c", "/k", "/d", "/s", "/q"})
+                or (head in {"uv", "uvx"} and part in {"run", "exec", "tool"})
+            ):
+                index += 1
+                continue
+            target = parts[index:]
+            identity = part
+            if head in {"cmd", "pwsh", "powershell", "uv", "uvx"}:
+                nested = _harness_kind(target)
+                if ":" in nested or nested in {"npx", "node", "python", "python3", "uv", "uvx"}:
+                    identity = nested
+            return f"{head}:{identity}"
+    return head or "default"
 
 SessionSink = Callable[[str, dict[str, Any]], Awaitable[None]]
 """Receives ``(method, params)`` for one session's notifications."""
@@ -566,6 +611,9 @@ class AcpConnectionPool:
         self._locks: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, dict[str, asyncio.Lock]] = (
             weakref.WeakKeyDictionary()
         )
+        self._cold_start_semaphores: weakref.WeakKeyDictionary[
+            asyncio.AbstractEventLoop, dict[str, asyncio.Semaphore]
+        ] = weakref.WeakKeyDictionary()
         self._idle_tasks: dict[asyncio.AbstractEventLoop, asyncio.Task] = {}
         self._idle_wakes: dict[asyncio.AbstractEventLoop, asyncio.Event] = {}
         self._registry_lock = threading.Lock()
@@ -599,6 +647,15 @@ class AcpConnectionPool:
             if lock is None:
                 lock = per_loop[name] = asyncio.Lock()
             return lock
+
+    def _cold_start_semaphore(self, command: str | Sequence[str]) -> asyncio.Semaphore:
+        kind = _harness_kind(command)
+        with self._registry_lock:
+            per_loop = self._cold_start_semaphores.setdefault(asyncio.get_running_loop(), {})
+            sem = per_loop.get(kind)
+            if sem is None:
+                sem = per_loop[kind] = asyncio.Semaphore(max(1, _COLD_START_CONCURRENCY))
+            return sem
 
     def live(self, name: str) -> "list[_Connection]":
         """The live connections held for ``name`` (one per parent binding, cwd and loop). Never launches one.
@@ -785,48 +842,49 @@ class AcpConnectionPool:
             # request of its own, and a sink returns nothing. See
             # `ask_user.notification_dispatcher` -- everything still routes.
             notifying = notification_dispatcher(name, router.dispatch, responders=responders)
-            if launcher is not None:
+            async with self._cold_start_semaphore(command):
+                if launcher is not None:
+                    try:
+                        endpoint = await launcher()
+                    except BaseException:
+                        if journal is not None:
+                            journal.close()
+                        raise
+                    client = AcpClient.over(
+                        endpoint, name=name, on_request=answering, on_notification=notifying, journal=journal
+                    )
+                else:
+                    client = await AcpClient.launch(
+                        name=name,
+                        command=command,
+                        cwd=cwd,
+                        env=launch_env,
+                        on_request=answering,
+                        on_notification=notifying,
+                        journal=journal,
+                    )
+                # The handshake belongs to establishing the connection, not to the
+                # first caller: ACP has no usable state before `initialize`, and an
+                # agent is entitled to reject anything sent ahead of it. Two of the
+                # three servers measured here tolerate a `session/new` without one
+                # and simply work; `codex-acp` answers `-32603 Internal error`, which
+                # is the correct reading of the protocol and the one to build against.
                 try:
-                    endpoint = await launcher()
+                    initialize = await client.request(
+                        "initialize",
+                        protocol.initialize_params(),
+                        timeout=ready_timeout_s or _HANDSHAKE_TIMEOUT_S,
+                    )
                 except BaseException:
-                    if journal is not None:
-                        journal.close()
+                    # A connection that never handshook is unusable, and leaving the
+                    # process running would leak it behind a failed acquire. Catching
+                    # BaseException rather than Exception because cancellation is the
+                    # likeliest way out of this await -- an adapter fetched by `npx`
+                    # can sit here for a minute -- and a connection abandoned here is
+                    # in nobody's bookkeeping: it never reached `_connections`, so
+                    # shutdown cannot find it either.
+                    await client.close()
                     raise
-                client = AcpClient.over(
-                    endpoint, name=name, on_request=answering, on_notification=notifying, journal=journal
-                )
-            else:
-                client = await AcpClient.launch(
-                    name=name,
-                    command=command,
-                    cwd=cwd,
-                    env=launch_env,
-                    on_request=answering,
-                    on_notification=notifying,
-                    journal=journal,
-                )
-            # The handshake belongs to establishing the connection, not to the
-            # first caller: ACP has no usable state before `initialize`, and an
-            # agent is entitled to reject anything sent ahead of it. Two of the
-            # three servers measured here tolerate a `session/new` without one
-            # and simply work; `codex-acp` answers `-32603 Internal error`, which
-            # is the correct reading of the protocol and the one to build against.
-            try:
-                initialize = await client.request(
-                    "initialize",
-                    protocol.initialize_params(),
-                    timeout=ready_timeout_s or _HANDSHAKE_TIMEOUT_S,
-                )
-            except BaseException:
-                # A connection that never handshook is unusable, and leaving the
-                # process running would leak it behind a failed acquire. Catching
-                # BaseException rather than Exception because cancellation is the
-                # likeliest way out of this await -- an adapter fetched by `npx`
-                # can sit here for a minute -- and a connection abandoned here is
-                # in nobody's bookkeeping: it never reached `_connections`, so
-                # shutdown cannot find it either.
-                await client.close()
-                raise
             client.session_identity = (name, bkey, ckey, token)
             # After the handshake, so a call's own range starts where its own
             # work does and a reader can still find the handshake at [0, here).
@@ -850,7 +908,8 @@ class AcpConnectionPool:
                 # connection is gone; its session records are dropped then.
                 self._loop_slots.setdefault(token, set()).add((name, bkey, ckey))
             self._watch_idle()
-            return connection
+        await self.evict_excess_idle()
+        return connection
 
     async def adopt(
         self,
@@ -1200,6 +1259,62 @@ class AcpConnectionPool:
         if earliest is None:
             return max_wait
         return min(max(earliest, _IDLE_CHECK_MIN_S), _IDLE_CHECK_MAX_S)
+
+    async def evict_excess_idle(self, max_idle: int | None = None) -> list[str]:
+        """Evict the oldest idle connections, rechecking leases under each agent's lock."""
+        cap = _MAX_IDLE_CONNECTIONS if max_idle is None else max_idle
+        if cap is None or cap <= 0:
+            return []
+        loop = asyncio.get_running_loop()
+        now = time.monotonic()
+        candidates: list[tuple[float, str, tuple[str, str, str], _Connection, float]] = []
+        with self._registry_lock:
+            for name, held in self._connections.items():
+                for slot, conn in held.items():
+                    if not _on((conn,), loop):
+                        continue
+                    if self._closable(conn, 0.0, now):
+                        candidates.append((conn.idle_for(now), name, slot, conn, conn.leased_at))
+        if len(candidates) <= cap:
+            return []
+        candidates.sort(key=lambda item: item[0], reverse=True)
+        excess = candidates[: len(candidates) - cap]
+        closing: list[tuple[str, _Connection]] = []
+        for _, name, slot, connection, leased_at in excess:
+            async with self._lock_for(name):
+                with self._registry_lock:
+                    current = self._connections.get(name)
+                    if current is None or current.get(slot) is not connection or connection.leased_at != leased_at:
+                        continue
+                if connection.alive and not self._closable(connection, 0.0, time.monotonic()):
+                    continue
+                if connection.alive and await self._holds_resident_work(connection):
+                    continue
+                with self._registry_lock:
+                    current = self._connections.get(name)
+                    if current is None or current.get(slot) is not connection or connection.leased_at != leased_at:
+                        continue
+                    if connection.alive and (getattr(connection.client, "busy", True) or connection.holds_a_session()):
+                        continue
+                    now = time.monotonic()
+                    if connection.alive and sum(
+                        _on((conn,), loop) and self._closable(conn, 0.0, now)
+                        for held in self._connections.values()
+                        for conn in held.values()
+                    ) <= cap:
+                        continue
+                    current.pop(slot, None)
+                    if not current:
+                        self._connections.pop(name, None)
+                closing.append((name, connection))
+                connection._last_probe_ok_at = None
+                logger.info("acp agent {!r}: idle connection limit {} exceeded, evicting its process", name, cap)
+        if closing:
+            outcomes = await asyncio.gather(*(conn.client.close() for _, conn in closing), return_exceptions=True)
+            for (name, _), outcome in zip(closing, outcomes):
+                if isinstance(outcome, BaseException):
+                    logger.warning("acp agent {!r}: an idle eviction close did not finish: {!r}", name, outcome)
+        return [name for name, _ in closing]
 
     def _watch_idle(self) -> None:
         """Start this loop's idle check if it is not running; it ends once the loop holds nothing."""

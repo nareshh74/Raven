@@ -10,6 +10,7 @@ import time
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 
@@ -381,3 +382,239 @@ async def test_a_failed_idle_check_does_not_end_the_next_one(monkeypatch: pytest
     pool._watch_idle()
     await asyncio.wait_for(pool._idle_tasks[asyncio.get_running_loop()], timeout=5)
     assert len(calls) >= 2 and client.closed
+
+
+async def test_cold_start_semaphore_bounds_concurrent_launches_for_same_harness(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(pool_mod, "_COLD_START_CONCURRENCY", 2)
+    monkeypatch.setattr(pool_mod.npx_fetch, "ensure_fetched", lambda *a, **kw: asyncio.sleep(0))
+    monkeypatch.setattr(pool_mod, "open_journal", lambda _name: None)
+
+    in_flight = 0
+    max_in_flight = 0
+
+    class _FakeLaunchClient:
+        def __init__(self, name: str) -> None:
+            self.name = name
+            self.alive = True
+            self.busy = False
+            self.idle_seconds = 0.0
+            self.session_identity = None
+
+        async def request(self, method: str, params: dict | None = None, *, timeout: float | None = None) -> dict:
+            nonlocal in_flight, max_in_flight
+            in_flight += 1
+            max_in_flight = max(max_in_flight, in_flight)
+            await asyncio.sleep(0.04)
+            in_flight -= 1
+            return _LOADS
+
+        async def close(self) -> None:
+            self.alive = False
+
+    async def fake_launch(*, name: str, **kwargs):
+        return _FakeLaunchClient(name)
+
+    monkeypatch.setattr(pool_mod.AcpClient, "launch", fake_launch)
+    pool = AcpConnectionPool()
+    await asyncio.gather(
+        *(
+            pool.acquire(name=f"worker-{i}", command=f"hermes acp --profile p{i}", ready_timeout_s=1.0)
+            for i in range(4)
+        )
+    )
+    assert max_in_flight == 2
+
+
+async def test_max_idle_connections_evicts_oldest_idle_reopenable_connection(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(pool_mod, "_MAX_IDLE_CONNECTIONS", 2)
+    c1 = _Client(idle=30)
+    c2 = _Client(idle=20)
+    c3 = _Client(idle=10)
+    pool = _pool_holding(
+        a=_held(c1, _LOADS, leased_ago=30),
+        b=_held(c2, _LOADS, leased_ago=20),
+        c=_held(c3, _LOADS, leased_ago=10),
+    )
+    evicted = await pool.evict_excess_idle()
+    assert evicted == ["a"] and c1.closed and not c2.closed and not c3.closed
+
+
+@pytest.mark.parametrize(
+    ("command", "expected"),
+    [
+        ("", "default"),
+        ([], "default"),
+        (["", '""', "  "], "default"),
+        ("hermes acp --profile first", "hermes"),
+        (r'"C:\Program Files\Hermes\hermes.exe" acp', "hermes"),
+        ("npx -y @example/agent", "npx:@example/agent"),
+        (["npx.cmd", "--yes", "@example/other"], "npx:@example/other"),
+        (r'"C:\Program Files\nodejs\node.exe" "C:\Agent Scripts\first.js"', r"node:C:\Agent Scripts\first.js"),
+        (["node", "--require", "preload.js", "agent.js"], "node:agent.js"),
+        (["python", "-m", "first_agent"], "python:first_agent"),
+        (["python3", "second_agent.py"], "python3:second_agent.py"),
+        (["uv", "run", "--python", "3.12", "python", "-m", "first_agent"], "uv:python:first_agent"),
+        (["uv", "run", "--with", "shared-dependency", "first-agent"], "uv:first-agent"),
+        (["uv", "tool", "run", "first-agent"], "uv:first-agent"),
+        (["uv", "exec", "python", "-m", "first_agent"], "uv:python:first_agent"),
+        (["uvx", "run", "first-agent"], "uvx:first-agent"),
+        (["uvx", "exec", "first-agent"], "uvx:first-agent"),
+        (["uvx", "--from", "first-package", "first-agent"], "uvx:first-package"),
+        (["cmd.exe", "/d", "/s", "/c", "npx", "-y", "@example/agent"], "cmd:npx:@example/agent"),
+        (["pwsh", "-NoProfile", "-File", "first.ps1"], "pwsh:first.ps1"),
+        (["pwsh", "-ExecutionPolicy", "Bypass", "-File", "first.ps1"], "pwsh:first.ps1"),
+        (["powershell.exe", "-NoProfile", "-File", "second.ps1"], "powershell:second.ps1"),
+        (
+            [r'"C:\Program Files\PowerShell\pwsh.exe"', "-File", r'"C:\Agent Scripts\first.ps1"'],
+            r"pwsh:C:\Agent Scripts\first.ps1",
+        ),
+    ],
+)
+def test_harness_kind_identifies_runner_target(command, expected) -> None:
+    assert pool_mod._harness_kind(command) == expected
+
+
+@pytest.mark.parametrize("runner", ["npx", "node", "python", "python3", "uv", "uvx", "cmd", "pwsh", "powershell"])
+def test_harness_kind_separates_generic_runner_targets(runner: str) -> None:
+    assert pool_mod._harness_kind([runner, "first-agent"]) != pool_mod._harness_kind([runner, "second-agent"])
+
+
+@pytest.mark.parametrize(("runner", "subcommand"), [("uv", "run"), ("uv", "exec"), ("uvx", "run"), ("uvx", "exec")])
+def test_harness_kind_separates_runner_subcommand_targets(runner: str, subcommand: str) -> None:
+    assert pool_mod._harness_kind([runner, subcommand, "first-agent"]) != pool_mod._harness_kind(
+        [runner, subcommand, "second-agent"]
+    )
+
+
+def test_harness_kind_uses_platform_shlex_with_a_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+    split = Mock(side_effect=ValueError("No closing quotation"))
+    monkeypatch.setattr(pool_mod.shlex, "split", split)
+    assert pool_mod._harness_kind('npx "first-agent') == "npx:first-agent"
+    split.assert_called_once_with('npx "first-agent', posix=pool_mod.os.name != "nt")
+
+
+async def test_idle_eviction_does_not_close_a_connection_being_acquired(monkeypatch: pytest.MonkeyPatch) -> None:
+    old = _held(_Client(idle=30), _LOADS, leased_ago=30)
+    command = "hermes acp"
+    old.launch_key = pool_mod.launch_key(command=command, cwd=None, env=None)
+    loop = asyncio.get_running_loop()
+    slot = (pool_mod._binding_key(None), pool_mod._cwd_key(None), pool_mod._loop_token(loop))
+    pool = _pool_holding(b=_held(_Client(idle=10), _LOADS, leased_ago=10))
+    pool._connections["a"] = {slot: old}
+    probing = asyncio.Event()
+    release = asyncio.Event()
+
+    async def responsive(connection):
+        assert connection is old
+        probing.set()
+        await release.wait()
+        return True
+
+    monkeypatch.setattr(pool, "_responsive", responsive)
+    acquisition = asyncio.create_task(pool.acquire(name="a", command=command))
+    await asyncio.wait_for(probing.wait(), timeout=1)
+    eviction = asyncio.create_task(pool.evict_excess_idle(1))
+    await asyncio.sleep(0)
+    assert not eviction.done()
+    release.set()
+    acquired, evicted = await asyncio.wait_for(asyncio.gather(acquisition, eviction), timeout=1)
+    assert acquired is old and not old.client.closed
+    assert evicted == []
+
+
+@pytest.mark.parametrize("change", ["lease", "replacement", "busy", "session"])
+async def test_idle_eviction_waits_for_name_lock_and_rechecks(change: str) -> None:
+    old = _held(_Client(idle=30), _LOADS, leased_ago=30)
+    pool = _pool_holding(a=old, b=_held(_Client(idle=10), _LOADS, leased_ago=10))
+    lock = pool._lock_for("a")
+    async with lock:
+        eviction = asyncio.create_task(pool.evict_excess_idle(1))
+        await asyncio.sleep(0)
+        assert not eviction.done()
+        assert not old.client.closed
+        if change == "lease":
+            old.leased_at = time.monotonic()
+        elif change == "replacement":
+            pool._connections["a"][""] = _held(_Client(idle=20), _LOADS)
+        elif change == "busy":
+            old.client.busy = True
+        else:
+            await old.session_lock("running").acquire()
+    assert await asyncio.wait_for(eviction, timeout=1) == []
+    assert not old.client.closed
+    assert len(pool.live("a")) == 1
+
+
+@pytest.mark.parametrize("change", ["lease", "replacement", "busy", "session", "resident", "idle_count"])
+async def test_idle_eviction_rechecks_after_resident_work_probe(monkeypatch: pytest.MonkeyPatch, change: str) -> None:
+    old = _held(_Client(idle=30), _LOADS, leased_ago=30)
+    newer = _held(_Client(idle=10), _LOADS, leased_ago=10)
+    pool = _pool_holding(a=old, b=newer)
+    probing = asyncio.Event()
+    release = asyncio.Event()
+
+    async def probe(connection):
+        assert connection is old
+        assert pool._lock_for("a").locked()
+        probing.set()
+        await release.wait()
+        return change == "resident"
+
+    monkeypatch.setattr(pool, "_holds_resident_work", probe)
+    eviction = asyncio.create_task(pool.evict_excess_idle(1))
+    await asyncio.wait_for(probing.wait(), timeout=1)
+    if change == "lease":
+        old.leased_at = time.monotonic()
+    elif change == "replacement":
+        pool._connections["a"][""] = _held(_Client(idle=20), _LOADS)
+    elif change == "busy":
+        old.client.busy = True
+    elif change == "session":
+        await old.session_lock("running").acquire()
+    elif change == "idle_count":
+        newer.client.busy = True
+    release.set()
+    assert await asyncio.wait_for(eviction, timeout=1) == []
+    assert not old.client.closed and not newer.client.closed
+
+
+async def test_concurrent_idle_evictions_close_each_connection_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    clients = [_Client(idle=idle) for idle in (30, 20, 10)]
+    pool = _pool_holding(**{name: _held(client, _LOADS) for name, client in zip("abc", clients)})
+    probing = asyncio.Event()
+    release = asyncio.Event()
+
+    async def probe(connection):
+        probing.set()
+        await release.wait()
+        return False
+
+    monkeypatch.setattr(pool, "_holds_resident_work", probe)
+    first = asyncio.create_task(pool.evict_excess_idle(1))
+    await asyncio.wait_for(probing.wait(), timeout=1)
+    second = asyncio.create_task(pool.evict_excess_idle(1))
+    await asyncio.sleep(0)
+    release.set()
+    results = await asyncio.wait_for(asyncio.gather(first, second), timeout=1)
+    assert sorted(name for names in results for name in names) == ["a", "b"]
+    assert clients[0].closed and clients[1].closed and not clients[2].closed
+
+
+async def test_idle_eviction_logs_removals_and_close_failures(monkeypatch: pytest.MonkeyPatch) -> None:
+    logger = Mock()
+    monkeypatch.setattr(pool_mod, "logger", logger)
+    clients = [_Client(idle=idle) for idle in (30, 20, 10)]
+    pool = _pool_holding(**{name: _held(client, _LOADS) for name, client in zip("abc", clients)})
+    failure = RuntimeError("close failed")
+
+    async def broken_close():
+        raise failure
+
+    monkeypatch.setattr(clients[0], "close", broken_close)
+    assert await pool.evict_excess_idle(1) == ["a", "b"]
+    assert pool.live("a") == [] and pool.live("b") == []
+    assert clients[1].closed and not clients[2].closed
+    assert logger.info.call_count == 2
+    assert {call.args[1] for call in logger.info.call_args_list} == {"a", "b"}
+    logger.warning.assert_called_once_with("acp agent {!r}: an idle eviction close did not finish: {!r}", "a", failure)
+

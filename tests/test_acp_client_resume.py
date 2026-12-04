@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -201,6 +202,211 @@ async def test_a_second_adopted_connection_of_a_name_serves_its_pick_up_only():
         await second.client.close()
     finally:
         await close_pool()
+
+
+async def test_session_prompt_extends_activity_lease_on_updates_and_permission_requests(monkeypatch):
+    from raven.acp_client import client as client_mod
+
+    monkeypatch.setattr(client_mod, "_PROMPT_IDLE_TIMEOUT_S", 0.1)
+    endpoint = _Pipe()
+    client = AcpClient.over(
+        endpoint,
+        name="lease",
+        on_request=lambda _m, _p: asyncio.sleep(0.08, result={"outcome": {"outcome": "selected"}}),
+    )
+    try:
+        asked = asyncio.ensure_future(
+            client.request(
+                "session/prompt",
+                {"sessionId": "s1"},
+                timeout=1,
+                cancel_session="s1",
+            )
+        )
+        for _ in range(3):
+            await asyncio.sleep(0.03)
+            endpoint.says(
+                {
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": "s1",
+                        "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "."}},
+                    },
+                }
+            )
+        assert not asked.done(), "streaming session updates must renew the idle lease"
+        endpoint.says({"jsonrpc": "2.0", "id": 99, "method": "session/request_permission", "params": {"sessionId": "s1"}})
+        await asyncio.sleep(0.06)
+        assert not asked.done(), "in-flight permission request pauses the idle lease"
+        endpoint.says({"jsonrpc": "2.0", "id": 1, "result": {"stopReason": "end_turn"}})
+        assert await asked == {"stopReason": "end_turn"}
+    finally:
+        await client.close()
+
+
+@pytest.mark.parametrize("wait_method", ["request", "await_response"])
+@pytest.mark.parametrize(
+    ("timeout", "activity", "expired_at", "reason", "budget"),
+    [
+        (3, "stream", 3, "hard ceiling", 3),
+        (3, "tool", 3, "hard ceiling", 3),
+        (3, "permission", 3, "hard ceiling", 3),
+        (10, None, 2, "idle lease", 2),
+        (10, "tool", 5, "tool grace", 4),
+        (None, None, 2, "idle lease", 2),
+        (None, "tool", 5, "tool grace", 4),
+        (None, "stream", 6, "hard ceiling", 6),
+    ],
+)
+async def test_prompt_deadlines_and_default_leases(pipe, monkeypatch, wait_method, timeout, activity, expired_at, reason, budget):
+    from raven.acp_client import client as client_mod
+
+    _, client = pipe
+    clock = [0.0]
+    monkeypatch.setattr(client_mod, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    monkeypatch.setattr(client_mod, "_PROMPT_IDLE_TIMEOUT_S", 2)
+    monkeypatch.setattr(client_mod, "_PROMPT_TOOL_GRACE_S", 4)
+    monkeypatch.setattr(client_mod, "_PROMPT_HARD_MAX_S", 6)
+
+    async def wait(futures, *, timeout, return_when=asyncio.ALL_COMPLETED):
+        clock[0] += min(timeout, 1)
+        if activity == "permission":
+            client._session_answering["s1"] = 1
+        if activity == "stream" or (activity == "tool" and clock[0] == 1):
+            update = (
+                {"sessionUpdate": "tool_call", "toolCallId": "c1", "status": "in_progress"}
+                if activity == "tool"
+                else {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "."}}
+            )
+            client._note_session_frame("s1", {"method": "session/update", "params": {"update": update}})
+        return set(), set(futures)
+
+    monkeypatch.setattr(asyncio, "wait", wait)
+    pending = (
+        client.request("session/prompt", {"sessionId": "s1"}, timeout=timeout)
+        if wait_method == "request"
+        else client.await_response(7, method="session/prompt", session="s1", timeout=timeout)
+    )
+    with pytest.raises(AcpTimeoutError, match=rf"timed out after {budget}s.*{reason}.*elapsed {expired_at}\.000s") as exc:
+        await asyncio.wait_for(pending, 0.2)
+    assert exc.value.method == "session/prompt"
+    assert clock[0] == expired_at
+    assert not client._session_last_activity and not client._session_open_tools
+    assert not client._session_answering
+
+
+@pytest.mark.parametrize("status", ["completed", "failed"])
+async def test_tool_updates_drop_back_to_the_idle_lease(pipe, monkeypatch, status):
+    from raven.acp_client import client as client_mod
+
+    _, client = pipe
+    clock = [0.0]
+    monkeypatch.setattr(client_mod, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    monkeypatch.setattr(client_mod, "_PROMPT_IDLE_TIMEOUT_S", 2)
+    monkeypatch.setattr(client_mod, "_PROMPT_TOOL_GRACE_S", 4)
+    monkeypatch.setattr(client_mod, "_PROMPT_HARD_MAX_S", 20)
+    updates = iter([("tool_call", "pending"), ("tool_call_update", "in_progress"), ("tool_call_update", status)])
+
+    async def wait(futures, *, timeout, return_when=asyncio.ALL_COMPLETED):
+        clock[0] += min(timeout, 1)
+        update = next(updates, None)
+        if update:
+            kind, state = update
+            client._note_session_frame(
+                "s1",
+                {"method": "session/update", "params": {"update": {
+                    "sessionUpdate": kind, "toolCallId": "c1", "status": state,
+                }}},
+            )
+        return set(), set(futures)
+
+    monkeypatch.setattr(asyncio, "wait", wait)
+    with pytest.raises(AcpTimeoutError, match="timed out after 2s.*idle lease"):
+        await asyncio.wait_for(client.request("session/prompt", {"sessionId": "s1"}), 0.2)
+    assert clock[0] == 5, "terminal tool status must restore the short idle budget"
+
+
+@pytest.mark.parametrize("status", ["completed", "failed"])
+async def test_terminal_tool_update_wakes_a_pending_long_tool_wait(pipe, monkeypatch, status):
+    from raven.acp_client import client as client_mod
+
+    _, client = pipe
+    monkeypatch.setattr(client_mod, "_PROMPT_IDLE_TIMEOUT_S", 0.04)
+    monkeypatch.setattr(client_mod, "_PROMPT_TOOL_GRACE_S", 1)
+    asked = asyncio.create_task(client.request("session/prompt", {"sessionId": "s1"}))
+    try:
+        await asyncio.sleep(0.01)
+        client._note_session_frame("s1", {"method": "session/update", "params": {"update": {
+            "sessionUpdate": "tool_call", "toolCallId": "c1", "status": "in_progress",
+        }}})
+        await asyncio.sleep(0.08)
+        assert not asked.done(), "an open tool must outlive the short idle budget"
+        client._note_session_frame("s1", {"method": "session/update", "params": {"update": {
+            "sessionUpdate": "tool_call_update", "toolCallId": "c1", "status": status,
+        }}})
+        with pytest.raises(AcpTimeoutError, match="idle lease"):
+            await asyncio.wait_for(asyncio.shield(asked), 0.3)
+    finally:
+        if not asked.done():
+            asked.cancel()
+        await asyncio.gather(asked, return_exceptions=True)
+
+
+async def test_late_frames_do_not_track_an_abandoned_session(pipe):
+    _, client = pipe
+    client._note_session_frame(
+        "abandoned",
+        {"method": "session/update", "params": {"update": {
+            "sessionUpdate": "tool_call", "toolCallId": "c1", "status": "in_progress",
+        }}},
+    )
+    assert not client._session_last_activity and not client._session_open_tools
+
+
+@pytest.mark.parametrize("tracked", [False, True])
+async def test_late_permission_answer_does_not_restore_an_expired_lease(pipe, tracked):
+    _, client = pipe
+    entered, finish = asyncio.Event(), asyncio.Event()
+
+    async def answer(_method, _params):
+        entered.set()
+        await finish.wait()
+        return {}
+
+    client._on_request = answer
+    if tracked:
+        client._session_last_activity["s1"] = 0
+    answering = asyncio.create_task(client._answer_request(99, "session/request_permission", {"sessionId": "s1"}))
+    try:
+        await entered.wait()
+        assert ("s1" in client._session_last_activity) is tracked
+        client._session_last_activity.pop("s1", None)
+    finally:
+        finish.set()
+        await answering
+    assert not client._session_last_activity and not client._session_answering
+
+
+async def test_session_prompt_timeout_sends_cancel_and_marks_unsettled_when_agent_does_not_settle(monkeypatch):
+    from raven.acp_client import client as client_mod
+
+    monkeypatch.setattr(client_mod, "_CANCEL_SETTLE_S", 0.02)
+    endpoint = _Pipe()
+    client = AcpClient.over(endpoint, name="stalled")
+    try:
+        with pytest.raises(AcpTimeoutError, match=r"session/prompt timed out after 0\.03s"):
+            await client.request(
+                "session/prompt",
+                {"sessionId": "s-stalled"},
+                timeout=0.03,
+                cancel_session="s-stalled",
+            )
+        methods = [frame.get("method") for frame in endpoint.written]
+        assert "session/cancel" in methods
+        assert client.take_unsettled_cancel("s-stalled") is True
+    finally:
+        await client.close()
 
 
 def test_a_run_is_tracked_only_over_a_channel_to_a_machine_and_a_record_that_cannot_be_written_is_named(
