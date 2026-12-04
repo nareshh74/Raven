@@ -976,7 +976,9 @@ def stale_reason(base_url: str, root: Path | str) -> str | None:
     return None
 
 
-def _start_server_if_unlocked(base_url: str) -> subprocess.Popen | None:
+def _start_server_if_unlocked(
+    base_url: str, *, _skip_reason: list[str] | None = None, _log_ome_lock: bool = True
+) -> subprocess.Popen | None:
     """Try to acquire the startup lock and launch the server.
 
     Returns the child process when this process launched it, or ``None`` when
@@ -1001,6 +1003,15 @@ def _start_server_if_unlocked(base_url: str) -> subprocess.Popen | None:
 
     try:
         with file_lock(_lock_path(), blocking=False):
+            if ome_lock_held(root):
+                if _skip_reason is not None:
+                    _skip_reason.append("ome_lock")
+                if _log_ome_lock:
+                    logger.info(
+                        "everos OME lock for {} is already held by another process; skipping duplicate spawn",
+                        root,
+                    )
+                return None
             # Inside the lock: losing the race means another process is already
             # spawning, and rewriting the declared address on the way out would
             # move the goalposts for a server that is starting or already up.
@@ -1054,6 +1065,8 @@ def _start_server_if_unlocked(base_url: str) -> subprocess.Popen | None:
             record_role_digest(root)
             return proc
     except LockTimeoutError:
+        if _skip_reason is not None:
+            _skip_reason.append("startup_lock")
         logger.debug("everos server startup lock held by another process; skipping spawn")
         return None
 
@@ -1188,7 +1201,10 @@ async def ensure_everos_server(
     if on_wait is not None:
         on_wait()
 
-    proc = await asyncio.to_thread(_start_server_if_unlocked, base_url)
+    from raven_everos.config import everos_root
+
+    skip_reason: list[str] = []
+    proc = await asyncio.to_thread(_start_server_if_unlocked, base_url, _skip_reason=skip_reason)
     # Handed over as soon as it exists, not only on the success return: a child
     # that dies during boot makes this function raise, and a caller that learns
     # of the handle only from the return value cannot then tell "already dead"
@@ -1196,6 +1212,8 @@ async def ensure_everos_server(
     if proc is not None and on_proc is not None:
         on_proc(proc)
 
+    waiting_on_ome_lock = proc is None and skip_reason == ["ome_lock"]
+    root = everos_root() if waiting_on_ome_lock else None
     elapsed = 0.0
     while elapsed < timeout:
         await asyncio.sleep(_POLL_INTERVAL)
@@ -1203,11 +1221,20 @@ async def ensure_everos_server(
         if await asyncio.to_thread(_probe_health, base_url):
             logger.info("everos server ready at {}", base_url)
             return proc
+        if waiting_on_ome_lock and root is not None and not await asyncio.to_thread(ome_lock_held, root):
+            retry_reason: list[str] = []
+            proc = await asyncio.to_thread(
+                _start_server_if_unlocked, base_url, _skip_reason=retry_reason, _log_ome_lock=False
+            )
+            waiting_on_ome_lock = proc is None and retry_reason == ["ome_lock"]
+            if proc is not None and on_proc is not None:
+                on_proc(proc)
         # A dead child will never answer, so stop waiting on it. Without this
         # the caller paid the full timeout for a process that exited in under a
         # second -- once per session, silently. ``proc`` is None only when
-        # another process holds the startup lock, in which case there is no
-        # child of ours to inspect and polling health is all we can do.
+        # another process holds the startup lock or OME lock, in which case
+        # there is no child of ours to inspect and polling health is all we can
+        # do.
         if proc is not None and proc.poll() is not None:
             detail = await asyncio.to_thread(_last_error_line)
             if "inotify" in detail.lower():
