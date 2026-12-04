@@ -151,7 +151,8 @@ def _observe_sync(
     timeout_ms: int, log_path: str | None,
 ) -> None:
     def plan() -> Any:
-        resolution = engine.resolve_input(ctx.current_message, ctx.surface, ctx)
+        resolve_fn = getattr(engine, "resolve_input_shadow", engine.resolve_input)
+        resolution = resolve_fn(ctx.current_message, ctx.surface, ctx)
         return engine.plan_turn_fast(resolution, ctx, read_only=True)
 
     start = time.perf_counter()

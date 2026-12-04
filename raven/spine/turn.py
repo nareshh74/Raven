@@ -142,6 +142,7 @@ class TurnRequest:
     # be stated here; the kernel carries the pair to the runner uninterpreted.
     dispatch_link: tuple[str, str] | None = None
     report: TurnReport | None = None
+    skill_input_resolution: Any | None = None
 
 
 # A lane is a serial domain, so an instance that is to answer while the main

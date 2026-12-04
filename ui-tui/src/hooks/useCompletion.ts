@@ -9,6 +9,7 @@ import type { CompletionItem } from '../app/interfaces.js'
 import type { SlashCommand } from '../app/slash/types.js'
 import type { GatewayClient } from '../gatewayClientStub.js'
 import type { CompletionResponse } from '../gatewayTypes.js'
+import type { SlashCatalog } from '../types.js'
 
 import { SLASH_COMMANDS } from '../app/slash/registry.js'
 import { looksLikeSlashCommand } from '../domain/slash.js'
@@ -82,11 +83,29 @@ export function completionRequestForInput(
   }
 }
 
-export function useCompletion(input: string, blocked: boolean, gw: GatewayClient) {
+export function catalogSkillCommands(catalog: null | SlashCatalog | undefined): SlashCommand[] {
+  if (catalog?.skillEngineMode !== 'v2' || !catalog.skillCommands?.length) {
+    return []
+  }
+
+  return catalog.skillCommands.map(spec => ({
+    help: spec.description,
+    name: spec.name,
+    run: () => {}
+  }))
+}
+
+export function useCompletion(
+  input: string,
+  blocked: boolean,
+  gw: GatewayClient,
+  catalog?: null | SlashCatalog
+) {
   const [completions, setCompletions] = useState<CompletionItem[]>([])
   const [compIdx, setCompIdx] = useState(0)
   const [compReplace, setCompReplace] = useState(0)
   const ref = useRef('')
+  const catalogRef = useRef(catalog)
 
   useEffect(() => {
     const clear = () => {
@@ -102,14 +121,19 @@ export function useCompletion(input: string, blocked: boolean, gw: GatewayClient
       return
     }
 
-    if (input === ref.current) {
+    const catalogChanged = catalog !== catalogRef.current
+    catalogRef.current = catalog
+
+    if (input === ref.current && !(catalogChanged && looksLikeSlashCommand(input))) {
       return
     }
 
     ref.current = input
 
     if (looksLikeSlashCommand(input)) {
-      const items = slashCompletions(input, SLASH_COMMANDS)
+      const dynamicSkills = catalogSkillCommands(catalog)
+      const commands = dynamicSkills.length ? [...SLASH_COMMANDS, ...dynamicSkills] : SLASH_COMMANDS
+      const items = slashCompletions(input, commands)
 
       if (items.length) {
         setCompletions(items)
@@ -165,7 +189,7 @@ export function useCompletion(input: string, blocked: boolean, gw: GatewayClient
     }, 60)
 
     return () => clearTimeout(t)
-  }, [blocked, gw, input])
+  }, [blocked, catalog, gw, input])
 
   return { completions, compIdx, setCompIdx, compReplace }
 }

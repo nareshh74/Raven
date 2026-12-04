@@ -3175,6 +3175,11 @@ class CommandsCatalogResponse(_Strict):
         default=None,
         description="Optional warning pushed to TUI activity strip.",
     )
+    skill_commands: list[dict[str, Any]] | None = Field(
+        default=None,
+        description="Dynamic V2 skill slash commands (skill_engine_mode == 'v2' only).",
+    )
+    skill_engine_mode: str | None = Field(default=None, description="'v2' when the V2 skill engine owns slash ingress.")
 
 
 # ---------------------------------------------------------------------------
@@ -5812,6 +5817,11 @@ class SlashExecResult(_Strict):
 
     output: str
     warning: str | None = None
+    action: str | None = None
+    message: str | None = None
+    error_code: str | None = None
+    disambiguation_choices: list[str] | None = None
+    skill_input_resolution: dict[str, Any] | None = None
 
 
 class TerminalResizeParams(_Strict):
@@ -7218,6 +7228,10 @@ class CommandDispatchResult(_Strict):
     output: str | None = None
     name: str | None = None
     message: str | None = None
+    notice: str | None = None
+    error_code: str | None = None
+    disambiguation_choices: list[str] | None = None
+    skill_input_resolution: dict[str, Any] | None = None
 
 
 class DelegationStatusParams(_Strict):

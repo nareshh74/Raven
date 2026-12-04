@@ -82,6 +82,43 @@ describe('createChatStream — wedge defenses', () => {
     vi.useRealTimers()
   })
 
+  it('forwards a pre-resolved skill input on turn.send so the server does not re-parse it', async () => {
+    const resolution = {
+      action: 'transform',
+      surface: 'tui',
+      original_text: '/caveman explain',
+      remainder_text: 'explain',
+      explicit_skills: [{ slug: 'caveman', scope: 'local', pinned_hash: null }],
+      builtin_command: null,
+      handled_response: null,
+      error_code: null,
+      error_message: null,
+      disambiguation_choices: []
+    }
+    const sent: Record<string, unknown>[] = []
+    const fake = makeFakeRpc()
+    const base = fake.rpc.bind(fake)
+    fake.rpc = async <R, P>(method: string, params: P): Promise<R> => {
+      if (method === 'turn.send') {
+        sent.push(params as unknown as Record<string, unknown>)
+      }
+
+      return base<R, P>(method, params)
+    }
+    const stream = createChatStream({
+      rpcClient: fake,
+      sessionKey: 'tui:default',
+      sys: () => {},
+      watchdogMs: 5000
+    })
+    await stream.attach()
+
+    await stream.send('explain', resolution as never)
+
+    expect(sent).toHaveLength(1)
+    expect(sent[0]!._skill_input_resolution).toEqual(resolution)
+  })
+
   it('watchdog clears busy/turnId and surfaces an error when a turn produces no server event', async () => {
     vi.useFakeTimers()
     const fake = makeFakeRpc()

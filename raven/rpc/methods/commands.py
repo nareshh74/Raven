@@ -48,6 +48,7 @@ from raven.rpc.methods.cli_dispatch import (
 
 if TYPE_CHECKING:
     from raven.rpc.dispatcher import Dispatcher
+    from raven.rpc.methods.session import AgentLoopFactory
 
 
 # Synthetic category name for top-level commands (no group). Goes first in
@@ -276,7 +277,39 @@ def _build_response(entries: list[_CatalogEntry], skill_count: int = 0, warning:
     return response
 
 
-async def commands_catalog(params: dict[str, Any]) -> dict[str, Any]:
+def _v2_skill_commands(agent_loop_factory: "AgentLoopFactory | None") -> list[dict[str, Any]]:
+    loop = agent_loop_factory() if agent_loop_factory is not None else None
+    if loop is None or getattr(loop, "_skill_engine_mode", "legacy") != "v2":
+        return []
+    skill_engine = getattr(getattr(loop, "context_engine", None), "skill_engine", None)
+    if skill_engine is None or not hasattr(skill_engine, "list_slash_commands"):
+        return []
+    skills_loader = getattr(getattr(loop, "context", None), "skills", None)
+    registry = getattr(skills_loader, "registry", None)
+    metas = tuple(registry.list_all()) if registry is not None else ()
+    try:
+        specs = skill_engine.list_slash_commands({"metas": metas})
+    except Exception:
+        logger.debug("commands.catalog: v2 slash command listing failed", exc_info=True)
+        return []
+    return [
+        {
+            "name": s.name,
+            "kind": s.kind,
+            "description": s.description,
+            "scope": s.scope,
+            "ambiguous": s.ambiguous,
+            "disambiguated_names": list(s.disambiguated_names),
+        }
+        for s in specs
+    ]
+
+
+async def commands_catalog(
+    params: dict[str, Any],
+    *,
+    agent_loop_factory: "AgentLoopFactory | None" = None,
+) -> dict[str, Any]:
     """Reflect ``raven.cli.commands.app`` and return a catalog response.
 
     Lazy-imports the CLI module so an import failure (rare) degrades to an
@@ -306,12 +339,27 @@ async def commands_catalog(params: dict[str, Any]) -> dict[str, Any]:
     # (cli.dispatch uses the same pattern via asyncio.to_thread for
     # _invoke_ec_cli — see cli_dispatch.py).
     skill_count, warning = await asyncio.to_thread(_compute_skill_count)
-    return _build_response(entries=filtered, skill_count=skill_count, warning=warning)
+    response = _build_response(entries=filtered, skill_count=skill_count, warning=warning)
+    skill_commands = _v2_skill_commands(agent_loop_factory)
+    loop = agent_loop_factory() if agent_loop_factory is not None else None
+    if getattr(loop, "_skill_engine_mode", "legacy") == "v2":
+        response["skill_engine_mode"] = "v2"
+    if skill_commands:
+        response["skill_commands"] = skill_commands
+    return response
 
 
-def register_commands_methods(dispatcher: "Dispatcher") -> None:
+def register_commands_methods(
+    dispatcher: "Dispatcher",
+    *,
+    agent_loop_factory: "AgentLoopFactory | None" = None,
+) -> None:
     """Register ``commands.catalog`` on a dispatcher instance."""
-    dispatcher.register("commands.catalog", commands_catalog)
+
+    async def _commands_catalog(params: dict[str, Any]) -> dict[str, Any]:
+        return await commands_catalog(params, agent_loop_factory=agent_loop_factory)
+
+    dispatcher.register("commands.catalog", _commands_catalog)
 
 
 __all__ = [

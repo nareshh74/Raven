@@ -724,6 +724,105 @@ describe('createSlashHandler', () => {
     await vi.waitFor(() => expect(ctx.transcript.sys).toHaveBeenCalledWith('no gateway logs'))
   })
 
+  it('renders the disambiguation choices a V2 ambiguous skill returns', async () => {
+    const ctx = buildCtx({
+      gateway: {
+        gw: {
+          request: vi.fn((method: string) => {
+            if (method === 'slash.exec') {
+              return Promise.resolve({
+                output: 'ambiguous skill: deploy',
+                error_code: 'AMBIGUOUS_SKILL',
+                disambiguation_choices: ['project/deploy', 'user/deploy']
+              })
+            }
+
+            return Promise.resolve({})
+          })
+        },
+        rpc: vi.fn(() => Promise.resolve({}))
+      }
+    })
+
+    expect(createSlashHandler(ctx)('/deploy prod')).toBe(true)
+    await vi.waitFor(() => {
+      expect(ctx.transcript.page.mock.calls.length + ctx.transcript.sys.mock.calls.length).toBeGreaterThan(0)
+    })
+
+    const shown = [...ctx.transcript.page.mock.calls, ...ctx.transcript.sys.mock.calls].map(c => String(c[0])).join('\n')
+    expect(shown).toContain('project/deploy')
+    expect(shown).toContain('user/deploy')
+  })
+
+  it('sends a V2 resolved slash exactly once through send, never as a second parse', async () => {
+    const ctx = buildCtx({
+      gateway: {
+        gw: {
+          request: vi.fn((method: string) => {
+            if (method === 'slash.exec') {
+              return Promise.resolve({
+                action: 'send',
+                message: '/caveman explain',
+                output: '',
+                skill_input_resolution: {
+                  action: 'transform',
+                  explicit_skills: [{ slug: 'caveman', scope: 'local', pinned_hash: null }]
+                }
+              })
+            }
+
+            return Promise.resolve({})
+          })
+        },
+        rpc: vi.fn(() => Promise.resolve({}))
+      }
+    })
+
+    expect(createSlashHandler(ctx)('/caveman explain')).toBe(true)
+    await vi.waitFor(() => {
+      expect(ctx.transcript.send).toHaveBeenCalledTimes(1)
+    })
+    expect(ctx.transcript.send).toHaveBeenCalledWith('/caveman explain', true, {
+      action: 'transform',
+      explicit_skills: [{ slug: 'caveman', scope: 'local', pinned_hash: null }]
+    })
+    expect(ctx.gateway.gw.request).not.toHaveBeenCalledWith('command.dispatch', expect.anything())
+  })
+
+  it('forwards skill_input_resolution from command.dispatch send fallback', async () => {
+    const wireResolution = {
+      action: 'transform',
+      explicit_skills: [{ slug: 'caveman', scope: 'local', pinned_hash: null }]
+    }
+    const ctx = buildCtx({
+      gateway: {
+        gw: {
+          request: vi.fn((method: string) => {
+            if (method === 'slash.exec') {
+              return Promise.reject(new Error('not found'))
+            }
+            if (method === 'command.dispatch') {
+              return Promise.resolve({
+                type: 'send',
+                message: '/caveman explain',
+                skill_input_resolution: wireResolution
+              })
+            }
+
+            return Promise.resolve({})
+          })
+        },
+        rpc: vi.fn(() => Promise.resolve({}))
+      }
+    })
+
+    expect(createSlashHandler(ctx)('/caveman explain')).toBe(true)
+    await vi.waitFor(() => {
+      expect(ctx.transcript.send).toHaveBeenCalledTimes(1)
+    })
+    expect(ctx.transcript.send).toHaveBeenCalledWith('/caveman explain', true, wireResolution)
+  })
+
   it('drops stale slash.exec output after a newer slash', async () => {
     let resolveLate: (v: { output?: string }) => void
     let slashExecCalls = 0

@@ -1026,6 +1026,28 @@ def _autopilot_guard():
     return current_guard()
 
 
+def resolve_v2_slash_input(
+    content: str,
+    *,
+    surface: SurfaceName,
+    skill_engine: Any,
+    skills: Any,
+    explicit_stack_max: int,
+) -> Any:
+    """Resolve a turn's slash input under ``skillForge.engine == "v2"``.
+
+    Fails closed: under V2 a missing engine is a wiring fault, and falling back to
+    the legacy resolver here would run the legacy parser on a V2 turn.
+    """
+    if skill_engine is None:
+        raise RuntimeError("skillForge.engine is 'v2' but no skill_engine is attached to the context engine")
+    return skill_engine.resolve_input(
+        content,
+        surface,
+        {"skills": skills, "explicit_stack_max": explicit_stack_max, "builtin_commands": ("new", "help")},
+    )
+
+
 class TurnPathMixin:
     """The turn execution path: dispatch, the agent loop, streaming, recovery,
     persistence."""
@@ -3872,7 +3894,31 @@ class TurnPathMixin:
             surface = "web_gateway"
         elif channel == "acp":
             surface = "acp"
-        content = resolve_input(content, surface, req).remainder_text
+
+        input_resolution: Any = getattr(req, "skill_input_resolution", None)
+        if input_resolution is None and getattr(self, "_skill_engine_mode", "legacy") == "v2":
+            router = self._get_session_skill_router(key)
+            skills = router.snapshot.skills if router is not None else ()
+            budgets = getattr(getattr(self, "_skill_forge_config", None), "budgets", None)
+            explicit_stack_max = getattr(budgets, "explicit_stack_max", 5) if budgets is not None else 5
+            input_resolution = resolve_v2_slash_input(
+                content,
+                surface=surface,
+                skill_engine=getattr(self.context_engine, "skill_engine", None),
+                skills=skills,
+                explicit_stack_max=explicit_stack_max,
+            )
+        if input_resolution is None:
+            input_resolution = resolve_input(content, surface, req)
+
+        if input_resolution.action == "error":
+            return (input_resolution.error_message or "Invalid skill invocation.", [])
+        if input_resolution.action == "handled":
+            return (input_resolution.handled_response or "", [])
+        if input_resolution.action == "transform":
+            content = input_resolution.remainder_text
+        else:
+            content = input_resolution.remainder_text
         cmd = content.strip().lower()
         if cmd == "/new":
             try:
@@ -4066,6 +4112,7 @@ class TurnPathMixin:
             surface=req.source.surface,
             selected_skills=selected_skills or None,
             model=routed_model,
+            input_resolution=input_resolution,
         )
         if (origin_mark := _runtime_origin(req.origin)) and initial_messages:
             # Stamped on the envelope the assembler just built, which is the entry

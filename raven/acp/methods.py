@@ -53,7 +53,7 @@ from raven.home import is_subagent_process
 from raven.providers.usage import reported_cost
 from raven.security import redact
 from raven.session.manager import BUDGET_STOP_TURN_AT, OUTPUT_LIMIT_TURN_AT
-from raven.skills.protocol import resolve_input
+from raven.skills.protocol import resolution_to_wire, resolve_input
 from raven.spine.turn import TurnReport
 
 # Methods in the stable manifest that raven does not serve yet. Answered with
@@ -789,10 +789,44 @@ class AcpMethods:
         the stop reason alone.
         """
         text, media, notes = self._read_prompt(params.get("prompt"))
-        text = resolve_input(text, "acp").remainder_text
+        input_resolution: Any = None
+        if (
+            self._agent_loop is not None
+            and getattr(self._agent_loop, "_skill_engine_mode", "legacy") == "v2"
+        ):
+            skill_engine = getattr(
+                getattr(self._agent_loop, "context_engine", None),
+                "skill_engine",
+                None,
+            )
+            if skill_engine is not None:
+                skills_loader = getattr(getattr(self._agent_loop, "context", None), "skills", None)
+                registry = getattr(skills_loader, "registry", None)
+                metas = tuple(registry.list_all()) if registry is not None else ()
+                budgets = getattr(getattr(self._agent_loop, "_skill_forge_config", None), "budgets", None)
+                explicit_stack_max = getattr(budgets, "explicit_stack_max", 5) if budgets is not None else 5
+                input_resolution = skill_engine.resolve_input(
+                    text,
+                    "acp",
+                    {
+                        "skills": metas,
+                        "explicit_stack_max": explicit_stack_max,
+                        "builtin_commands": tuple(name for name, _ in AVAILABLE_COMMANDS),
+                    },
+                )
+        if input_resolution is None:
+            input_resolution = resolve_input(text, "acp")
+        if input_resolution.action == "error":
+            self._say(session, input_resolution.error_message or "Invalid skill invocation.")
+            return {"stopReason": "end_turn"}
+        if input_resolution.action == "handled":
+            if input_resolution.handled_response:
+                self._say(session, input_resolution.handled_response)
+            return {"stopReason": "end_turn"}
+        text = input_resolution.remainder_text
         for note in notes:
             logger.info("acp: prompt content degraded: {}", note)
-        if not text.strip() and not media:
+        if not text.strip() and not media and not getattr(input_resolution, "explicit_skills", ()):
             # Nothing to send. Answering end_turn is the honest reading: the
             # client asked for a turn on an empty prompt, and no turn ran.
             return {"stopReason": "end_turn"}
@@ -846,7 +880,9 @@ class AcpMethods:
                 # route, and a wake scheduled from this turn is later run on
                 # exactly that conversation -- so they must name this session,
                 # not the "default" chat the turn otherwise gets.
-                accepted = await self._send_bound_turn(session, text, media, report)
+                accepted = await self._send_bound_turn(
+                    session, text, media, report, input_resolution=input_resolution
+                )
             except AcpMethodError as exc:
                 # The turn never started, so no terminating event is coming and
                 # awaiting the future would hang. Say why, then end the turn:
@@ -910,19 +946,25 @@ class AcpMethods:
         return result
 
     async def _send_bound_turn(
-        self, session: AcpSession, text: str, media: list[str], report: TurnReport | None
+        self,
+        session: AcpSession,
+        text: str,
+        media: list[str],
+        report: TurnReport | None,
+        *,
+        input_resolution: Any = None,
     ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "session_key": session.session_key,
+            "channel": self._channel,
+            "chat_id": _chat_id_of(session.session_key),
+            "content": text,
+            "media": media,
+        }
+        if input_resolution is not None:
+            payload["_skill_input_resolution"] = resolution_to_wire(input_resolution)
         with turn_report.submission(report):
-            return await self._call(
-                "turn.send",
-                {
-                    "session_key": session.session_key,
-                    "channel": self._channel,
-                    "chat_id": _chat_id_of(session.session_key),
-                    "content": text,
-                    "media": media,
-                },
-            )
+            return await self._call("turn.send", payload)
 
     async def _hold_turn(self, session: AcpSession, hold: dict[str, Any], report: TurnReport | None = None) -> str:
         """Keep the prompt open across the agent's sleep, until its next turn ends.
@@ -1573,6 +1615,29 @@ class AcpMethods:
         client that switches sessions repaints the menu; never re-sent per turn
         -- the list is static for the life of this connection.
         """
+        commands = [{"name": name, "description": desc} for name, desc in AVAILABLE_COMMANDS]
+        if (
+            self._agent_loop is not None
+            and getattr(self._agent_loop, "_skill_engine_mode", "legacy") == "v2"
+        ):
+            skill_engine = getattr(
+                getattr(self._agent_loop, "context_engine", None),
+                "skill_engine",
+                None,
+            )
+            if skill_engine is not None and hasattr(skill_engine, "list_slash_commands"):
+                skills_loader = getattr(getattr(self._agent_loop, "context", None), "skills", None)
+                registry = getattr(skills_loader, "registry", None)
+                metas = tuple(registry.list_all()) if registry is not None else ()
+                existing = {c["name"] for c in commands}
+                try:
+                    for spec in skill_engine.list_slash_commands({"metas": metas}):
+                        if spec.name in existing:
+                            continue
+                        existing.add(spec.name)
+                        commands.append({"name": spec.name, "description": spec.description})
+                except Exception:
+                    logger.debug("acp: failed to list v2 slash commands", exc_info=True)
         self._emit(
             protocol.notification(
                 "session/update",
@@ -1580,7 +1645,7 @@ class AcpMethods:
                     "sessionId": session_id,
                     "update": {
                         "sessionUpdate": "available_commands_update",
-                        "availableCommands": [{"name": name, "description": desc} for name, desc in AVAILABLE_COMMANDS],
+                        "availableCommands": commands,
                     },
                 },
             )

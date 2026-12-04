@@ -4,7 +4,7 @@
 // See NOTICES.md and LICENSES/MIT-hermes-agent.txt.
 
 import type { SessionListItem as RpcSessionListItem, SessionListResult } from './rpc/generated.js'
-import type { SessionInfo, SlashCategory, Usage } from './types.js'
+import type { SessionInfo, SlashCategory, SlashSkillCommandSpec, Usage } from './types.js'
 
 export interface GatewaySkin {
   banner_hero?: string
@@ -45,7 +45,9 @@ export interface CommandsCatalogResponse {
   canon?: Record<string, string>
   categories?: SlashCategory[]
   pairs?: [string, string][]
+  skill_commands?: SlashSkillCommandSpec[]
   skill_count?: number
+  skill_engine_mode?: string
   sub?: Record<string, string[]>
   warning?: string
 }
@@ -56,7 +58,12 @@ export interface CompletionResponse {
 }
 
 export interface SlashExecResponse {
+  action?: 'send'
+  disambiguation_choices?: string[]
+  error_code?: string
+  message?: string
   output?: string
+  skill_input_resolution?: unknown
   warning?: string
 }
 
@@ -64,7 +71,7 @@ export type CommandDispatchResponse =
   | { output?: string; type: 'exec' | 'plugin' }
   | { target: string; type: 'alias' }
   | { message?: string; name: string; type: 'skill' }
-  | { message: string; notice?: string; type: 'send' }
+  | { message: string; notice?: string; skill_input_resolution?: unknown; type: 'send' }
 
 // ── Config ───────────────────────────────────────────────────────────
 

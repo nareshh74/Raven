@@ -460,7 +460,7 @@ async def turn_send(
       -32008 (ModelNotAvailableError) — no provider/model routable.
     """
     try:
-        parsed = TurnSendParams.model_validate(params)
+        parsed = TurnSendParams.model_validate({k: v for k, v in params.items() if k != "_skill_input_resolution"})
     except ValidationError as exc:
         # The caller sent the wrong shape, which is a -32602 and not a server
         # fault: escaping as -32603 put a traceback in the log and a red
@@ -546,6 +546,12 @@ async def turn_send(
 
     from raven.agent.turn_report import submitting
 
+    skill_input_resolution = params.get("_skill_input_resolution")
+    if isinstance(skill_input_resolution, dict):
+        from raven.skills.protocol import resolution_from_wire
+
+        skill_input_resolution = resolution_from_wire(skill_input_resolution)
+
     req = TurnRequest(
         origin=Origin.USER,
         source=Source(
@@ -575,6 +581,7 @@ async def turn_send(
         # key survives end to end.
         turn_id=turn_id,
         report=submitting(),
+        skill_input_resolution=skill_input_resolution,
     )
     await _note_move_on(parsed, agent_loop_factory)
     try:

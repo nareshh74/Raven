@@ -177,11 +177,15 @@ def register_aligned_methods_except_system(
     # its ``commands.catalog`` entry, and ``Dispatcher.register`` raises on
     # duplicate registration rather than last-wins — keeping this here means
     # the stub group has already finished before we register the real one.
-    register_commands_methods(dispatcher)
+    register_commands_methods(dispatcher, agent_loop_factory=agent_loop_factory)
     # slash.exec / session.status / complete.{slash,path} — must
     # come AFTER register_stub_methods so session.status's real handler
     # supersedes the (now-removed) hermes-only stub entry.
-    register_slash_routing_methods(dispatcher, confirm_broker=confirm_broker)
+    register_slash_routing_methods(
+        dispatcher,
+        confirm_broker=confirm_broker,
+        agent_loop_factory=agent_loop_factory,
+    )
     # The group ui-tui calls but nothing ever backed, so each came back -32601.
     # None of these names is in the stub table, so ordering against
     # ``register_stub_methods`` does not matter -- but they must stay after it

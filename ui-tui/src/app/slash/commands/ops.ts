@@ -510,7 +510,9 @@ export const opsCommands: SlashCommand[] = [
                     canon: (catalog.canon ?? {}) as Record<string, string>,
                     categories: catalog.categories ?? [],
                     pairs: catalog.pairs as [string, string][],
+                    skillCommands: catalog.skill_commands,
                     skillCount: (catalog.skill_count ?? 0) as number,
+                    skillEngineMode: catalog.skill_engine_mode,
                     sub: (catalog.sub ?? {}) as Record<string, string[]>
                   })
                 })

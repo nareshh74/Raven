@@ -103,7 +103,7 @@ export function useSubmission(opts: UseSubmissionOptions) {
   )
 
   const send = useCallback(
-    (text: string, showUserMessage = true) => {
+    (text: string, showUserMessage = true, skillInputResolution?: unknown) => {
       const expand = expandSnips(composerState.pasteSnips)
 
       const startSubmit = (displayText: string, submitText: string, showUserMessage = true) => {
@@ -149,8 +149,9 @@ export function useSubmission(opts: UseSubmissionOptions) {
         // legacy prompt.submit only when the typed handle is not available
         // (e.g. attach() failed or rpcClient is missing).
         const typed = chatStreamRef?.current
+        // Busy-queued and prompt.submit fallback submissions intentionally omit cached skillInputResolution so they re-resolve against current session residency when dispatched.
         if (typed) {
-          typed.send(submitText).catch((e: Error) => {
+          typed.send(submitText, skillInputResolution).catch((e: Error) => {
             if (isSessionBusyError(e)) {
               composerActions.enqueue(submitText)
               patchUiState({ busy: true, status: STATUS.queuedNext })
@@ -554,6 +555,6 @@ export interface UseSubmissionOptions {
    * the transient pre-attach window.
    */
   chatStreamRef?: MutableRefObject<{
-    send: (content: string) => Promise<unknown>
+    send: (content: string, skillInputResolution?: unknown) => Promise<unknown>
   } | null>
 }
