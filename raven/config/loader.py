@@ -138,12 +138,14 @@ __all__ = [
     "ConfigReadError",
     "get_config_path",
     "load_config",
+    "load_config_cached",
     "raven_home",
     "read_raw_or_raise",
     "set_config_path",
 ]
 
 _warned_paths: set[str] = set()
+_config_cache: dict[str, tuple[tuple[int, int, int, int], Config]] = {}
 
 # User-facing lines produced by a migration that actually changed something,
 # waiting to be printed by whichever CLI entry point owns the terminal.
@@ -603,6 +605,42 @@ def load_config(config_path: Path | None = None) -> Config:
     return config
 
 
+def _config_stat_key(path: Path) -> tuple[int, int, int, int] | None:
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    return (st.st_mtime_ns, st.st_size, st.st_ino, st.st_ctime_ns)
+
+
+def _invalidate_config_cache(path: Path | None = None) -> None:
+    if path is None:
+        _config_cache.clear()
+    else:
+        _config_cache.pop(str(path.resolve()), None)
+
+
+def load_config_cached(config_path: Path | None = None) -> Config:
+    """Return a read-only mtime-cached Config snapshot for ``config_path``."""
+    path = config_path or get_config_path()
+    cache_key = str(path.resolve())
+    stat_key = _config_stat_key(path)
+    if stat_key is not None:
+        cached = _config_cache.get(cache_key)
+        if cached is not None and cached[0] == stat_key:
+            return cached[1]
+    else:
+        _config_cache.pop(cache_key, None)
+
+    config = load_config(config_path)
+    post_stat = _config_stat_key(path)
+    if post_stat is not None:
+        _config_cache[cache_key] = (post_stat, config)
+    else:
+        _config_cache.pop(cache_key, None)
+    return config
+
+
 def save_config(config: Config, config_path: Path | None = None) -> None:
     """
     Save configuration to file.
@@ -627,6 +665,7 @@ def save_config(config: Config, config_path: Path | None = None) -> None:
 
     data = config.model_dump(by_alias=True, exclude_defaults=True)
     atomic_replace(path, json.dumps(data, indent=2, ensure_ascii=False))
+    _invalidate_config_cache(path)
 
 
 def _migrate_retired_gateway_web(data: dict[str, Any], *, notify: bool = False) -> bool:

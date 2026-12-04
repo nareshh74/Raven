@@ -12,7 +12,7 @@ This package exposes two layers:
         ``SkillForgeConfig``). Defined in :mod:`raven.config.raven`.
 """
 
-from raven.config.loader import get_config_path, load_config
+from raven.config.loader import get_config_path, load_config, load_config_cached
 from raven.config.paths import (
     get_bridge_install_dir,
     get_cron_dir,
@@ -39,6 +39,7 @@ __all__ = [
     # Base layer
     "Config",
     "load_config",
+    "load_config_cached",
     "get_config_path",
     "get_data_dir",
     "get_runtime_subdir",

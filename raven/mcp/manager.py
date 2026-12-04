@@ -44,7 +44,7 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import AsyncExitStack, suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Callable
 
 from loguru import logger
@@ -119,12 +119,26 @@ class MCPConnection:
     """``ServerCapabilities`` from this server's handshake, or None until it
     connects. Which primitives it offers is stated once, at initialize, and
     cannot be asked again."""
+    fingerprint: Any = field(default=None, init=False)
+
+    def __post_init__(self) -> None:
+        self.fingerprint = _cfg_fingerprint(self.config)
+
+    def set_config(self, cfg: Any) -> None:
+        self.config = cfg
+        self.fingerprint = _cfg_fingerprint(cfg)
 
 
 def _cfg_fingerprint(cfg: Any) -> Any:
     """Comparable view of a server config, for change detection."""
     dump = getattr(cfg, "model_dump", None)
     return dump() if callable(dump) else cfg
+
+
+def _same_config(conn: MCPConnection, cfg: Any) -> bool:
+    if conn.config is cfg:
+        return True
+    return conn.fingerprint == _cfg_fingerprint(cfg)
 
 
 def _drain_exception(task: "asyncio.Future") -> None:
@@ -313,7 +327,7 @@ class MCPConnectionManager:
             if (
                 conn is not None
                 and conn.state == "connected"
-                and _cfg_fingerprint(conn.config) == _cfg_fingerprint(cfg)
+                and _same_config(conn, cfg)
             ):
                 return self._snapshot(conn)
             if conn is not None and conn.state == "connecting":
@@ -399,7 +413,7 @@ class MCPConnectionManager:
                 # may still have changed.
                 if self._registry.names_from(name) or conn.state != "disconnected":
                     return True
-            elif _cfg_fingerprint(conn.config) != _cfg_fingerprint(desired[name]):
+            elif not _same_config(conn, desired[name]):
                 return True
             elif conn.state == "disconnected":
                 return True
@@ -466,7 +480,7 @@ class MCPConnectionManager:
                 if name in cfg_servers:
                     # Merely disabled: keep the record visible, but track the
                     # new config so the snapshot reflects enabled=False.
-                    conn.config = cfg_servers[name]
+                    conn.set_config(cfg_servers[name])
                 await self._disconnect_locked(name, drop=name not in cfg_servers)
                 if was_live or had_tools:
                     reloaded += 1
@@ -475,7 +489,7 @@ class MCPConnectionManager:
             for name, cfg in desired.items():
                 conn = self._conns.get(name)
                 if conn is not None:
-                    if _cfg_fingerprint(conn.config) == _cfg_fingerprint(cfg):
+                    if _same_config(conn, cfg):
                         if conn.state != "disconnected":
                             continue  # connected / connecting / parked in error
                     else:
@@ -699,8 +713,11 @@ class MCPConnectionManager:
         # result is dropped while the new attempt waits on a click of its own.
         cancel_pending(name)
 
-        conn = self._conns.get(name) or MCPConnection(name=name, config=cfg)
-        conn.config = cfg
+        conn = self._conns.get(name)
+        if conn is None:
+            conn = MCPConnection(name=name, config=cfg)
+        else:
+            conn.set_config(cfg)
         epoch = object()
         conn.epoch = epoch
         conn.auth_parked = asyncio.Event()

@@ -1567,31 +1567,41 @@ class SubAgentDagTool(Tool):
         if not enabled_names:
             return nodes
         roster_text = self._registry.roster_text()
-        resolved: list[dict] = []
-        for raw in nodes:
+        resolved: list[dict] = list(nodes)
+        pending: list[tuple[int, dict, str]] = []
+        for idx, raw in enumerate(nodes):
             if not isinstance(raw, dict):
-                resolved.append(raw)
                 continue
             val = raw.get("subagent")
             if isinstance(val, str):
                 val = val.strip()
             if val is not None and val != "" and val != "auto":
-                resolved.append(raw)
                 continue
             pinned = self._pinned_node_agent(conversation, raw.get("instance"))
             if pinned is not None:
-                resolved.append({**raw, "subagent": pinned})
+                resolved[idx] = {**raw, "subagent": pinned}
                 continue
             summary = str(raw.get("node_summary") or raw.get("nodeSummary") or "").strip()
             prompt = str(raw.get("prompt_template") or raw.get("promptTemplate") or "").strip()
             parts = [p for p in (task_summary.strip(), summary, prompt) if p]
-            task_text = "\n\n".join(parts)
-            chosen = await select_specialist_with_decision_model(
-                binding,
-                task_text,
-                roster_text,
-                enabled_names,
-            )
+            pending.append((idx, raw, "\n\n".join(parts)))
+
+        if not pending:
+            return resolved
+
+        sem = asyncio.Semaphore(8)
+
+        async def _select_one(task_text: str) -> str | None:
+            async with sem:
+                return await select_specialist_with_decision_model(
+                    binding,
+                    task_text,
+                    roster_text,
+                    enabled_names,
+                )
+
+        choices = await asyncio.gather(*(_select_one(task_text) for _, _, task_text in pending))
+        for (idx, raw, _), chosen in zip(pending, choices):
             if chosen is not None and chosen not in enabled_names:
                 chosen = None
             if chosen is None and GENERIC_AGENT in enabled_names:
@@ -1599,12 +1609,12 @@ class SubAgentDagTool(Tool):
             if chosen is not None:
                 updated = dict(raw)
                 updated["subagent"] = chosen
-                resolved.append(updated)
+                resolved[idx] = updated
             else:
                 updated = dict(raw)
                 if isinstance(updated.get("subagent"), str) and updated["subagent"].strip() == "auto":
                     updated["subagent"] = ""
-                resolved.append(updated)
+                resolved[idx] = updated
         return resolved
 
     def _node_schema(self) -> dict[str, Any]:
@@ -3119,8 +3129,20 @@ class SubAgentDagTool(Tool):
         # which a backgrounded call has already returned from. Checked here
         # as well so a misspelled name is still a refusal the model can fix
         # in the same turn, not an announcement a turn later.
-        for node in spec.nodes:
-            backend, node_notices = await self._node_backend(node)
+        sem = asyncio.Semaphore(8)
+
+        async def _resolve_backend(node: DagNodeSpec) -> tuple[Any, list[str]]:
+            async with sem:
+                return await self._node_backend(node)
+
+        results = await asyncio.gather(
+            *(_resolve_backend(node) for node in spec.nodes),
+            return_exceptions=True,
+        )
+        for node, result in zip(spec.nodes, results):
+            if isinstance(result, BaseException):
+                raise result
+            backend, node_notices = result
             notices.extend(node_notices)
             if worker := workers.get(node.id):
                 backend = _WorkerBackend(backend, charter=worker.charter, payload=worker.payload)

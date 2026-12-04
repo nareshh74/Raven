@@ -111,9 +111,9 @@ _MESSAGE_BREAK = "\n\n"
 def _uploads_root() -> Path | None:
     """The host's agent home, where the page deposits uploads; None when no config loads."""
     try:
-        from raven.config import load_config
+        from raven.config import load_config_cached
 
-        return Path(load_config().workspace_path)
+        return Path(load_config_cached().workspace_path)
     except Exception:
         return None
 

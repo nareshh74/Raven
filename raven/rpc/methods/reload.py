@@ -58,10 +58,10 @@ async def reload_mcp(params: dict, *, agent_loop_factory: Any = None) -> dict:
     if loop is None or not hasattr(loop, "apply_mcp_config"):
         return _noop("no live agent loop to reload; the next one reads the config as written")
 
-    from raven.config.loader import load_config
+    from raven.config.loader import load_config_cached
 
     try:
-        servers = load_config().tools.mcp_servers
+        servers = load_config_cached().tools.mcp_servers
     except (ValueError, OSError) as e:
         return _noop(f"config could not be read: {e}")
 
