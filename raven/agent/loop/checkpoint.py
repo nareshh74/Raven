@@ -189,6 +189,9 @@ def _stage_lock(index: Path):
     finally:
         with _STAGE_LOCKS_GUARD:
             entry[1] -= 1
+            if len(_STAGE_LOCKS) > _STAGE_LOCKS_MAX:
+                for key in [k for k, v in _STAGE_LOCKS.items() if v[1] == 0 and not v[0].locked()]:
+                    del _STAGE_LOCKS[key]
 
 
 class StagingTimeoutError(TimeoutError):

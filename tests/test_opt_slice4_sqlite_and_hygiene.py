@@ -13,7 +13,7 @@ import pytest
 
 from raven.agent.loop import checkpoint
 from raven.agent.task_board import hybrid
-from raven.agent.task_board.store import _clear_vectors
+from raven.agent.task_board.store import EMBEDDINGS_FILENAME, _clear_vectors, remove_embeddings
 
 
 @pytest.fixture(autouse=True)
@@ -77,6 +77,69 @@ def test_vector_cache_bounded(tmp_path):
     assert len(hybrid._VECTOR_CACHE) <= hybrid._VECTOR_CACHE_MAX
 
 
+def test_remove_embeddings_invalidates_cache_and_removes_wal_sidecars(tmp_path):
+    path = tmp_path / EMBEDDINGS_FILENAME
+    items = [("g1", "text one")]
+    hybrid._write_vectors(path, "m", [("g1", "text one", _vec(1))])
+    assert hybrid._read_vectors(path, "m", items)["g1"][0] == 1.0
+    assert (path.resolve(), "m") in hybrid._VECTOR_CACHE
+
+    wal = path.with_name(path.name + "-wal")
+    shm = path.with_name(path.name + "-shm")
+    wal.write_bytes(b"stale-wal")
+    shm.write_bytes(b"stale-shm")
+
+    remove_embeddings(tmp_path)
+
+    assert not path.exists()
+    assert not wal.exists()
+    assert not shm.exists()
+    assert (path.resolve(), "m") not in hybrid._VECTOR_CACHE
+
+
+def test_read_vectors_recovers_uncheckpointed_wal_without_shm(tmp_path):
+    path = tmp_path / "wal_recovery.db"
+    items = [("g1", "text one")]
+    hybrid._write_vectors(path, "m", [("g1", "text one", _vec(1))])
+
+    writer = sqlite3.connect(path)
+    try:
+        writer.execute("PRAGMA journal_mode=WAL")
+        writer.execute("PRAGMA wal_autocheckpoint=0")
+        key = hybrid._key("m", "text one")
+        writer.execute("UPDATE vec SET vec = ? WHERE key = ?", (np.asarray(_vec(9), dtype=np.float32).tobytes(), key))
+        writer.commit()
+        # Snapshot DB + uncheckpointed WAL to a fresh directory with no -shm sidecar.
+        wal = path.with_name(path.name + "-wal")
+        assert wal.exists() and wal.stat().st_size > 0
+        copy_dir = tmp_path / "copy"
+        copy_dir.mkdir()
+        copy_db = copy_dir / path.name
+        copy_db.write_bytes(path.read_bytes())
+        copy_db.with_name(copy_db.name + "-wal").write_bytes(wal.read_bytes())
+    finally:
+        writer.close()
+
+    assert not copy_db.with_name(copy_db.name + "-shm").exists()
+    found = hybrid._read_vectors(copy_db, "m", items)
+    assert found["g1"][0] == 9.0
+
+
+def test_fingerprint_detects_wal_header_change_with_same_size_and_mtime(tmp_path):
+    path = tmp_path / "hdr.db"
+    path.write_bytes(b"db")
+    wal = path.with_name(path.name + "-wal")
+    wal.write_bytes(b"\x00" * 64)
+    st = wal.stat()
+    fp1 = hybrid._fingerprint(path)
+
+    wal.write_bytes(b"\x01" + b"\x00" * 63)
+    os.utime(wal, ns=(st.st_atime_ns, st.st_mtime_ns))
+    fp2 = hybrid._fingerprint(path)
+
+    assert fp1 != fp2
+
+
 def test_stage_locks_bounded_never_evict_held(tmp_path, monkeypatch):
     monkeypatch.setattr(checkpoint, "_STAGE_LOCKS_MAX", 3)
     checkpoint._STAGE_LOCKS.clear()
@@ -87,7 +150,7 @@ def test_stage_locks_bounded_never_evict_held(tmp_path, monkeypatch):
                 pass
         assert held in checkpoint._STAGE_LOCKS
         assert checkpoint._STAGE_LOCKS[held][0].locked()
-    assert len(checkpoint._STAGE_LOCKS) <= 4
+    assert len(checkpoint._STAGE_LOCKS) <= checkpoint._STAGE_LOCKS_MAX
     checkpoint._STAGE_LOCKS.clear()
 
 
@@ -109,11 +172,57 @@ def test_stage_lock_still_excludes(tmp_path):
         assert a[0] == "in" and b == ("out", a[1])
 
 
-def test_windows_transport_guard():
-    src = Path(__file__).resolve().parents[1] / "raven" / "acp_client" / "windows.py"
-    text = src.read_text(encoding="utf-8")
-    assert 'getattr(proc, "_transport", None)' in text
-    assert "proc._transport.close()" not in text
+@pytest.mark.parametrize("transport_mode", ["none", "raises"])
+def test_windows_transport_guard(monkeypatch, transport_mode):
+    from raven.acp_client import windows
+
+    class FakeJob:
+        def __init__(self):
+            self.closed = False
+
+        def assign(self, pid):
+            raise RuntimeError("assign boom")
+
+        def close(self):
+            self.closed = True
+
+    class BadTransport:
+        def __init__(self):
+            self.called = False
+
+        def close(self):
+            self.called = True
+            raise RuntimeError("close boom")
+
+    class FakeProc:
+        pid = 12345
+        stdin = None
+
+        def __init__(self, transport):
+            self.killed = False
+            self._transport = transport
+
+        def kill(self):
+            self.killed = True
+
+    transport = None if transport_mode == "none" else BadTransport()
+    proc = FakeProc(transport)
+    job = FakeJob()
+
+    async def fake_spawn(*args, **kwargs):
+        return proc
+
+    monkeypatch.setattr(windows, "JobObject", lambda: job)
+    monkeypatch.setattr(windows, "_program", lambda argv, _cwd: list(argv))
+    monkeypatch.setattr(windows.asyncio, "create_subprocess_exec", fake_spawn)
+
+    with pytest.raises(RuntimeError, match="assign boom"):
+        asyncio.run(windows.launch(["echo", "hi"]))
+
+    assert job.closed is True
+    assert proc.killed is True
+    if transport is not None:
+        assert transport.called is True
 
 
 def test_mcp_event_task_exception_logged():

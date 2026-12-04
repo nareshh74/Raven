@@ -118,29 +118,58 @@ def invalidate_vector_cache(path: Path) -> None:
 
 def _fingerprint(path: Path) -> tuple | None:
     # WAL writes land in the -wal file and may leave the main file's stat unchanged, so both count.
-    parts = []
-    for candidate in (path, path.with_name(path.name + "-wal")):
-        try:
-            st = candidate.stat()
-        except OSError:
-            parts.append(None)
-        else:
-            # an empty -wal is what a mere read leaves behind; it is not a write
-            parts.append(None if candidate is not path and st.st_size == 0 else (st.st_mtime_ns, st.st_size))
-    return tuple(parts) if parts[0] is not None else None
+    try:
+        main_st = path.stat()
+    except OSError:
+        return None
+    wal = path.with_name(path.name + "-wal")
+    wal_sig: tuple | None = None
+    try:
+        wal_st = wal.stat()
+        if wal_st.st_size > 0:
+            with open(wal, "rb") as handle:
+                header = handle.read(32)
+            wal_sig = (wal_st.st_mtime_ns, wal_st.st_size, header)
+    except OSError:
+        wal_sig = None
+    return ((main_st.st_mtime_ns, main_st.st_size), wal_sig)
 
 
 def _connect(path: Path) -> sqlite3.Connection:
     path.parent.mkdir(parents=True, exist_ok=True)
     connection = sqlite3.connect(path, timeout=5.0)
-    connection.execute("PRAGMA busy_timeout=5000")
-    connection.execute("PRAGMA journal_mode=WAL")
-    connection.execute("PRAGMA synchronous=NORMAL")
-    connection.execute(
-        "CREATE TABLE IF NOT EXISTS vec (key TEXT PRIMARY KEY, model TEXT NOT NULL, dim INTEGER NOT NULL, vec BLOB NOT NULL)"
-    )
-    connection.commit()
+    try:
+        connection.execute("PRAGMA busy_timeout=5000")
+        connection.execute("PRAGMA journal_mode=WAL")
+        connection.execute("PRAGMA synchronous=NORMAL")
+        connection.execute(
+            "CREATE TABLE IF NOT EXISTS vec (key TEXT PRIMARY KEY, model TEXT NOT NULL, dim INTEGER NOT NULL, vec BLOB NOT NULL)"
+        )
+        connection.commit()
+    except BaseException:
+        connection.close()
+        raise
     return connection
+
+
+def _open_for_read(resolved: Path) -> sqlite3.Connection:
+    try:
+        connection = sqlite3.connect(resolved, timeout=5.0)
+        try:
+            connection.execute("PRAGMA busy_timeout=5000")
+            connection.execute("PRAGMA query_only=ON")
+        except BaseException:
+            connection.close()
+            raise
+        return connection
+    except sqlite3.OperationalError:
+        connection = sqlite3.connect(f"{resolved.as_uri()}?mode=ro", uri=True, timeout=5.0)
+        try:
+            connection.execute("PRAGMA busy_timeout=5000")
+        except BaseException:
+            connection.close()
+            raise
+        return connection
 
 
 def _read_vectors(path: Path, model: str, items: Sequence[tuple[str, str]]) -> dict[str, np.ndarray]:
@@ -157,7 +186,7 @@ def _read_vectors(path: Path, model: str, items: Sequence[tuple[str, str]]) -> d
             stored = hit[1]
     if stored is None:
         try:
-            connection = sqlite3.connect(f"{resolved.as_uri()}?mode=ro", uri=True, timeout=5.0)
+            connection = _open_for_read(resolved)
         except sqlite3.Error:
             return {}
         try:
@@ -169,7 +198,8 @@ def _read_vectors(path: Path, model: str, items: Sequence[tuple[str, str]]) -> d
             return {}
         finally:
             connection.close()
-        if fingerprint is not None and _fingerprint(path) == fingerprint:
+        post_fingerprint = _fingerprint(path)
+        if fingerprint is not None and post_fingerprint == fingerprint:
             with _VECTOR_CACHE_LOCK:
                 _VECTOR_CACHE[cache_key] = (fingerprint, stored)
                 while len(_VECTOR_CACHE) > _VECTOR_CACHE_MAX:
