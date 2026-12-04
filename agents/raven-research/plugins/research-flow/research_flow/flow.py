@@ -34,6 +34,8 @@ from raven.agent.loop import TURN_ASK_KIND_KEY, TURN_BUDGETS_KEY, TURN_SYNTHESIS
 from raven.contracts.loop_hooks import HookDecision
 from raven.contracts.participant import Accept, AgentParticipant, Answer, End, Intake, Resample, StepView
 from research_flow.config import FlowConfig
+from research_flow.support.ledger import ledger_append
+from research_flow.support.mcp_ledger import harvest_mcp_rows
 from research_flow.gates.ask_user import (
     AskUserGate,
     ClarifyExemptHook,
@@ -393,6 +395,11 @@ class TurnFrame(Gate):
         return HookDecision()
 
     async def after_iteration(self, ctx: GateCtx) -> HookDecision:
+        # MCP results enter the ledger here: the trail's "appears nowhere" check
+        # must see URLs that consensus/lacuna/firecrawl-mcp surfaced.
+        done = ctx.metadata.setdefault("_mcp_ledger_done", set())
+        for row in harvest_mcp_rows((ctx.messages or [])[ctx.turn_base or 0 :], done):
+            ledger_append(row)
         if self._report_file:
             held = ctx.metadata.get(_HELD_FILES_KEY) or {}
             paths = written_markdown(ctx.messages or [], since=ctx.turn_base or 0, held=held)
@@ -409,6 +416,7 @@ class TurnFrame(Gate):
         turn_mode = ctx.metadata.pop(_TURN_MODE_KEY, None)
         ctx.metadata.pop(_USER_TEXT_KEY, None)
         report_paths = ctx.metadata.pop(_REPORT_FILES_KEY, None)
+        ctx.metadata.pop("_mcp_ledger_done", None)
         held = ctx.metadata.pop(_HELD_FILES_KEY, None) or {}
         # The gates' own counters first, the turn-level ones over them - the
         # order the fork stamped them in, and the one that lets a turn-level key

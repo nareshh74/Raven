@@ -14,10 +14,6 @@ def test_expand_env_uses_live_value(monkeypatch):
     assert _expand_env({"FIRECRAWL_API_URL": "${FIRECRAWL_API_URL}"}) == {"FIRECRAWL_API_URL": "http://localhost:3002"}
 
 
-def test_expand_env_unset_stays_literal(monkeypatch):
-    monkeypatch.delenv("UNKNOWN_VAR", raising=False)
-    assert _expand_env({"A": "${UNKNOWN_VAR}"}) == {"A": "${UNKNOWN_VAR}"}
-
 
 def test_expand_env_literal_and_none_unchanged():
     assert _expand_env({"A": "plain", "B": "$X"}) == {"A": "plain", "B": "$X"}
@@ -68,3 +64,16 @@ async def test_non_host_stdio_stays_literal(monkeypatch, source, sandbox):
 def test_acp_session_server_is_not_host_sourced():
     _, cfg = _acp_mcp_config({"name": "x", "command": "tool", "env": {"K": "${SECRET}"}})
     assert cfg.source == "acp"
+
+
+def test_expand_env_unresolved_ref_is_dropped_not_leaked(monkeypatch):
+    monkeypatch.delenv("UNKNOWN_VAR", raising=False)
+    monkeypatch.setattr(mcp_client, "_win_registry_env", lambda name: None)
+    out = _expand_env({"A": "${UNKNOWN_VAR}", "B": "ok"})
+    assert out == {"B": "ok"}
+
+
+def test_expand_env_falls_back_to_windows_registry(monkeypatch):
+    monkeypatch.delenv("FIRECRAWL_API_URL", raising=False)
+    monkeypatch.setattr(mcp_client, "_win_registry_env", lambda name: "http://localhost:3002")
+    assert _expand_env({"U": "${FIRECRAWL_API_URL}"}) == {"U": "http://localhost:3002"}

@@ -1401,3 +1401,57 @@ def test_a_genuinely_truncated_path_still_matches_its_one_opened_page():
     t = build_trail(rows, "see https://ex.example/reports/2026-industry for it")
 
     assert t.cited_not_opened == []
+
+
+def test_ellipsis_truncated_url_matching_surfaced_prefix_is_not_flagged_never_surfaced():
+    rows = [
+        {
+            "op": "search",
+            "query": "sparse attention",
+            "urls": ["http:///go/v1/abc1234567890longtoken", "https://example.org/paper/1"],
+        }
+    ]
+    t = build_trail(
+        rows,
+        "Limitations: Firecrawl returned redirect stubs like `http:///go/v1/...` and https://example.org/paper/\u2026.",
+    )
+
+    assert t.cited_never_surfaced == []
+
+
+def test_ellipsis_truncated_fabricated_url_is_still_flagged_never_surfaced():
+    rows = [
+        {
+            "op": "search",
+            "query": "sparse attention",
+            "urls": ["http:///go/v1/abc1234567890longtoken"],
+        }
+    ]
+    t = build_trail(
+        rows,
+        "See `https://invented.example/papers/...` and `http:///other/v2/\u2026`.",
+    )
+
+    assert t.cited_never_surfaced == ["https://invented.example/papers/", "http:///other/v2/"]
+
+
+@pytest.mark.parametrize(
+    "citation",
+    [
+        "https://example.org/...",
+        "https://ex...",
+        "https://example.org/a...",
+    ],
+)
+def test_ellipsis_bare_host_cross_host_and_short_stub_are_flagged_never_surfaced(citation):
+    rows = [
+        {
+            "op": "search",
+            "query": "example",
+            "urls": ["https://example.org/about/details"],
+        }
+    ]
+    t = build_trail(rows, f"See {citation} for details.")
+
+    assert len(t.cited_never_surfaced) == 1
+    assert "appear nowhere in this run" in t.render()

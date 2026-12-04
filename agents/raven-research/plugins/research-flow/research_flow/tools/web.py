@@ -55,6 +55,7 @@ from raven.contracts.tool import Tool
 from raven.security.network import validate_url_target
 from research_flow.support.evidence_round import EvidenceRound
 from research_flow.support.harness_text import search_closed_notice
+from raven.utils.win_env import host_env as _host_env
 from research_flow.support.ledger import ledger_append as _ledger_append
 from research_flow.support.ledger import verbatim_append as _verbatim_append
 from research_flow.support.ledger import verbatim_path as _verbatim_path
@@ -62,7 +63,7 @@ from research_flow.support.search_saturation import SearchSaturation
 
 
 def _firecrawl_base(base_url: str | None = None) -> str:
-    env = os.environ.get("FIRECRAWL_API_BASE_URL") or os.environ.get("FIRECRAWL_API_URL") or ""
+    env = _host_env("FIRECRAWL_API_BASE_URL") or _host_env("FIRECRAWL_API_URL") or ""
     if env:
         return env
     if base_url:
