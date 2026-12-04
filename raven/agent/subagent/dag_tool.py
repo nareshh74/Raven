@@ -3046,10 +3046,10 @@ class SubAgentDagTool(Tool):
         return SessionNodes(owner=dict(known.owner), state=state, has_output=has_output)
 
     async def _node_backend(self, node: DagNodeSpec) -> tuple[Any, list[str]]:
-        row, backend = self._node_check(node)
+        row, backend = await self._node_check(node)
         return await self._node_grant(node, row, backend)
 
-    def _node_check(self, node: DagNodeSpec) -> tuple[Any, Any]:
+    async def _node_check(self, node: DagNodeSpec) -> tuple[Any, Any]:
         """One node's dispatch backend, and the downgrade notices it earned.
 
         The single site both a submission and a reassignment build from. A node
@@ -3154,7 +3154,7 @@ class SubAgentDagTool(Tool):
             async with sem:
                 return await self._node_grant(node, row, backend)
 
-        checked = [(node, *self._node_check(node)) for node in spec.nodes]  # fail fast, in order
+        checked = [(node, *(await self._node_check(node))) for node in spec.nodes]  # fail fast, in order
         # A node with no MCP grant to resolve never suspends: run it inline, as
         # before, so the common path yields to the loop exactly as it used to.
         results: list[Any] = [None] * len(checked)
