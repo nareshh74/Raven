@@ -235,3 +235,72 @@ async def test_spawn_hook_chain(tmp_path):
     )
     with pytest.raises(DagValidationError, match="policy"):
         await tool._node_check(node)
+
+
+@pytest.mark.asyncio
+async def test_dag_tool_before_spawn_hook(tmp_path):
+    from raven.agent.subagent.dag_graph import parse_dag_spec
+    from raven.agent.subagent.dag_tool import SubAgentDagTool
+    from raven.agent.subagent.prompt_errors import DagValidationError
+    from raven.config.schema import ThirdPartyCliSubagentConfig
+    from raven.skills.protocol import SkillRef
+
+    seen: list[AgentSpawnHookContext] = []
+
+    class ObserveAndPreload(AgentHook):
+        async def before_spawn(self, ctx: AgentSpawnHookContext) -> SpawnHookDecision:
+            seen.append(ctx)
+            return SpawnHookDecision(preload="amended")
+
+    class DenyNodeB(AgentHook):
+        async def before_spawn(self, ctx: AgentSpawnHookContext) -> SpawnHookDecision:
+            assert ctx.preload == "amended"
+            if ctx.request.spawn_id == "b":
+                return SpawnHookDecision(block=True, reason="blocked by policy")
+            return SpawnHookDecision()
+
+    agents = [ThirdPartyCliSubagentConfig(name="x", command="true")]
+    allow_hooks = CompositeHook([ObserveAndPreload()])
+    allow_tool = SubAgentDagTool(workspace=tmp_path, agents=agents, before_spawn=allow_hooks.before_spawn)
+    allow_tool.set_context("cli", "direct", None)
+    spec = parse_dag_spec({
+        "task_summary": "check hooks",
+        "nodes": [
+            {
+                "id": "a",
+                "subagent": "x",
+                "node_summary": "first",
+                "prompt_template": "run a",
+                "skills": ["demo-skill"],
+            },
+            {
+                "id": "b",
+                "subagent": "x",
+                "node_summary": "second",
+                "prompt_template": "run b",
+            },
+        ],
+    })
+    preflight = await allow_tool._preflight(spec)
+    assert set(preflight.backends) == {"a", "b"}
+    assert [
+        (ctx.session_key, ctx.request.spawn_id, ctx.request.target_runtime, ctx.request.requested_skills)
+        for ctx in seen
+    ] == [
+        ("cli:direct", "a", "x", (SkillRef("demo-skill"),)),
+        ("cli:direct", "b", "x", ()),
+    ]
+
+    deny_hooks = CompositeHook([ObserveAndPreload(), DenyNodeB()])
+    deny_tool = SubAgentDagTool(workspace=tmp_path, agents=agents, before_spawn=deny_hooks.before_spawn)
+    deny_tool.set_context("cli", "direct", None)
+    with pytest.raises(DagValidationError, match="blocked by policy"):
+        await deny_tool._preflight(spec)
+    with pytest.raises(DagValidationError, match="blocked by policy"):
+        await deny_tool._node_backend(spec.nodes[1])
+
+    bare_tool = SubAgentDagTool.__new__(SubAgentDagTool)
+    bare_tool._registry = allow_tool._registry
+    bare_tool._resolve_node = allow_tool._resolve_node
+    row, backend = await bare_tool._node_check(spec.nodes[0])
+    assert row.name == "x" and backend is not None

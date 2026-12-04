@@ -694,6 +694,7 @@ class SubAgentDagTool(Tool):
     # registry skips asyncio.wait_for for blocking_interaction tools, so that
     # human wait is not timer-killed. See the note on ``spawn``.
     blocking_interaction = True
+    _before_spawn: Callable[[AgentSpawnHookContext], Awaitable[SpawnHookDecision]] | None = None
 
     def __init__(
         self,
@@ -3066,10 +3067,11 @@ class SubAgentDagTool(Tool):
                 f"node '{node.id}' names agent '{node.subagent}', which is turned off on this "
                 "machine -- enable it in the agents settings, or point the node at another agent"
             )
-        if self._before_spawn is not None:
+        before_spawn = getattr(self, "_before_spawn", None)
+        if before_spawn is not None:
             request = SpawnSkillRequest(node.id, node.subagent, tuple(SkillRef(skill) for skill in node.skills or ()))
             preload = LegacySkillEngine().plan_spawn(request, node)
-            decision = await self._before_spawn(AgentSpawnHookContext(self._turn_conversation() or "", request, preload))
+            decision = await before_spawn(AgentSpawnHookContext(self._turn_conversation() or "", request, preload))
             if decision.block:
                 raise DagValidationError(decision.reason or f"node '{node.id}' launch denied by policy")
         backend = self._resolve_node(node)
