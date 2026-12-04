@@ -38,6 +38,7 @@ import itertools
 import json
 import os
 import posixpath
+import shlex
 import threading
 import time
 import weakref
@@ -110,14 +111,43 @@ _MAX_IDLE_CONNECTIONS = 16
 
 def _harness_kind(command: str | Sequence[str]) -> str:
     if isinstance(command, str):
-        parts = command.strip().split()
+        try:
+            parts = shlex.split(command, posix=os.name != "nt")
+        except ValueError:
+            parts = command.split()
     else:
-        parts = [str(p) for p in command if str(p).strip()]
+        parts = list(command)
+    parts = [str(part).strip("\"'") for part in parts if str(part).strip().strip("\"'")]
     if not parts:
         return "default"
-    head = os.path.basename(parts[0].strip("\"'")).lower()
+    head = posixpath.basename(parts[0].replace("\\", "/")).lower()
     if head.endswith(".exe") or head.endswith(".cmd") or head.endswith(".bat"):
         head = head[:-4]
+    if head in {"npx", "node", "python", "python3", "uv", "uvx", "cmd", "pwsh", "powershell"}:
+        index = 1
+        while index < len(parts):
+            part = parts[index]
+            if part.lower() in {
+                "--directory", "--project", "--python", "--with", "--with-editable", "--with-requirements",
+                "--require", "--import", "--cache", "--registry", "--userconfig", "--prefix",
+                "-r", "-w", "-x", "-executionpolicy", "-inputformat", "-outputformat", "-workingdirectory", "-windowstyle",
+            }:
+                index += 2
+                continue
+            if (
+                part.startswith("-")
+                or (head == "cmd" and part.lower() in {"/c", "/k", "/d", "/s", "/q"})
+                or (head in {"uv", "uvx"} and part in {"run", "exec", "tool"})
+            ):
+                index += 1
+                continue
+            target = parts[index:]
+            identity = part
+            if head in {"cmd", "pwsh", "powershell", "uv", "uvx"}:
+                nested = _harness_kind(target)
+                if ":" in nested or nested in {"npx", "node", "python", "python3", "uv", "uvx"}:
+                    identity = nested
+            return f"{head}:{identity}"
     return head or "default"
 
 SessionSink = Callable[[str, dict[str, Any]], Awaitable[None]]
@@ -1231,29 +1261,30 @@ class AcpConnectionPool:
         return min(max(earliest, _IDLE_CHECK_MIN_S), _IDLE_CHECK_MAX_S)
 
     async def evict_excess_idle(self, max_idle: int | None = None) -> list[str]:
+        """Evict the oldest idle connections, rechecking leases under each agent's lock."""
         cap = _MAX_IDLE_CONNECTIONS if max_idle is None else max_idle
         if cap is None or cap <= 0:
             return []
         loop = asyncio.get_running_loop()
         now = time.monotonic()
-        candidates: list[tuple[float, str, tuple[str, str, str], _Connection]] = []
+        candidates: list[tuple[float, str, tuple[str, str, str], _Connection, float]] = []
         with self._registry_lock:
             for name, held in self._connections.items():
                 for slot, conn in held.items():
                     if not _on((conn,), loop):
                         continue
                     if self._closable(conn, 0.0, now):
-                        candidates.append((conn.idle_for(now), name, slot, conn))
+                        candidates.append((conn.idle_for(now), name, slot, conn, conn.leased_at))
         if len(candidates) <= cap:
             return []
         candidates.sort(key=lambda item: item[0], reverse=True)
         excess = candidates[: len(candidates) - cap]
         closing: list[tuple[str, _Connection]] = []
-        for _, name, slot, connection in excess:
+        for _, name, slot, connection, leased_at in excess:
             async with self._lock_for(name):
                 with self._registry_lock:
                     current = self._connections.get(name)
-                    if current is None or current.get(slot) is not connection:
+                    if current is None or current.get(slot) is not connection or connection.leased_at != leased_at:
                         continue
                 if connection.alive and not self._closable(connection, 0.0, time.monotonic()):
                     continue
@@ -1261,16 +1292,28 @@ class AcpConnectionPool:
                     continue
                 with self._registry_lock:
                     current = self._connections.get(name)
-                    if current is None or current.get(slot) is not connection:
+                    if current is None or current.get(slot) is not connection or connection.leased_at != leased_at:
                         continue
                     if connection.alive and (getattr(connection.client, "busy", True) or connection.holds_a_session()):
+                        continue
+                    now = time.monotonic()
+                    if connection.alive and sum(
+                        _on((conn,), loop) and self._closable(conn, 0.0, now)
+                        for held in self._connections.values()
+                        for conn in held.values()
+                    ) <= cap:
                         continue
                     current.pop(slot, None)
                     if not current:
                         self._connections.pop(name, None)
                 closing.append((name, connection))
+                connection._last_probe_ok_at = None
+                logger.info("acp agent {!r}: idle connection limit {} exceeded, evicting its process", name, cap)
         if closing:
-            await asyncio.gather(*(conn.client.close() for _, conn in closing), return_exceptions=True)
+            outcomes = await asyncio.gather(*(conn.client.close() for _, conn in closing), return_exceptions=True)
+            for (name, _), outcome in zip(closing, outcomes):
+                if isinstance(outcome, BaseException):
+                    logger.warning("acp agent {!r}: an idle eviction close did not finish: {!r}", name, outcome)
         return [name for name, _ in closing]
 
     def _watch_idle(self) -> None:

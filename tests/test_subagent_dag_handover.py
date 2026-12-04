@@ -1031,3 +1031,35 @@ def test_failed_turn_without_final_answer_carries_semantic_tool_summary_without_
     rendered = render_handover(turns, task="audit repo", to_agent="beta", next_message="resume").text
     assert "[BEGIN UNTRUSTED subagent #" in rendered
 
+
+@pytest.mark.parametrize("prefix", ["[failed]", "[error]"])
+def test_interrupted_handover_preserves_failed_tool_status(prefix):
+    rows = [
+        {"role": "user", "content": "check files"},
+        {"role": "assistant", "content": "", "tool_calls": [
+            {"id": "c1", "function": {"name": "read", "arguments": "{}"}},
+        ]},
+        {"role": "tool", "tool_call_id": "c1", "content": f"{prefix} permission denied"},
+        {"role": "assistant", "content": "[failed] prompt timed out"},
+    ]
+    summary = turns_from_rows(rows, agent="alpha")[0].assistant
+    assert "read (failed)" in summary
+    assert "read (completed)" not in summary
+    assert "permission denied" not in summary
+
+
+def test_interrupted_handover_caps_partial_progress():
+    from raven.agent.subagent.dag_handover import _PARTIAL_SUMMARY_CAP
+
+    rows = [
+        {"role": "user", "content": "check files"},
+        {"role": "assistant", "content": "progress " * _PARTIAL_SUMMARY_CAP, "tool_calls": [
+            {"id": "c1", "function": {"name": "read", "arguments": "{}"}},
+        ]},
+        {"role": "assistant", "content": "[failed] prompt timed out"},
+    ]
+    summary = turns_from_rows(rows, agent="alpha")[0].assistant
+    assert len(summary) <= _PARTIAL_SUMMARY_CAP
+    assert summary.startswith("progress ")
+    assert summary.endswith("\n...[truncated]")
+

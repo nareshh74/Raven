@@ -222,7 +222,7 @@ def turns_from_rows(rows: Sequence[Mapping[str, Any]], *, agent: str) -> tuple[H
             cid = str(row.get("tool_call_id") or "")
             if cid in call_status:
                 tool_text = _text_content(row.get("content")) or ""
-                call_status[cid] = "failed" if tool_text.startswith("[error]") else "completed"
+                call_status[cid] = "failed" if tool_text.startswith(("[failed]", "[error]")) else "completed"
     if user is not None:
         turns.append(HandoverTurn(agent, user, _finish_turn(), steered=steered))
     return tuple(turns)

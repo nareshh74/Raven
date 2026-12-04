@@ -4357,6 +4357,33 @@ async def test_an_unsettled_cancel_still_drops_the_binding(tmp_path: Path) -> No
     assert [(r["agent"], r["handle"]) for r in registry.list_instances("s")] == [("a", "work")]
 
 
+@pytest.mark.parametrize("charter_deadline", [False, True])
+async def test_a_prompt_timeout_with_unsettled_cancel_drops_the_stateful_binding(
+    tmp_path: Path, monkeypatch, charter_deadline
+) -> None:
+    from raven.acp_client import client as client_mod
+    from raven.acp_client.protocol import AcpTimeoutError
+    from raven.agent.subagent.charter import Charter, charter_scope
+
+    monkeypatch.setattr(client_mod, "_CANCEL_SETTLE_S", 0.05)
+    cfg = stub_config("a", mode="cancel_deaf")
+    registry = InstanceRegistry(path=tmp_path / "instances.json")
+    await registry.commit("s", "a", "work", "earlier-session", kind="acp")
+    backend = AcpAgentBackend(
+        name="a",
+        command=cfg.command,
+        env=dict(cfg.env),
+        snapshot=_snapshot("a", cfg, can_resume=True, can_load=True),
+        registry=registry,
+        timeout=600 if charter_deadline else 0.05,
+    )
+    with charter_scope(Charter(timeout_s=0.05)) if charter_deadline else contextlib.nullcontext():
+        with pytest.raises(AcpTimeoutError, match=r"session/prompt timed out after 0\.05s.*hard ceiling"):
+            await backend.run("hang on", task_id="t1", workspace=tmp_path, session_key="s", instance="work", executor=None)
+    assert await registry.lookup("s", "a", "work", kind="acp") is None
+    assert [(r["agent"], r["handle"]) for r in registry.list_instances("s")] == [("a", "work")]
+
+
 async def test_a_pruned_session_falls_back_to_a_fresh_one(tmp_path: Path) -> None:
     cfg = stub_config("a")
     registry = InstanceRegistry(path=tmp_path / "instances.json")

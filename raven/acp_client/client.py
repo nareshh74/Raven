@@ -510,6 +510,7 @@ class AcpClient:
         # and must not read as stale before its first frame.
         self._last_frame_at = time.monotonic()
         self._session_last_activity: dict[str, float] = {}
+        self._session_activity_wake: dict[str, asyncio.Future[None]] = {}
         self._session_open_tools: dict[str, set[str]] = {}
         self._session_answering: dict[str, int] = {}
         self._unsettled_cancels: set[str] = set()
@@ -911,6 +912,10 @@ class AcpClient:
         :class:`AcpTimeoutError` on budget expiry, :class:`AcpConnectionError` if
         the connection is gone.
 
+        Prompts renew an idle lease on session activity. ``timeout`` bounds the
+        entire prompt; without it, the default idle, tool and hard limits apply.
+        Other methods with no timeout wait without a deadline.
+
         ``cancel_session`` names the session to stop if *this* request is
         cancelled. Without it a cancelled prompt is only abandoned locally and
         the agent runs the turn to completion, answering an id nobody is
@@ -949,18 +954,20 @@ class AcpClient:
             if sent is not None:
                 sent(request_id)
             await self._send(protocol.request(request_id, method, params))
-            if timeout is None:
-                result = await asyncio.shield(future)
-            elif method == "session/prompt" and isinstance(session_id, str):
+            if method == "session/prompt" and isinstance(session_id, str):
                 result = await self._await_prompt(future, session_id, timeout)
+            elif timeout is None:
+                result = await asyncio.shield(future)
             else:
                 result = await asyncio.wait_for(asyncio.shield(future), timeout=timeout)
             if method == "initialize":
                 self._heard_initialize(result)
             return result
-        except asyncio.TimeoutError:
+        except (asyncio.TimeoutError, AcpTimeoutError) as exc:
             if cancel_session is not None:
                 await self._cancel_turn(cancel_session, future)
+            if isinstance(exc, AcpTimeoutError):
+                raise
             raise AcpTimeoutError(
                 f"acp agent {self.name!r}: {method} timed out after {timeout}s", method=method
             ) from None
@@ -976,6 +983,7 @@ class AcpClient:
             if isinstance(session_id, str) and method == "session/prompt":
                 self._session_last_activity.pop(session_id, None)
                 self._session_open_tools.pop(session_id, None)
+                self._session_answering.pop(session_id, None)
 
     @property
     def endpoint(self) -> Endpoint:
@@ -1012,10 +1020,10 @@ class AcpClient:
         if isinstance(session, str) and method == "session/prompt":
             self._session_last_activity[session] = time.monotonic()
         try:
-            if timeout is None:
-                return await asyncio.shield(future)
             if method == "session/prompt" and isinstance(session, str):
                 return await self._await_prompt(future, session, timeout)
+            if timeout is None:
+                return await asyncio.shield(future)
             return await asyncio.wait_for(asyncio.shield(future), timeout=timeout)
         except asyncio.TimeoutError:
             raise AcpTimeoutError(
@@ -1028,6 +1036,7 @@ class AcpClient:
             if isinstance(session, str) and method == "session/prompt":
                 self._session_last_activity.pop(session, None)
                 self._session_open_tools.pop(session, None)
+                self._session_answering.pop(session, None)
 
     @property
     def prompting(self) -> bool:
@@ -1334,8 +1343,18 @@ class AcpClient:
         if self._answering.get(request_id) is task:
             del self._answering[request_id]
 
-    def _note_session_frame(self, session_id: str, frame: dict[str, Any]) -> None:
+    def _note_session_activity(self, session_id: str) -> None:
+        if session_id not in self._session_last_activity:
+            return
         self._session_last_activity[session_id] = time.monotonic()
+        wake = self._session_activity_wake.get(session_id)
+        if wake is not None and not wake.done():
+            wake.set_result(None)
+
+    def _note_session_frame(self, session_id: str, frame: dict[str, Any]) -> None:
+        if session_id not in self._session_last_activity:
+            return
+        self._note_session_activity(session_id)
         if frame.get("method") != "session/update":
             return
         params = frame.get("params")
@@ -1355,18 +1374,21 @@ class AcpClient:
         else:
             open_tools.add(call_id)
 
-    async def _await_prompt(self, future: asyncio.Future[Any], session_id: str, timeout: float) -> Any:
+    async def _await_prompt(self, future: asyncio.Future[Any], session_id: str, timeout: float | None) -> Any:
         started_at = time.monotonic()
-        self._session_last_activity[session_id] = started_at
-        idle_budget = min(float(timeout), _PROMPT_IDLE_TIMEOUT_S)
-        tool_budget = min(max(float(timeout), idle_budget), _PROMPT_TOOL_GRACE_S)
-        hard_ceiling = max(float(timeout), _PROMPT_HARD_MAX_S)
+        idle_budget = _PROMPT_IDLE_TIMEOUT_S if timeout is None else min(float(timeout), _PROMPT_IDLE_TIMEOUT_S)
+        tool_budget = _PROMPT_TOOL_GRACE_S if timeout is None else min(float(timeout), _PROMPT_TOOL_GRACE_S)
+        hard_ceiling = _PROMPT_HARD_MAX_S if timeout is None else float(timeout)
         hard_deadline = started_at + hard_ceiling
         while True:
             now = time.monotonic()
             remaining_hard = hard_deadline - now
             if remaining_hard <= 0:
-                raise asyncio.TimeoutError
+                raise AcpTimeoutError(
+                    f"acp agent {self.name!r}: session/prompt timed out after {hard_ceiling:g}s "
+                    f"(hard ceiling; elapsed {now - started_at:.3f}s)",
+                    method="session/prompt",
+                )
             if self._session_answering.get(session_id, 0) > 0:
                 self._session_last_activity[session_id] = now
                 step = min(remaining_hard, max(0.01, min(idle_budget, 0.25)))
@@ -1375,10 +1397,23 @@ class AcpClient:
                 last_active = self._session_last_activity.get(session_id, started_at)
                 remaining_idle = (last_active + active_budget) - now
                 if remaining_idle <= 0:
-                    raise asyncio.TimeoutError
+                    reason = "tool grace" if self._session_open_tools.get(session_id) else "idle lease"
+                    raise AcpTimeoutError(
+                        f"acp agent {self.name!r}: session/prompt timed out after {active_budget:g}s "
+                        f"({reason}; elapsed {now - started_at:.3f}s)",
+                        method="session/prompt",
+                    )
                 step = min(remaining_hard, remaining_idle)
-            done, _ = await asyncio.wait({future}, timeout=step)
-            if done:
+            # A terminal tool update can shorten the lease while a long tool
+            # wait is pending; wake it rather than waiting out the old budget.
+            wake: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+            self._session_activity_wake[session_id] = wake
+            try:
+                done, _ = await asyncio.wait({future, wake}, timeout=step, return_when=asyncio.FIRST_COMPLETED)
+            finally:
+                self._session_activity_wake.pop(session_id, None)
+                wake.cancel()
+            if future in done:
                 return future.result()
 
     async def _answer_request(self, request_id: Any, method: str, params: dict[str, Any]) -> None:
@@ -1389,9 +1424,10 @@ class AcpClient:
         """
         session_id = params.get("sessionId")
         asked_by = session_id if isinstance(session_id, str) else None
-        if asked_by is not None:
+        answering = asked_by is not None and asked_by in self._session_last_activity
+        if asked_by is not None and answering:
             self._session_answering[asked_by] = self._session_answering.get(asked_by, 0) + 1
-            self._session_last_activity[asked_by] = time.monotonic()
+            self._note_session_activity(asked_by)
         try:
             if self._on_request is None:
                 self._note_refusal(method, asked_by)
@@ -1416,8 +1452,8 @@ class AcpClient:
                 return
             await self._send_quietly(protocol.result_response(request_id, result), session=asked_by)
         finally:
-            if asked_by is not None:
-                self._session_last_activity[asked_by] = time.monotonic()
+            if asked_by is not None and answering:
+                self._note_session_activity(asked_by)
                 remaining = self._session_answering.get(asked_by, 1) - 1
                 if remaining <= 0:
                     self._session_answering.pop(asked_by, None)
