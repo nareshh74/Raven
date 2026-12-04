@@ -192,6 +192,7 @@ def inherit_web_vendors(
     and the readiness probe derives the lane's vendor through it, so a route
     cannot open on a vendor the rendered lane does not search with.
     """
+    from raven.utils.win_env import host_env
     from raven.config.schema import (
         WEB_VENDOR_ENV_VARS,
         WebFetchProvider,
@@ -205,7 +206,7 @@ def inherit_web_vendors(
             put(config, slot, own)
 
     own_keys = own_keys or {}
-    env_firecrawl_base = bool(os.environ.get("FIRECRAWL_API_BASE_URL") or os.environ.get("FIRECRAWL_API_URL"))
+    env_firecrawl_base = bool(host_env("FIRECRAWL_API_BASE_URL") or host_env("FIRECRAWL_API_URL"))
     own = {
         vendor
         for vendor in WEB_VENDOR_ENV_VARS
@@ -1069,6 +1070,50 @@ def sweep_stale_renders(root: Path) -> None:
             stale.unlink(missing_ok=True)
 
 
+_MCP_ENV_REF = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
+
+
+def _expand_mcp_envs(config: dict, host: dict) -> None:
+    servers = (config.get("tools") or {}).get("mcpServers")
+    if not isinstance(servers, dict):
+        return
+    from raven.utils.win_env import host_env
+
+    firecrawl_base = (
+        dig(config, ("tools", "web", "providers", "firecrawl", "baseUrl"))
+        or dig(config, ("tools", "web", "search", "firecrawl", "baseUrl"))
+        or dig(host, ("tools", "web", "providers", "firecrawl", "baseUrl"))
+        or dig(host, ("tools", "web", "search", "firecrawl", "baseUrl"))
+        or host_env("FIRECRAWL_API_BASE_URL")
+        or host_env("FIRECRAWL_API_URL")
+    )
+    for server in servers.values():
+        if not isinstance(server, dict) or not isinstance(server.get("env"), dict):
+            continue
+        expanded_env: dict[str, Any] = {}
+        for key, value in server["env"].items():
+            if not isinstance(value, str):
+                expanded_env[key] = value
+                continue
+            unresolved = False
+
+            def _sub(match: re.Match[str]) -> str:
+                nonlocal unresolved
+                var = match.group(1)
+                resolved = host_env(var)
+                if resolved is None and var == "FIRECRAWL_API_URL" and firecrawl_base:
+                    resolved = firecrawl_base
+                if resolved is None:
+                    unresolved = True
+                    return match.group(0)
+                return resolved
+
+            expanded = _MCP_ENV_REF.sub(_sub, value)
+            if not unresolved:
+                expanded_env[key] = expanded
+        server["env"] = expanded_env
+
+
 def write_rendered(config: dict, root: Path, *, own_plugins: Iterable[str] = (), keep_own_mode: bool = False) -> Path:
     """Write the rendered config under ``root``, owner-only on POSIX, named by pid.
 
@@ -1100,6 +1145,7 @@ def write_rendered(config: dict, root: Path, *, own_plugins: Iterable[str] = (),
         own_servers = tools.pop("mcp_servers", {})
         own_servers.update(tools.get("mcpServers", {}))
         tools["mcpServers"] = {**copy.deepcopy(host_servers), **own_servers}
+    _expand_mcp_envs(config, host)
     return _write_owner_only(config, root / f".config.rendered.{os.getpid()}.json")
 
 

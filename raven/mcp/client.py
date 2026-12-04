@@ -20,6 +20,7 @@ from raven.mcp.naming import MCPToolRef, tool_name
 from raven.mcp.paging import walk_tools
 from raven.sandbox import SandboxInitError
 from raven.utils import mirrors
+from raven.utils.win_env import win_registry_env as _win_registry_env
 
 if TYPE_CHECKING:
     from raven.sandbox import SandboxExecutor
@@ -28,8 +29,30 @@ _ENV_REF = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
 
 
 def _expand_env(env: dict[str, str] | None) -> dict[str, str]:
-    """Expand ${VAR} in server env values from the host environment; unset names stay literal."""
-    return {k: _ENV_REF.sub(lambda m: os.environ.get(m.group(1), m.group(0)), v) for k, v in (env or {}).items()}
+    """Expand ${VAR} in server env values from the host environment.
+
+    A value that still names an unresolved variable is dropped, with a warning: the
+    child would otherwise read the literal ``${VAR}`` (firecrawl-mcp posted to it as a URL).
+    """
+    out: dict[str, str] = {}
+    for k, v in (env or {}).items():
+        missing: list[str] = []
+
+        def sub(m: re.Match[str]) -> str:
+            val = os.environ.get(m.group(1))
+            if val is None:
+                val = _win_registry_env(m.group(1))
+            if val is None:
+                missing.append(m.group(1))
+                return m.group(0)
+            return val
+
+        expanded = _ENV_REF.sub(sub, v)
+        if missing:
+            logger.warning("MCP env {} dropped: host variable(s) unset: {}", k, ", ".join(missing))
+            continue
+        out[k] = expanded
+    return out
 
 
 _NOT_NARROWED = (

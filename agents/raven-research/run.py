@@ -37,8 +37,10 @@ stdout belongs to the protocol; every diagnostic goes to stderr.
 from __future__ import annotations
 
 import argparse
+import copy
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -176,6 +178,69 @@ PLUGIN_WEB_MIRROR = {
 SEARCH_ENV_VAR = WEB_VENDOR_ENV_VARS[DEFAULT_SEARCH_VENDOR]
 
 
+def _win_registry_env(name: str) -> str | None:
+    """Same contract as ``raven.utils.win_env.win_registry_env`` (this file can outlive its raven)."""
+    if sys.platform != "win32" or os.environ.get("PYTEST_CURRENT_TEST"):
+        return None
+    import winreg
+
+    for root, subkey in (
+        (winreg.HKEY_CURRENT_USER, r"Environment"),
+        (
+            winreg.HKEY_LOCAL_MACHINE,
+            r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment",
+        ),
+    ):
+        try:
+            with winreg.OpenKey(root, subkey) as key:
+                val, _ = winreg.QueryValueEx(key, name)
+        except OSError:
+            continue
+        if isinstance(val, str) and (val := os.path.expandvars(val.strip()).strip()):
+            return val
+    return None
+
+
+_ENV_REF = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
+
+
+def _host_env(name: str) -> str | None:
+    """Process env (explicit empty wins), then the Windows registry (a launcher can predate ``setx``)."""
+    val = os.environ.get(name)
+    return val if val is not None else _win_registry_env(name)
+
+
+def _expand_mcp_envs(config: dict, *, firecrawl_base: str | None) -> None:
+    servers = (config.get("tools") or {}).get("mcpServers")
+    if not isinstance(servers, dict):
+        return
+    for server in servers.values():
+        if not isinstance(server, dict) or not isinstance(server.get("env"), dict):
+            continue
+        expanded_env: dict[str, str] = {}
+        for key, value in server["env"].items():
+            if not isinstance(value, str):
+                expanded_env[key] = value
+                continue
+            unresolved = False
+
+            def _sub(match: re.Match[str]) -> str:
+                nonlocal unresolved
+                var = match.group(1)
+                resolved = _host_env(var)
+                if resolved is None and var == "FIRECRAWL_API_URL" and firecrawl_base:
+                    resolved = firecrawl_base
+                if resolved is None:
+                    unresolved = True
+                    return match.group(0)
+                return resolved
+
+            expanded = _ENV_REF.sub(_sub, value)
+            if not unresolved:
+                expanded_env[key] = expanded
+        server["env"] = expanded_env
+
+
 def vendor_key(config: dict, vendor: str, host: dict | None = None) -> str:
     """One vendor's credential, in trunk raven's own resolution order.
 
@@ -224,8 +289,14 @@ def selected_vendors(config: dict) -> tuple[str, str]:
 
 
 def env_value(name: str) -> str | None:
-    """This product's settings lookup: the process environment, then ``.env``."""
-    return render.env_value(name, env_file=HERE / ".env")
+    """This product's settings lookup: the process environment, then ``.env``, then Windows Registry."""
+    val = render.env_value(name, env_file=HERE / ".env")
+    if val is not None:
+        return val
+    # Skip host registry fallback when tests redirect HERE to an isolated scratch dir.
+    if HERE == Path(__file__).resolve().parent:
+        return _win_registry_env(name)
+    return None
 
 
 def state_root() -> Path:
@@ -262,8 +333,8 @@ def require_search(config: dict, host: dict | None = None) -> None:
             and (
                 render.dig(config, ("tools", "web", "providers", "firecrawl", "baseUrl"))
                 or render.dig(host, ("tools", "web", "providers", "firecrawl", "baseUrl"))
-                or os.environ.get("FIRECRAWL_API_BASE_URL")
-                or os.environ.get("FIRECRAWL_API_URL")
+                or _host_env("FIRECRAWL_API_BASE_URL")
+                or _host_env("FIRECRAWL_API_URL")
             )
         )
     ):
@@ -480,8 +551,8 @@ def render_config(source: Path) -> Path:
     firecrawl_base = (
         render.dig(config, ("tools", "web", "providers", "firecrawl", "baseUrl"))
         or render.dig(host, ("tools", "web", "providers", "firecrawl", "baseUrl"))
-        or os.environ.get("FIRECRAWL_API_BASE_URL")
-        or os.environ.get("FIRECRAWL_API_URL")
+        or _host_env("FIRECRAWL_API_BASE_URL")
+        or _host_env("FIRECRAWL_API_URL")
     )
     if firecrawl_base:
         if search_vendor == "firecrawl":
@@ -521,6 +592,24 @@ def render_config(source: Path) -> Path:
         log(f"[run] modes: {', '.join(catalogue)} (default {BASELINE_MODE})")
 
     root.mkdir(parents=True, exist_ok=True)
+    host_tools = host.get("tools", {})
+    host_servers = host_tools.get("mcpServers", host_tools.get("mcp_servers", {}))
+    if host_servers:
+        tools = config.setdefault("tools", {})
+        own_servers = tools.pop("mcp_servers", {})
+        own_servers.update(tools.get("mcpServers", {}))
+        tools["mcpServers"] = {**copy.deepcopy(host_servers), **own_servers}
+    _expand_mcp_envs(config, firecrawl_base=firecrawl_base)
+    consensus_cfg = ((config.get("tools") or {}).get("mcpServers") or {}).get("consensus")
+    if isinstance(consensus_cfg, dict):
+        if consensus_key := (
+            env_value("RESEARCH_CONSENSUS_API_KEY")
+            or env_value("CONSENSUS_API_KEY")
+            or env_value("CONSENSUS_MCP_API_KEY")
+        ):
+            consensus_cfg["auth"] = "apikey"
+            consensus_cfg.setdefault("headers", {})["Authorization"] = f"Bearer {consensus_key}"
+            log("[run] mcp: consensus using Bearer API key")
     seed_identity(Path(defaults["workspace"]), flow_slice)
     seed_contract(Path(defaults["workspace"]), flow_slice)
     render.sweep_stale_renders(root)

@@ -24,11 +24,12 @@ from lxml import etree, html
 from raven.config.schema import WEB_VENDOR_ENV_VARS
 from raven.contracts.tool import Tool
 from raven.security.network import guarded_fetch, validate_url_target
+from raven.utils.win_env import host_env as _host_env
 
 
 def _firecrawl_base() -> str:
     """Custom Firecrawl root: env var, then ``tools.web.providers.firecrawl.baseUrl``, else ``""``."""
-    env = os.environ.get("FIRECRAWL_API_BASE_URL") or os.environ.get("FIRECRAWL_API_URL") or ""
+    env = _host_env("FIRECRAWL_API_BASE_URL") or _host_env("FIRECRAWL_API_URL") or ""
     if env:
         return env
     from raven.config.live import default_live
