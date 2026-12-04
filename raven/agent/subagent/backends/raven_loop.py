@@ -82,6 +82,51 @@ def _live_exec_extra_deny() -> list[str] | None:
     return exec_extra_deny_patterns(_LIVE_CONFIG)
 
 
+_SOFT_DEADLINE_GRACE_S = 45.0
+_SOFT_DEADLINE_RATIO = 0.85
+_SOFT_DEADLINE_MIN_LIMIT_S = 30.0
+_SOFT_DEADLINE_INSTRUCTION = (
+    "Approaching execution timeout; stop starting new tool calls and write your best final answer now "
+    "from the findings gathered so far."
+)
+_PARTIAL_PROGRESS_MAX_CHARS = 500
+
+
+def _soft_deadline_delay(limit: float | None, *, min_limit: float = _SOFT_DEADLINE_MIN_LIMIT_S) -> float | None:
+    if limit is None or not (math.isfinite(limit) and limit > 0) or limit < min_limit:
+        return None
+    soft_at = max(limit - _SOFT_DEADLINE_GRACE_S, limit * _SOFT_DEADLINE_RATIO)
+    return soft_at if 0 < soft_at < limit else None
+
+
+def _summarize_partial_progress(messages: Sequence[Mapping[str, Any]] | None) -> str:
+    if not messages:
+        return ""
+    last_assistant = ""
+    tool_names: list[str] = []
+    for row in messages:
+        role = row.get("role")
+        if role == "assistant":
+            content = row.get("content")
+            if isinstance(content, str) and content.strip():
+                last_assistant = content.strip()
+            for tc in row.get("tool_calls") or ():
+                fn = tc.get("function") if isinstance(tc, Mapping) else None
+                name = fn.get("name") if isinstance(fn, Mapping) else None
+                if isinstance(name, str) and name:
+                    tool_names.append(name)
+    parts: list[str] = []
+    if tool_names:
+        tail_tools = ", ".join(tool_names[-5:])
+        parts.append(f"tools={len(tool_names)} (last: {tail_tools})")
+    if last_assistant:
+        snippet = " ".join(last_assistant.split())
+        if len(snippet) > _PARTIAL_PROGRESS_MAX_CHARS:
+            snippet = snippet[: _PARTIAL_PROGRESS_MAX_CHARS - 3].rstrip() + "..."
+        parts.append(f"last_assistant={snippet}")
+    return "; ".join(parts)
+
+
 def _append_participant_note(messages: list[dict[str, Any]], note: str) -> None:
     """One round's generated advice, written where a tool result is not.
 
@@ -253,6 +298,7 @@ class RavenLoopBackend:
 
     kind = "raven-loop"
     streams = True
+    _min_soft_deadline_s: float = _SOFT_DEADLINE_MIN_LIMIT_S
 
     def __init__(
         self,
@@ -386,9 +432,10 @@ class RavenLoopBackend:
         # of life; the acp and cli lanes stamp when the prompt reaches the agent.
         activity.note_alive(run)
         control = run.control if run is not None else None
-        report = TurnReport(run.uid) if control is not None and run is not None else None
         run_session = session_key or task_id
-        execution_id = report.execution_id if report else uuid4().hex
+        execution_id = run.uid if run is not None else uuid4().hex
+        report = TurnReport(execution_id) if control is not None else None
+        soft_deadline = asyncio.Event()
         started = time.monotonic()
         logger.info("Subagent [{}] started", task_id)
 
@@ -416,6 +463,10 @@ class RavenLoopBackend:
             ):
                 limit = charter_mod.narrowed_timeout(self.timeout)
                 deadline = asyncio.timeout(limit)
+                soft_delay = _soft_deadline_delay(limit, min_limit=self._min_soft_deadline_s)
+                soft_handle: asyncio.TimerHandle | None = None
+                if soft_delay is not None:
+                    soft_handle = asyncio.get_running_loop().call_later(soft_delay, soft_deadline.set)
                 try:
                     async with deadline:
                         result = await self._run(
@@ -433,6 +484,7 @@ class RavenLoopBackend:
                             on_delta=on_delta,
                             media=media,
                             report=report,
+                            soft_deadline=soft_deadline,
                             authored_task=authored_task,
                         )
                     if deadline.expired():
@@ -448,7 +500,14 @@ class RavenLoopBackend:
                     )
                     await reap()
                     cap_timed_out = True
-                    raise TimeoutError(f"Subagent {task_id} timed out after {limit}s") from exc
+                    summary = _summarize_partial_progress(run.transcript if run is not None else None)
+                    msg = f"Subagent {task_id} timed out after {limit}s"
+                    if summary:
+                        msg = f"{msg} ({summary})"
+                    raise TimeoutError(msg) from exc
+                finally:
+                    if soft_handle is not None:
+                        soft_handle.cancel()
                 logger.info("Subagent [{}] completed after {:.3f}s", task_id, time.monotonic() - started)
                 return result
         except asyncio.CancelledError:
@@ -481,6 +540,7 @@ class RavenLoopBackend:
         on_delta: Callable[[str], Awaitable[None]] | None = None,
         media: Sequence[Media] = (),
         report: TurnReport | None = None,
+        soft_deadline: asyncio.Event | None = None,
         authored_task: str | None = None,
     ) -> str:
         # The spawn's snapshot wins over the pair this backend was built with;
@@ -761,7 +821,7 @@ class RavenLoopBackend:
         # backend object is shared and other runs write beside this one.
         removal_watch = RemovalWatch()
         while max_iterations is None or iteration < max_iterations:
-            if report and report.requested.is_set():
+            if (report and report.requested.is_set()) or (soft_deadline and soft_deadline.is_set()):
                 break
             iteration += 1
             if participants:
@@ -894,14 +954,21 @@ class RavenLoopBackend:
                 publish_transcript()
                 with skill_read_tracker.tool_batch(active=len(response.tool_calls) > 1):
                     for call_index, tool_call in enumerate(response.tool_calls):
-                        if report and report.requested.is_set():
+                        host_stopped = bool(report and report.requested.is_set())
+                        soft_stopped = bool(soft_deadline and soft_deadline.is_set())
+                        if host_stopped or soft_stopped:
+                            skip_reason = (
+                                "Skipped because the host requested a final reply."
+                                if host_stopped
+                                else "Skipped because the run is approaching its timeout."
+                            )
                             for skipped in response.tool_calls[call_index:]:
                                 messages.append(
                                     {
                                         "role": "tool",
                                         "tool_call_id": skipped.id,
                                         "name": skipped.name,
-                                        "content": "Skipped because the host requested a final reply.",
+                                        "content": skip_reason,
                                     }
                                 )
                             publish_transcript()
@@ -1057,11 +1124,15 @@ class RavenLoopBackend:
             # and the run's whole output was the placeholder that used to sit
             # here.
             reporting = report is not None and report.requested.is_set()
-            ran_out = not answered_blank and not reporting
+            soft_wrapping = not reporting and soft_deadline is not None and soft_deadline.is_set()
+            ran_out = not answered_blank and not reporting and not soft_wrapping
             if reporting and report is not None:
                 reason = REPORT_INSTRUCTION
                 if tails := await reap_execution(session_key or task_id, report.execution_id):
                     reason += "\n\nOutput from stopped background commands:\n" + wrap_untrusted(tails, source="tool")
+            elif soft_wrapping:
+                logger.info("Subagent [{}] reached soft deadline; asking once with no tools", task_id)
+                reason = _SOFT_DEADLINE_INSTRUCTION
             elif answered_blank:
                 logger.warning("Subagent [{}] ended its turn with an empty reply; asking once with no tools", task_id)
                 reason = "Your reply was empty."

@@ -3,14 +3,38 @@
 from __future__ import annotations
 
 import asyncio
+import ctypes
 import os
+import re
+import shutil
 import signal
+import subprocess
+import sys
+import tempfile
 
 from raven.sandbox.interfaces import ExecResult, SandboxExecutor
 
 _DEFAULT_TIMEOUT = 60
 _MAX_TIMEOUT = 600
 _READ_CHUNK = 65536
+_WIN_CMD_SPILL_THRESHOLD = 7500
+_WIN_CMD_LINE_LIMIT = 8000
+_WIN_CREATEPROCESS_LIMIT = 32500
+_WIN_SHELL_METACHARS = frozenset("|&><^()")
+_WIN_BATCH_SUFFIXES = (".bat", ".cmd")
+_WIN_TASKKILL_TIMEOUT_S = 5.0
+_WIN_DYNAMIC_VARS = frozenset({
+    "CD",
+    "DATE",
+    "TIME",
+    "RANDOM",
+    "ERRORLEVEL",
+    "CMDEXTVERSION",
+    "CMDCMDLINE",
+    "HIGHESTNUMANODENUMBER",
+})
+_WIN_ENV_VAR_RE = re.compile(r"%([A-Za-z0-9_() .+-]+?)(?::[^%\r\n]+)?%")
+_WIN_SET_VAR_RE = re.compile(r'(?i)(?:^|[&|(\r\n]\s*)set\s+(?:/[ap]\s+)?"?([A-Za-z0-9_() .+-]+)=')
 # The StreamReader limit ``create_subprocess_shell`` applies when none is given.
 _STREAM_LIMIT = 2**16
 # How long a finished command's pipes get to reach EOF before the call returns
@@ -185,21 +209,17 @@ class DirectExecutor(SandboxExecutor):
         ``CliAgentBackend._kill_process_group``.
         """
         if not hasattr(os, "killpg"):
-            # Windows has neither killpg nor SIGKILL, and ignores
-            # ``start_new_session``, so the single-process kill is the whole of
-            # what the platform offers.
-            #
-            # Guarded for the same reason as the POSIX branch below, against a
-            # narrower window: on win32 ``Process.kill()`` reaches
-            # ``BaseSubprocessTransport._check_proc``, which raises
-            # ``ProcessLookupError`` once ``_proc`` has been cleared -- and it is
-            # cleared by ``_call_connection_lost``, the same callback that wakes
-            # ``wait()``. A cancellation arriving in the loop iteration after the
-            # process finished, but before the reap below resumed, would let
-            # that error replace the ``CancelledError`` on the way out; the
-            # caller's ``except Exception`` would then report a failed tool call
-            # for a turn that was cancelled, which is the confusion this change
-            # exists to remove.
+            if sys.platform == "win32" and pgid:
+                try:
+                    subprocess.run(
+                        ["taskkill", "/PID", str(pgid), "/T", "/F"],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        timeout=_WIN_TASKKILL_TIMEOUT_S,
+                        check=False,
+                    )
+                except (OSError, subprocess.SubprocessError):
+                    pass
             try:
                 process.kill()
             except ProcessLookupError:
@@ -211,12 +231,127 @@ class DirectExecutor(SandboxExecutor):
             pass
 
     @staticmethod
+    def _has_unquoted_win_metachars(command: str) -> bool:
+        in_quotes = False
+        for ch in command:
+            if ch == '"':
+                in_quotes = not in_quotes
+            elif not in_quotes and ch in _WIN_SHELL_METACHARS:
+                return True
+        return in_quotes
+
+    @staticmethod
+    def _has_win_env_expansion(command: str, env: dict[str, str]) -> bool:
+        known_vars = {k.upper() for k in env} | _WIN_DYNAMIC_VARS
+        return any(match.group(1).upper() in known_vars for match in _WIN_ENV_VAR_RE.finditer(command))
+
+    @staticmethod
+    def _win_split_argv(command: str) -> list[str] | None:
+        if sys.platform != "win32":
+            return None
+        shell32 = ctypes.windll.shell32
+        kernel32 = ctypes.windll.kernel32
+        shell32.CommandLineToArgvW.argtypes = [ctypes.c_wchar_p, ctypes.POINTER(ctypes.c_int)]
+        shell32.CommandLineToArgvW.restype = ctypes.POINTER(ctypes.c_wchar_p)
+        kernel32.LocalFree.argtypes = [ctypes.c_void_p]
+        kernel32.LocalFree.restype = ctypes.c_void_p
+        argc = ctypes.c_int(0)
+        ptr = shell32.CommandLineToArgvW(command, ctypes.byref(argc))
+        if not ptr:
+            return None
+        try:
+            return [ptr[i] for i in range(argc.value)]
+        finally:
+            kernel32.LocalFree(ptr)
+
+    @classmethod
+    def _resolve_win_direct_argv(cls, command: str, env: dict[str, str]) -> list[str] | None:
+        if "\n" in command or "\r" in command:
+            return None
+        if cls._has_unquoted_win_metachars(command) or cls._has_win_env_expansion(command, env):
+            return None
+        argv = cls._win_split_argv(command)
+        if not argv or not argv[0]:
+            return None
+        resolved = shutil.which(argv[0], path=env.get("PATH"))
+        if not resolved or resolved.lower().endswith(_WIN_BATCH_SUFFIXES):
+            return None
+        direct_argv = [resolved, *argv[1:]]
+        if len(subprocess.list2cmdline(direct_argv)) > _WIN_CREATEPROCESS_LIMIT:
+            return None
+        return direct_argv
+
+    @staticmethod
+    def _escape_win_batch_command(command: str, env: dict[str, str]) -> str:
+        known_vars = {k.upper() for k in env} | _WIN_DYNAMIC_VARS
+        for m in _WIN_SET_VAR_RE.finditer(command):
+            known_vars.add(m.group(1).strip().upper())
+        out: list[str] = []
+        pos = 0
+        for match in _WIN_ENV_VAR_RE.finditer(command):
+            out.append(command[pos : match.start()].replace("%", "%%"))
+            if match.group(1).upper() in known_vars:
+                out.append(match.group(0))
+            else:
+                out.append(match.group(0).replace("%", "%%"))
+            pos = match.end()
+        out.append(command[pos:].replace("%", "%%"))
+        return "".join(out)
+
+    @classmethod
+    def _write_win_temp_script(cls, escaped: str) -> str:
+        fd, path = tempfile.mkstemp(prefix="raven_exec_", suffix=".cmd")
+        try:
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(f"@echo off\r\nchcp 65001 >nul\r\n{escaped}\r\n".encode("utf-8"))
+        except BaseException:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+            raise
+        return path
+
+    @staticmethod
     async def _spawn(
-        command: str, cwd: str | None, env: dict[str, str]
+        command: str,
+        cwd: str | None,
+        env: dict[str, str],
+        *,
+        script_path: str | None = None,
+        direct_argv: list[str] | None = None,
     ) -> tuple[asyncio.subprocess.Process, asyncio.Event, asyncio.SubprocessTransport]:
         """``create_subprocess_shell`` with the exit event wired in; see ``_ExitNotifyingProtocol``."""
         loop = asyncio.get_running_loop()
         exited = asyncio.Event()
+        if direct_argv is not None:
+            transport, protocol = await loop.subprocess_exec(
+                lambda: _ExitNotifyingProtocol(exited, limit=_STREAM_LIMIT, loop=loop),
+                *direct_argv,
+                stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                cwd=cwd,
+                env=env,
+                start_new_session=True,
+            )
+            return asyncio.subprocess.Process(transport, protocol, loop), exited, transport
+        if script_path is not None:
+            comspec = env.get("COMSPEC") or os.environ.get("COMSPEC") or "cmd.exe"
+            transport, protocol = await loop.subprocess_exec(
+                lambda: _ExitNotifyingProtocol(exited, limit=_STREAM_LIMIT, loop=loop),
+                comspec,
+                "/d",
+                "/c",
+                script_path,
+                stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                cwd=cwd,
+                env=env,
+                start_new_session=True,
+            )
+            return asyncio.subprocess.Process(transport, protocol, loop), exited, transport
         transport, protocol = await loop.subprocess_shell(
             lambda: _ExitNotifyingProtocol(exited, limit=_STREAM_LIMIT, loop=loop),
             command,
@@ -269,67 +404,101 @@ class DirectExecutor(SandboxExecutor):
             _DEFAULT_TIMEOUT if timeout is None else timeout,
             _MAX_TIMEOUT,
         )
-        process, exited, transport = await self._spawn(command, cwd, {**baseline_env(), **(env or {})})
-        # Read before the first await: this is the last point where the pid is
-        # guaranteed to still belong to the shell we just spawned.
-        pgid = process.pid
-        deadline = asyncio.get_running_loop().time() + effective_timeout
-
-        # Drained into buffers this frame owns rather than through
-        # ``communicate()``: a timeout cancels whatever is being awaited, and
-        # communicate's reads take the output already produced down with them.
-        # The command that outruns the clock is usually the last of several
-        # joined by ``;``, so that output is the only account of the steps
-        # that did finish -- discarding it spends the whole timeout to say
-        # nothing and leaves the caller no choice but to run them again.
-        drains = (
-            _PipeDrain(process.stdout, "exec-stdout", transport),
-            _PipeDrain(process.stderr, "exec-stderr", transport),
-        )
-
+        merged_env = {**baseline_env(), **(env or {})}
+        direct_argv: list[str] | None = None
+        script_path: str | None = None
+        if sys.platform == "win32" and len(command) >= _WIN_CMD_SPILL_THRESHOLD:
+            direct_argv = self._resolve_win_direct_argv(command, merged_env)
+            if direct_argv is None:
+                normalized = command.replace("\r\n", "\n").replace("\r", "\n").replace("\n", "\r\n")
+                escaped = self._escape_win_batch_command(normalized, merged_env)
+                max_line_len = max((len(line) for line in escaped.split("\r\n")), default=0)
+                if max_line_len > _WIN_CMD_LINE_LIMIT:
+                    return ExecResult(
+                        stdout="",
+                        stderr=(
+                            f"Command line exceeds Windows cmd.exe 8,191-character single-line limit "
+                            f"(longest line is {max_line_len} chars) and contains shell syntax or "
+                            f"built-ins that cannot bypass cmd.exe. Split across multiple lines or "
+                            f"run via a script file.\n"
+                        ),
+                        exit_code=1,
+                    )
+                script_path = self._write_win_temp_script(escaped)
         try:
-            await asyncio.wait_for(exited.wait(), timeout=effective_timeout)
-        except asyncio.TimeoutError:
-            self._kill_process_group(process, pgid)
+            process, exited, transport = await self._spawn(
+                command,
+                cwd,
+                merged_env,
+                script_path=script_path,
+                direct_argv=direct_argv,
+            )
+            # Read before the first await: this is the last point where the pid is
+            # guaranteed to still belong to the shell we just spawned.
+            pgid = process.pid
+            deadline = asyncio.get_running_loop().time() + effective_timeout
+
+            # Drained into buffers this frame owns rather than through
+            # ``communicate()``: a timeout cancels whatever is being awaited, and
+            # communicate's reads take the output already produced down with them.
+            # The command that outruns the clock is usually the last of several
+            # joined by ``;``, so that output is the only account of the steps
+            # that did finish -- discarding it spends the whole timeout to say
+            # nothing and leaves the caller no choice but to run them again.
+            drains = (
+                _PipeDrain(process.stdout, "exec-stdout", transport),
+                _PipeDrain(process.stderr, "exec-stderr", transport),
+            )
+
             try:
-                await asyncio.wait_for(exited.wait(), timeout=5.0)
+                await asyncio.wait_for(exited.wait(), timeout=effective_timeout)
             except asyncio.TimeoutError:
-                pass
-            await self._settle(drains, _DETACHED_PIPE_GRACE)
-            # Note first, partial stderr under it: ExecResult.as_text renders
-            # this as "STDERR:\n<stderr>", and oncall-flow's cap-kill hook
-            # anchors on "Timed out after" sitting directly after that header.
-            # A capped command has usually written something by then, so
-            # appending the note instead would hide the kill from the one
-            # reader that routes it away from a retry.
-            note = f"Timed out after {effective_timeout}s"
-            partial_err = drains[1].data.decode("utf-8", errors="replace")
+                self._kill_process_group(process, pgid)
+                try:
+                    await asyncio.wait_for(exited.wait(), timeout=5.0)
+                except asyncio.TimeoutError:
+                    pass
+                await self._settle(drains, _DETACHED_PIPE_GRACE)
+                # Note first, partial stderr under it: ExecResult.as_text renders
+                # this as "STDERR:\n<stderr>", and oncall-flow's cap-kill hook
+                # anchors on "Timed out after" sitting directly after that header.
+                # A capped command has usually written something by then, so
+                # appending the note instead would hide the kill from the one
+                # reader that routes it away from a retry.
+                note = f"Timed out after {effective_timeout}s"
+                partial_err = drains[1].data.decode("utf-8", errors="replace")
+                return ExecResult(
+                    stdout=drains[0].data.decode("utf-8", errors="replace"),
+                    stderr=f"{note}\n{partial_err}" if partial_err else note,
+                    exit_code=-1,
+                )
+            except asyncio.CancelledError:
+                # Without this branch a cancelled turn drops the process object and
+                # the command survives for the life of the Raven process:
+                # ``CancelledError`` derives from ``BaseException``, so neither
+                # ``ExecTool.execute``'s nor ``ToolRegistry.execute``'s
+                # ``except Exception`` ever sees it.
+                self._kill_process_group(process, pgid)
+                for drain in drains:
+                    drain.release()
+                try:
+                    await asyncio.wait_for(exited.wait(), timeout=5.0)
+                except (asyncio.TimeoutError, asyncio.CancelledError):
+                    # A second cancellation interrupts the reap. The SIGKILL above
+                    # has already landed either way, so the corpse is left to
+                    # asyncio's child watcher rather than held onto here.
+                    pass
+                raise
+            remaining = max(deadline - asyncio.get_running_loop().time(), 0.0)
+            await self._settle(drains, min(_DETACHED_PIPE_GRACE, remaining))
             return ExecResult(
                 stdout=drains[0].data.decode("utf-8", errors="replace"),
-                stderr=f"{note}\n{partial_err}" if partial_err else note,
-                exit_code=-1,
+                stderr=drains[1].data.decode("utf-8", errors="replace"),
+                exit_code=process.returncode,
             )
-        except asyncio.CancelledError:
-            # Without this branch a cancelled turn drops the process object and
-            # the command survives for the life of the Raven process:
-            # ``CancelledError`` derives from ``BaseException``, so neither
-            # ``ExecTool.execute``'s nor ``ToolRegistry.execute``'s
-            # ``except Exception`` ever sees it.
-            self._kill_process_group(process, pgid)
-            for drain in drains:
-                drain.release()
-            try:
-                await asyncio.wait_for(exited.wait(), timeout=5.0)
-            except (asyncio.TimeoutError, asyncio.CancelledError):
-                # A second cancellation interrupts the reap. The SIGKILL above
-                # has already landed either way, so the corpse is left to
-                # asyncio's child watcher rather than held onto here.
-                pass
-            raise
-        remaining = max(deadline - asyncio.get_running_loop().time(), 0.0)
-        await self._settle(drains, min(_DETACHED_PIPE_GRACE, remaining))
-        return ExecResult(
-            stdout=drains[0].data.decode("utf-8", errors="replace"),
-            stderr=drains[1].data.decode("utf-8", errors="replace"),
-            exit_code=process.returncode,
-        )
+        finally:
+            if script_path is not None:
+                try:
+                    os.unlink(script_path)
+                except OSError:
+                    pass

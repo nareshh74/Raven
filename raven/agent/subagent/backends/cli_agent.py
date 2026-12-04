@@ -97,6 +97,67 @@ into one."""
 _TASKKILL_TIMEOUT_S = 5.0
 """How long a stop on Windows waits for ``taskkill`` before killing the launcher alone."""
 
+_TIMEOUT_TAIL_CHARS = 1000
+_TIMEOUT_TAIL_SCAN_BYTES = 8192
+
+
+def _bounded_tail(text: str, limit: int = _TIMEOUT_TAIL_CHARS) -> str:
+    if limit <= 0:
+        return ""
+    cleaned = text.strip()
+    if len(cleaned) <= limit:
+        return cleaned
+    if limit <= 3:
+        return cleaned[-limit:]
+    return "..." + cleaned[-(limit - 3) :]
+
+
+def _tail_from_chunks(chunks: Sequence[bytes], max_bytes: int = _TIMEOUT_TAIL_SCAN_BYTES) -> str:
+    if not chunks or max_bytes <= 0:
+        return ""
+    selected: list[bytes] = []
+    remaining = max_bytes
+    for chunk in reversed(chunks):
+        if not chunk:
+            continue
+        if len(chunk) >= remaining:
+            selected.append(chunk[-remaining:])
+            break
+        selected.append(chunk)
+        remaining -= len(chunk)
+    raw = b"".join(reversed(selected))
+    start = 0
+    while start < len(raw) and (raw[start] & 0xC0) == 0x80:
+        start += 1
+    return raw[start:].decode("utf-8", "replace")
+
+
+def _tail_from_lines(lines: Sequence[str], max_chars: int = _TIMEOUT_TAIL_SCAN_BYTES) -> str:
+    if not lines or max_chars <= 0:
+        return ""
+    selected: list[str] = []
+    remaining = max_chars
+    for line in reversed(lines):
+        selected.append(line)
+        remaining -= len(line) + 1
+        if remaining <= 0:
+            break
+    return "\n".join(reversed(selected))
+
+
+def _timeout_message(name: str, timeout: float | None, stdout: str, stderr: str) -> str:
+    base = f"CLI agent {name!r} timed out after {timeout}s"
+    parts: list[str] = []
+    out_tail = _bounded_tail(stdout)
+    err_tail = _bounded_tail(stderr)
+    if out_tail:
+        parts.append(f"stdout tail: {out_tail}")
+    if err_tail:
+        parts.append(f"stderr tail: {err_tail}")
+    if not parts:
+        return base
+    return f"{base} ({'; '.join(parts)})"
+
 
 def _one_line(said: str) -> str:
     """One line, capped.
@@ -424,6 +485,9 @@ class CliAgentBackend:
         proc: asyncio.subprocess.Process,
         stdin_bytes: bytes | None,
         on_delta: Callable[[str], Awaitable[None]] | None,
+        *,
+        out_chunks: list[bytes] | None = None,
+        err_chunks: list[bytes] | None = None,
     ) -> tuple[bytes, bytes]:
         """``communicate()``, plus the run's output observed as it lands.
 
@@ -455,8 +519,8 @@ class CliAgentBackend:
         is still writing its prompt deadlocks both ends.
         """
         publish_out_line = self._line_publisher(on_delta)
-        out_chunks: list[bytes] = []
-        err_chunks: list[bytes] = []
+        out_chunks = out_chunks if out_chunks is not None else []
+        err_chunks = err_chunks if err_chunks is not None else []
 
         async def feed() -> None:
             if proc.stdin is None:
@@ -582,7 +646,15 @@ class CliAgentBackend:
             # activity console watches every run now, not only the ones whose
             # caller asked to stream the reply. The pump returns the same bytes
             # the buffered call did.
-            capture = self._communicate_streaming(proc, stdin_bytes, on_delta)
+            out_chunks: list[bytes] = []
+            err_chunks: list[bytes] = []
+            capture = self._communicate_streaming(
+                proc,
+                stdin_bytes,
+                on_delta,
+                out_chunks=out_chunks,
+                err_chunks=err_chunks,
+            )
             try:
                 if self.timeout is not None:
                     out, err = await asyncio.wait_for(capture, timeout=self.timeout)
@@ -590,7 +662,9 @@ class CliAgentBackend:
                     out, err = await capture
             except asyncio.TimeoutError:
                 await self._kill_process_group(proc, pgid)
-                raise CliAgentTimeoutError(f"CLI agent {self.name!r} timed out after {self.timeout}s") from None
+                partial_out = _tail_from_chunks(out_chunks)
+                partial_err = _tail_from_chunks(err_chunks)
+                raise CliAgentTimeoutError(_timeout_message(self.name, self.timeout, partial_out, partial_err)) from None
             except asyncio.CancelledError:
                 await self._kill_process_group(proc, pgid)
                 raise
@@ -737,7 +811,9 @@ class CliAgentBackend:
             # host that stops before the announce still reports the end.
             await endpoint.end()
             _untrack(tracker, keep=placed.reported_by_caller)
-            raise CliAgentTimeoutError(f"CLI agent {self.name!r} timed out after {self.timeout}s") from None
+            raise CliAgentTimeoutError(
+                _timeout_message(self.name, self.timeout, _tail_from_lines(out_lines), _tail_from_lines(err_lines))
+            ) from None
         except asyncio.CancelledError:
             # While this process stops, the command stays with the machine's
             # daemon (``ChannelEndpoint.end``) and its record with this
