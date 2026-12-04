@@ -2145,7 +2145,10 @@ class AcpAgentBackend:
                             await self._write_steps(span, collector, started)
                         raise
                     except Exception:
-                        if not resumed:
+                        if client.take_unsettled_cancel(session_id) and self.is_stateful:
+                            await self._registry.unbind(skey, self.name, handle)
+                            _forget_session(client, session_id)
+                        elif not resumed:
                             # Nothing bound this session: a stateless agent never
                             # does, and a first turn binds only once it answers.
                             _forget_session(client, session_id)

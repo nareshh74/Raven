@@ -54,6 +54,7 @@ _HANDOVER_OPEN = re.compile(r"(?i)<handover\b[^>]*>")
 _HANDOVER_CLOSE = "</handover>"
 _NO_ANSWER = "(no answer)"
 _OMITTED_ANSWER = "[answer omitted]"
+_PARTIAL_SUMMARY_CAP = 16000
 
 # Raven's own words in a rendered handover, never carried content: a placeholder
 # for an answer that is missing or dropped by the budget. They stay unfenced --
@@ -146,28 +147,84 @@ def _text_content(content: Any) -> str | None:
     return None
 
 
+def _render_partial_summary(narration: Sequence[str], calls: Sequence[tuple[str, str]]) -> str | None:
+    if not calls:
+        return None
+    parts: list[str] = []
+    if narration:
+        parts.append("\n".join(narration))
+    tool_lines = [f"- {name} ({status})" for name, status in calls]
+    parts.append("Partial progress before interruption:\n" + "\n".join(tool_lines))
+    combined = "\n\n".join(parts)
+    if len(combined) > _PARTIAL_SUMMARY_CAP:
+        combined = combined[: _PARTIAL_SUMMARY_CAP - 15] + "\n...[truncated]"
+    return combined
+
+
 def turns_from_rows(rows: Sequence[Mapping[str, Any]], *, agent: str) -> tuple[HandoverTurn, ...]:
     """Take each user row and its last eligible assistant text from an instance log."""
     turns: list[HandoverTurn] = []
     user: str | None = None
     steered = False
     answer: str | None = None
+    failed_turn = False
+    narration: list[str] = []
+    call_order: list[str] = []
+    call_names: dict[str, str] = {}
+    call_status: dict[str, str] = {}
+
+    def _finish_turn() -> str:
+        if answer is not None:
+            return answer
+        if not failed_turn:
+            return _NO_ANSWER
+        ordered_calls = [(call_names[cid], call_status.get(cid, "unknown")) for cid in call_order]
+        return _render_partial_summary(narration, ordered_calls) or _NO_ANSWER
+
     for row in rows:
         if "_type" in row:
             continue
         role = row.get("role")
         if role == "user":
             if user is not None:
-                turns.append(HandoverTurn(agent, user, answer if answer is not None else _NO_ANSWER, steered=steered))
+                turns.append(HandoverTurn(agent, user, _finish_turn(), steered=steered))
             user = _text_content(row.get("content")) or ""
             steered = bool(row.get("steer"))
             answer = None
-        elif role == "assistant" and user is not None and not row.get("tool_calls"):
+            failed_turn = False
+            narration = []
+            call_order = []
+            call_names = {}
+            call_status = {}
+        elif role == "assistant" and user is not None:
+            tool_calls = row.get("tool_calls")
             content = _text_content(row.get("content"))
-            if content is not None and not content.startswith("[failed]"):
-                answer = content
+            if tool_calls and isinstance(tool_calls, list):
+                if content and not content.startswith("[failed]"):
+                    narration.append(content)
+                for idx, tc in enumerate(tool_calls):
+                    if not isinstance(tc, Mapping):
+                        continue
+                    cid = str(tc.get("id") or f"call-{len(call_order) + idx + 1}")
+                    fn = tc.get("function")
+                    name = str(fn.get("name") if isinstance(fn, Mapping) else tc.get("name") or "tool")
+                    if cid not in call_names:
+                        call_order.append(cid)
+                        call_names[cid] = name
+                        call_status[cid] = "unknown"
+            elif not tool_calls:
+                if content is not None:
+                    if content.startswith("[failed]"):
+                        failed_turn = True
+                    else:
+                        answer = content
+        elif role == "tool" and user is not None:
+            cid = str(row.get("tool_call_id") or "")
+            if cid in call_status:
+                tool_text = _text_content(row.get("content")) or ""
+                call_status[cid] = "failed" if tool_text.startswith("[error]") else "completed"
     if user is not None:
-        turns.append(HandoverTurn(agent, user, answer if answer is not None else _NO_ANSWER, steered=steered))
+        turns.append(HandoverTurn(agent, user, _finish_turn(), steered=steered))
     return tuple(turns)
 
 

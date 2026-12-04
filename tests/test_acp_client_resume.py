@@ -203,6 +203,65 @@ async def test_a_second_adopted_connection_of_a_name_serves_its_pick_up_only():
         await close_pool()
 
 
+async def test_session_prompt_extends_activity_lease_on_updates_and_quarantines_unsettled_timeout():
+    endpoint = _Pipe()
+    client = AcpClient.over(
+        endpoint,
+        name="lease",
+        on_request=lambda _m, _p: asyncio.sleep(0.08, result={"outcome": {"outcome": "selected"}}),
+    )
+    try:
+        asked = asyncio.ensure_future(
+            client.request(
+                "session/prompt",
+                {"sessionId": "s1"},
+                timeout=0.05,
+                cancel_session="s1",
+            )
+        )
+        for _ in range(3):
+            await asyncio.sleep(0.03)
+            endpoint.says(
+                {
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": "s1",
+                        "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "."}},
+                    },
+                }
+            )
+        assert not asked.done(), "streaming session updates must renew the idle lease"
+        endpoint.says({"jsonrpc": "2.0", " id".strip(): 99, "method": "session/request_permission", "params": {"sessionId": "s1"}})
+        await asyncio.sleep(0.06)
+        assert not asked.done(), "in-flight permission request pauses the idle lease"
+        endpoint.says({"jsonrpc": "2.0", "id": 1, "result": {"stopReason": "end_turn"}})
+        assert await asked == {"stopReason": "end_turn"}
+    finally:
+        await client.close()
+
+
+async def test_session_prompt_timeout_sends_cancel_and_marks_unsettled_when_agent_does_not_settle(monkeypatch):
+    from raven.acp_client import client as client_mod
+
+    monkeypatch.setattr(client_mod, "_CANCEL_SETTLE_S", 0.02)
+    endpoint = _Pipe()
+    client = AcpClient.over(endpoint, name="stalled")
+    try:
+        with pytest.raises(AcpTimeoutError, match=r"session/prompt timed out after 0\.03s"):
+            await client.request(
+                "session/prompt",
+                {"sessionId": "s-stalled"},
+                timeout=0.03,
+                cancel_session="s-stalled",
+            )
+        methods = [frame.get("method") for frame in endpoint.written]
+        assert "session/cancel" in methods
+        assert client.take_unsettled_cancel("s-stalled") is True
+    finally:
+        await client.close()
+
+
 def test_a_run_is_tracked_only_over_a_channel_to_a_machine_and_a_record_that_cannot_be_written_is_named(
     tmp_path, monkeypatch
 ):

@@ -381,3 +381,59 @@ async def test_a_failed_idle_check_does_not_end_the_next_one(monkeypatch: pytest
     pool._watch_idle()
     await asyncio.wait_for(pool._idle_tasks[asyncio.get_running_loop()], timeout=5)
     assert len(calls) >= 2 and client.closed
+
+
+async def test_cold_start_semaphore_bounds_concurrent_launches_for_same_harness(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(pool_mod, "_COLD_START_CONCURRENCY", 2)
+    monkeypatch.setattr(pool_mod.npx_fetch, "ensure_fetched", lambda *a, **kw: asyncio.sleep(0))
+    monkeypatch.setattr(pool_mod, "open_journal", lambda _name: None)
+
+    in_flight = 0
+    max_in_flight = 0
+
+    class _FakeLaunchClient:
+        def __init__(self, name: str) -> None:
+            self.name = name
+            self.alive = True
+            self.busy = False
+            self.idle_seconds = 0.0
+            self.session_identity = None
+
+        async def request(self, method: str, params: dict | None = None, *, timeout: float | None = None) -> dict:
+            nonlocal in_flight, max_in_flight
+            in_flight += 1
+            max_in_flight = max(max_in_flight, in_flight)
+            await asyncio.sleep(0.04)
+            in_flight -= 1
+            return _LOADS
+
+        async def close(self) -> None:
+            self.alive = False
+
+    async def fake_launch(*, name: str, **kwargs):
+        return _FakeLaunchClient(name)
+
+    monkeypatch.setattr(pool_mod.AcpClient, "launch", fake_launch)
+    pool = AcpConnectionPool()
+    await asyncio.gather(
+        *(
+            pool.acquire(name=f"worker-{i}", command=f"hermes acp --profile p{i}", ready_timeout_s=1.0)
+            for i in range(4)
+        )
+    )
+    assert max_in_flight == 2
+
+
+async def test_max_idle_connections_evicts_oldest_idle_reopenable_connection(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(pool_mod, "_MAX_IDLE_CONNECTIONS", 2)
+    c1 = _Client(idle=30)
+    c2 = _Client(idle=20)
+    c3 = _Client(idle=10)
+    pool = _pool_holding(
+        a=_held(c1, _LOADS, leased_ago=30),
+        b=_held(c2, _LOADS, leased_ago=20),
+        c=_held(c3, _LOADS, leased_ago=10),
+    )
+    evicted = await pool.evict_excess_idle()
+    assert evicted == ["a"] and c1.closed and not c2.closed and not c3.closed
+
