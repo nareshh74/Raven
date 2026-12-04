@@ -15,6 +15,8 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import sqlite3
+import threading
+from collections import OrderedDict
 from pathlib import Path
 from typing import Callable, Protocol, Sequence
 
@@ -101,9 +103,39 @@ def _key(model: str, text: str) -> str:
     return hashlib.sha256(f"{model}\n{text}".encode("utf-8")).hexdigest()
 
 
+# path -> (fingerprint, {key: (dim, blob)}) for the model-agnostic rows; bounded LRU.
+_VECTOR_CACHE: "OrderedDict[tuple[Path, str], tuple[tuple, dict[str, tuple[int, bytes]]]]" = OrderedDict()
+_VECTOR_CACHE_LOCK = threading.Lock()
+_VECTOR_CACHE_MAX = 8
+
+
+def invalidate_vector_cache(path: Path) -> None:
+    resolved = Path(path).resolve()
+    with _VECTOR_CACHE_LOCK:
+        for key in [k for k in _VECTOR_CACHE if k[0] == resolved]:
+            del _VECTOR_CACHE[key]
+
+
+def _fingerprint(path: Path) -> tuple | None:
+    # WAL writes land in the -wal file and may leave the main file's stat unchanged, so both count.
+    parts = []
+    for candidate in (path, path.with_name(path.name + "-wal")):
+        try:
+            st = candidate.stat()
+        except OSError:
+            parts.append(None)
+        else:
+            # an empty -wal is what a mere read leaves behind; it is not a write
+            parts.append(None if candidate is not path and st.st_size == 0 else (st.st_mtime_ns, st.st_size))
+    return tuple(parts) if parts[0] is not None else None
+
+
 def _connect(path: Path) -> sqlite3.Connection:
     path.parent.mkdir(parents=True, exist_ok=True)
-    connection = sqlite3.connect(path)
+    connection = sqlite3.connect(path, timeout=5.0)
+    connection.execute("PRAGMA busy_timeout=5000")
+    connection.execute("PRAGMA journal_mode=WAL")
+    connection.execute("PRAGMA synchronous=NORMAL")
     connection.execute(
         "CREATE TABLE IF NOT EXISTS vec (key TEXT PRIMARY KEY, model TEXT NOT NULL, dim INTEGER NOT NULL, vec BLOB NOT NULL)"
     )
@@ -114,19 +146,34 @@ def _connect(path: Path) -> sqlite3.Connection:
 def _read_vectors(path: Path, model: str, items: Sequence[tuple[str, str]]) -> dict[str, np.ndarray]:
     if not items or not path.is_file():
         return {}
-    try:
-        connection = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)
-    except sqlite3.Error:
-        return {}
-    try:
-        stored = {
-            key: (int(dim), blob)
-            for key, dim, blob in connection.execute("SELECT key, dim, vec FROM vec WHERE model = ?", (model,))
-        }
-    except sqlite3.Error:
-        return {}
-    finally:
-        connection.close()
+    resolved = path.resolve()
+    cache_key = (resolved, model)
+    fingerprint = _fingerprint(path)
+    stored = None
+    with _VECTOR_CACHE_LOCK:
+        hit = _VECTOR_CACHE.get(cache_key)
+        if hit is not None and fingerprint is not None and hit[0] == fingerprint:
+            _VECTOR_CACHE.move_to_end(cache_key)
+            stored = hit[1]
+    if stored is None:
+        try:
+            connection = sqlite3.connect(f"{resolved.as_uri()}?mode=ro", uri=True, timeout=5.0)
+        except sqlite3.Error:
+            return {}
+        try:
+            stored = {
+                key: (int(dim), blob)
+                for key, dim, blob in connection.execute("SELECT key, dim, vec FROM vec WHERE model = ?", (model,))
+            }
+        except sqlite3.Error:
+            return {}
+        finally:
+            connection.close()
+        if fingerprint is not None and _fingerprint(path) == fingerprint:
+            with _VECTOR_CACHE_LOCK:
+                _VECTOR_CACHE[cache_key] = (fingerprint, stored)
+                while len(_VECTOR_CACHE) > _VECTOR_CACHE_MAX:
+                    _VECTOR_CACHE.popitem(last=False)
     found: dict[str, np.ndarray] = {}
     for group_id, text in items:
         row = stored.get(_key(model, text))
@@ -152,6 +199,7 @@ def _write_vectors(path: Path, model: str, items: Sequence[tuple[str, str, Seque
         connection.commit()
     finally:
         connection.close()
+        invalidate_vector_cache(path)
 
 
 def _embedder() -> Embedder | None:

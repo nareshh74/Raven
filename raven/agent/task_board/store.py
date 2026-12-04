@@ -56,6 +56,7 @@ def save_board(session_dir: Path, board: Board) -> None:
 
 def _clear_vectors(path: Path) -> None:
     connection = sqlite3.connect(path, timeout=1.0)
+    connection.execute("PRAGMA busy_timeout=5000")
     try:
         table = connection.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'vec'").fetchone()
         if table is not None:
@@ -63,6 +64,9 @@ def _clear_vectors(path: Path) -> None:
             connection.commit()
     finally:
         connection.close()
+        from raven.agent.task_board.hybrid import invalidate_vector_cache
+
+        invalidate_vector_cache(path)
 
 
 def remove_embeddings(session_dir: Path) -> None:

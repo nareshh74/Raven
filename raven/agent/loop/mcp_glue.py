@@ -129,7 +129,12 @@ class McpGlueMixin:
         # beside the prewarm), and a collected task silently drops an
         # ``mcp.status`` / ``oauth.pending`` frame.
         self._mcp_event_tasks.add(task)
-        task.add_done_callback(self._mcp_event_tasks.discard)
+        task.add_done_callback(self._mcp_event_done)
+
+    def _mcp_event_done(self, task: "asyncio.Task") -> None:
+        self._mcp_event_tasks.discard(task)
+        if not task.cancelled() and task.exception() is not None:
+            logger.warning("mcp event sink failed: {}", task.exception())
 
     @property
     def mcp_manager_if_started(self) -> "MCPConnectionManager | None":

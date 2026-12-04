@@ -133,6 +133,19 @@ def server_log_path() -> Path:
     return get_logs_dir() / "everos-server.log"
 
 
+_LOG_MAX_BYTES = 10 * 1024 * 1024
+
+
+def _rotate_server_log(path: Path, max_bytes: int = _LOG_MAX_BYTES) -> None:
+    """Move an oversized log to ``<name>.1`` (one backup). Never raises: a log another process holds open just keeps growing."""
+    try:
+        if path.stat().st_size <= max_bytes:
+            return
+        os.replace(path, path.with_name(path.name + ".1"))
+    except OSError:
+        pass
+
+
 def server_starts_on_demand() -> bool:
     """Whether Raven starts the local server when it is not running.
 
@@ -1037,6 +1050,7 @@ def _start_server_if_unlocked(
             _require_written_port(root, want_port)
             log_path = server_log_path()
             log_path.parent.mkdir(parents=True, exist_ok=True)
+            _rotate_server_log(log_path)
             with open(log_path, "a") as log_file:
                 proc = subprocess.Popen(
                     # --root on the command line rather than only inherited via

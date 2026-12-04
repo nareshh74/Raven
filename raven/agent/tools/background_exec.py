@@ -109,6 +109,27 @@ def _log_path(task_id: str) -> Path:
 _REAP_REGISTERED = False
 
 
+_LOG_TTL_SECONDS = 7 * 24 * 3600
+
+
+def _prune_old_logs(ttl: float = _LOG_TTL_SECONDS) -> None:
+    """Delete retired tasks' logs past ``ttl``. Never a task with a live record or owned by this process."""
+    try:
+        logs = list(_root().glob("bg-*.log"))
+    except OSError:
+        return
+    cutoff = time.time() - ttl
+    for log in logs:
+        task_id = log.stem
+        if task_id in _OWN or task_id in _PROCS or _meta_path(task_id).exists():
+            continue
+        try:
+            if log.stat().st_mtime < cutoff:
+                log.unlink()
+        except OSError:
+            continue  # gone already, or held open (Windows); next start retries
+
+
 def _register_reaper() -> None:
     """Reap this process's own live tasks when the interpreter exits.
 
@@ -219,6 +240,7 @@ def start(
     chains keep working.
     """
     _register_reaper()
+    _prune_old_logs()
     task_id = _new_task_id()
     log = _log_path(task_id)
     handle = log.open("w", encoding="utf-8")
