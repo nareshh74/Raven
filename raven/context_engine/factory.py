@@ -111,12 +111,13 @@ def build_context_engine(
     name it does not know -- at startup, not at the first turn.
     """
     skill_mode = getattr(skill_forge_config, "engine", "legacy")
+    skill_engine = None
     if skill_mode != "legacy":
         from raven.plugins.context import ServiceLocator
         from raven.plugins.registry import PluginRegistry
 
         registry = plugin_registry if plugin_registry is not None else PluginRegistry()
-        registry.build_skill_engine(
+        skill_engine = registry.build_skill_engine(
             skill_mode,
             config=skill_forge_config.model_dump(),
             services=ServiceLocator(
@@ -238,6 +239,8 @@ def build_context_engine(
     # The find_skill tool searches through the same router the scent menu
     # reads; a master switch that is off leaves the engine with neither.
     engine.skills_router = router
+    # Only "shadow" observes with the negotiated engine; "v2" cutover is Phase 2.
+    engine.skill_engine = skill_engine if skill_mode == "shadow" else None
     return engine
 
 

@@ -753,6 +753,7 @@ __all__ = [
     "PluginConflictError",
     "PluginError",
     "PluginFactoryImportError",
+    "PluginNegotiationError",
     "PluginNotFoundError",
     "PluginRegistry",
     "SessionObserverFactory",

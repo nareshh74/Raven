@@ -215,6 +215,10 @@ class AgentLoop(TurnPathMixin, WiringMixin, McpGlueMixin, OrganGlueMixin):
         strategies = engine.strategies
         skill_forge_config = engine.skill_forge_config
         self._skill_engine_mode = getattr(skill_forge_config, "engine", "legacy")
+        self._skill_shadow_cfg = (
+            int(getattr(skill_forge_config, "shadow_timeout_ms", 25)),
+            getattr(skill_forge_config, "shadow_log_path", None),
+        )
         skill_forge_router_config = engine.skill_forge_router_config
         memory_config = engine.memory_config
         compaction_config = engine.compaction_config

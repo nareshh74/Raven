@@ -195,6 +195,7 @@ dev = [
     "everos-memory",
     "ppt-engine",
     "design-engine",
+    "raven-skill-kernel",
 ]
 eval = [
     # benchmarks/proactivity_eval PROBE adapter (deprioritized stretch test) needs
@@ -284,6 +285,7 @@ include = [
 everos-memory = { workspace = true }
 ppt-engine = { workspace = true }
 design-engine = { workspace = true }
+raven-skill-kernel = { workspace = true }
 everos-cloud-memory = { workspace = true }
 
 [tool.uv]
@@ -434,7 +436,7 @@ target-version = "py312"
 # The distributables beside the host wheel are first-party to this repo's
 # lint: without their root here, ruff reads `raven_everos` as a third-party
 # package and wants its imports in another block than `raven`'s.
-src = [".", "plugins-dist/everos-memory", "plugins-dist/everos-cloud-memory", "plugins-dist/ppt-engine", "plugins-dist/design-engine"]
+src = [".", "plugins-dist/everos-memory", "plugins-dist/everos-cloud-memory", "plugins-dist/ppt-engine", "plugins-dist/design-engine", "plugins-dist/raven-skill-kernel"]
 extend-exclude = [
     # Byte snapshots of the retired vendored fork: the records the parity
     # guards compare against. Reformatting a record destroys its fidelity.
@@ -562,7 +564,7 @@ max-complexity = 40
 testpaths = ["tests"]
 # The evolver is a repo-level tool package, not installed with raven; the
 # tests import it from the checkout.
-pythonpath = ["."]
+pythonpath = [".", "plugins-dist/raven-skill-kernel"]
 norecursedirs = ["tests/integration", "*.egg", ".*", "build", "dist"]
 addopts = [
     "-ra",

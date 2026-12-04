@@ -1,0 +1,13 @@
+[plugin]
+id = "raven-skill-kernel"
+version = "0.1.0"
+display_name = "Raven Skill Kernel V2"
+raven = ">=0.1"
+bundled = false
+skill_engine_api_version = 1
+
+[[plugin.contributes.skill_engines]]
+id = "v2"
+entrypoint = "raven_skill_kernel.engine:build_skill_engine"
+api_version = 1
+capabilities = ["fast_plan", "shadow_parity", "startup_catalog"]

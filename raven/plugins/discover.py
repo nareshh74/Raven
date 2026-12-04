@@ -17,11 +17,12 @@ copy for a pip-installed version while iterating.
 from __future__ import annotations
 
 import logging
+import sys
 from collections.abc import Sequence
 from dataclasses import dataclass
 from enum import IntEnum
 from importlib import metadata
-from importlib.machinery import PathFinder
+from importlib.machinery import ModuleSpec, PathFinder
 from importlib.resources import as_file
 from pathlib import Path
 
@@ -31,6 +32,23 @@ logger = logging.getLogger(__name__)
 
 
 _MANIFEST_FILENAME = "raven-plugin.toml"
+
+
+def _find_package_spec(fullname: str, search_path: Sequence[str] | None) -> ModuleSpec | None:
+    """Locate a package without importing it: path entries first, then editable meta-path finders."""
+    spec = PathFinder.find_spec(fullname, search_path)
+    if spec is not None:
+        return spec
+    for finder in sys.meta_path:
+        if finder is PathFinder or not hasattr(finder, "find_spec"):
+            continue
+        try:
+            spec = finder.find_spec(fullname, search_path)
+        except Exception:  # noqa: BLE001 - a foreign finder must not break discovery
+            continue
+        if spec is not None and spec.submodule_search_locations is not None:
+            return spec
+    return None
 
 
 class ManifestOrigin(IntEnum):
@@ -176,16 +194,22 @@ class PluginDiscovery:
                 search_path = None
                 for index, _part in enumerate(package_name.split(".")):
                     fullname = ".".join(package_name.split(".")[: index + 1])
-                    spec = PathFinder.find_spec(fullname, search_path)
+                    spec = _find_package_spec(fullname, search_path)
                     if spec is None or spec.submodule_search_locations is None:
                         raise ImportError(f"cannot locate package {fullname!r} without importing it")
                     search_path = spec.submodule_search_locations
-                if spec.loader is None or not hasattr(spec.loader, "get_resource_reader"):
+                reader = (
+                    spec.loader.get_resource_reader(package_name)
+                    if spec.loader is not None and hasattr(spec.loader, "get_resource_reader")
+                    else None
+                )
+                if reader is not None:
+                    resource_root = reader.files()
+                elif spec.submodule_search_locations:
+                    # Editable finders expose the package dir but no resource reader.
+                    resource_root = Path(next(iter(spec.submodule_search_locations)))
+                else:
                     raise ImportError(f"package {package_name!r} has no resource reader")
-                reader = spec.loader.get_resource_reader(package_name)
-                if reader is None:
-                    raise ImportError(f"package {package_name!r} has no resource reader")
-                resource_root = reader.files()
                 manifest_resource = resource_root.joinpath(_MANIFEST_FILENAME)
                 with as_file(manifest_resource) as manifest_path:
                     if not manifest_path.is_file():

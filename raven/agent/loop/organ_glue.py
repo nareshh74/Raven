@@ -5,6 +5,8 @@ injection, vision routing.
 from __future__ import annotations
 
 import asyncio
+import time
+from collections.abc import Sequence
 
 from raven.agent.loop._shared import (
     _STORE_DRAIN_BUDGET_S,
@@ -301,15 +303,16 @@ class OrganGlueMixin:
             self._apply_compaction_skill_survival(
                 session_key, messages, log_id=log_id, active_full_ids=active_full_ids
             )
+        meta_ids = assembled.metadata.get("injected_skill_ids") if assembled.metadata else None
         await self._apply_turn_skill_routing(
-            session_key, current_message, messages, log_id=log_id, active_full_ids=active_full_ids
+            session_key, current_message, messages, log_id=log_id, active_full_ids=active_full_ids,
+            scent_ids=meta_ids,
         )
         # Stash the engine's injected_skill_ids so the after-turn
         # feedback dispatcher can read the source-qualified ids the
         # unified engine populates via SkillForgeRouter. If the key is absent
         # the stash stays None and _collect_injected_skill_ids falls back
         # to the SkillMeta-based path.
-        meta_ids = assembled.metadata.get("injected_skill_ids") if assembled.metadata else None
         self._last_injected_skill_ids = list(meta_ids) if meta_ids else None
         meta_degraded = assembled.metadata.get("degraded_segments") if assembled.metadata else None
         self._last_degraded_segments = list(meta_degraded) if meta_degraded else []
@@ -328,9 +331,10 @@ class OrganGlueMixin:
         *,
         log_id: str | None = None,
         active_full_ids: frozenset[str] | None = None,
+        ignore_switch: bool = False,
     ) -> Any:
         """Return the immutable per-session SkillRouter, invalidated on ``log_id`` change."""
-        if not getattr(self, "_turn_skill_router_enabled", True):
+        if not ignore_switch and not getattr(self, "_turn_skill_router_enabled", True):
             return None
         cache = getattr(self, "_session_skill_routers", None)
         if cache is None:
@@ -475,10 +479,16 @@ class OrganGlueMixin:
         *,
         log_id: str | None = None,
         active_full_ids: frozenset[str] | None = None,
+        scent_ids: Sequence[str] | None = None,
     ) -> None:
         """Route skills for the current turn and append ``<raven-skill-context>`` to the user message tail."""
         router = self._get_session_skill_router(session_key, log_id=log_id, active_full_ids=active_full_ids)
         if router is None or not current_message:
+            if router is None and current_message and self._skill_engine_mode == "shadow":
+                await self._shadow_observe(
+                    session_key, current_message, "scent", list(scent_ids or ()), 0.0,
+                    log_id=log_id, active_full_ids=active_full_ids,
+                )
             return
         from raven.agent.skills.router import render_skill_context_block
         from raven.skills.protocol import LegacySkillEngine
@@ -487,6 +497,7 @@ class OrganGlueMixin:
         resident_keys = tracker.resident_keys(session_key=session_key) if tracker is not None else ()
         resident_names = tracker.read_skills(session_key=session_key) if tracker is not None else ()
         workspace = getattr(self, "workspace", None)
+        legacy_t0 = time.perf_counter()
         try:
             plan = await asyncio.to_thread(
                 LegacySkillEngine().route_turn,
@@ -500,6 +511,11 @@ class OrganGlueMixin:
         except Exception:  # noqa: BLE001 - no passive menu beats a failed turn; scent is not a fallback
             logger.exception("skill router failed; no passive skill context this turn")
             return
+        if self._skill_engine_mode == "shadow":
+            await self._shadow_observe(
+                session_key, current_message, "router", plan, (time.perf_counter() - legacy_t0) * 1000.0,
+                log_id=log_id, active_full_ids=active_full_ids,
+            )
         if plan.empty:
             return
         block = render_skill_context_block(plan)
@@ -516,6 +532,35 @@ class OrganGlueMixin:
                     resident_in_context=True,
                     delivered_in_session=True,
                 )
+
+    async def _shadow_observe(
+        self, session_key: str, message: str, legacy_source: str, legacy_plan: Any, legacy_ms: float,
+        *, log_id: str | None, active_full_ids: frozenset[str] | None,
+    ) -> None:
+        """Skill Kernel shadow seam; legacy remains the only committed plan. Never raises."""
+        engine = getattr(self.context_engine, "skill_engine", None)
+        if engine is None:
+            return
+        try:
+            from raven.skills.shadow_hook import observe_turn, snapshot_turn
+
+            router = self._get_session_skill_router(
+                session_key, log_id=log_id, active_full_ids=active_full_ids, ignore_switch=True,
+            )
+            if router is None:
+                return
+            ctx = snapshot_turn(
+                router=router, tracker=getattr(self, "_skill_read_tracker", None), session_key=session_key,
+                message=message, workspace=getattr(self, "workspace", None),
+                tool_advisory_ids=tuple(getattr(self, "_shadow_tool_advisories", {}).pop(session_key, ())),
+            )
+            timeout_ms, log_path = self._skill_shadow_cfg
+            await observe_turn(
+                engine, ctx, legacy_plan=legacy_plan, legacy_source=legacy_source, legacy_ms=legacy_ms,
+                timeout_ms=timeout_ms, log_path=log_path,
+            )
+        except Exception:  # noqa: BLE001
+            logger.exception("skill shadow seam failed; legacy plan unaffected")
 
     def _skill_path_advisory_for_tool(
         self,
@@ -553,6 +598,10 @@ class OrganGlueMixin:
         )
         if not matches:
             return ""
+        if self._skill_engine_mode == "shadow":  # real advisories feed shadow parity
+            bucket = self.__dict__.setdefault("_shadow_tool_advisories", {}).setdefault(session_key, [])
+            bucket.extend(m.canonical_id for m in matches if m.canonical_id not in bucket)
+            del bucket[:-16]
         names = ", ".join(f"`local/{m.name}`" for m in matches)
         return (
             f"[Skill Advisory: path-scoped skill(s) relevant to touched files: {names}. "
