@@ -7,10 +7,7 @@ from __future__ import annotations
 import contextlib
 import functools
 import hashlib
-import time
 from typing import TYPE_CHECKING
-
-from raven.providers.deadline import Deadline, LLMDeadlineExceeded, llm_deadline
 
 from raven.agent import turn_clock
 from raven.agent.autopilot import AUTO_ASK_PREEMPT, CIRCUIT_BREAKER_MESSAGE
@@ -157,6 +154,7 @@ from raven.observability.purpose import purpose as _llm_purpose
 from raven.permissions.turn import set_current_tool_call_id
 from raven.providers import usage_record
 from raven.providers.base import bound_llm_detail, canonical_llm_error, llm_error_summary, parse_llm_error
+from raven.providers.deadline import Deadline, LLMDeadlineExceeded, llm_deadline
 from raven.providers.first_byte import first_byte_budget
 from raven.providers.relay import RelayFaultError
 from raven.providers.tool_calls import openai_tool_call
@@ -2627,7 +2625,9 @@ class TurnPathMixin:
                                     "tool_call_id": tool_call.id,
                                     "name": tool_call.name,
                                     "arguments": tool_call.arguments,
-                                    "blocking": self.tools.is_blocking(tool_call.name, tool_call.arguments),
+                                    "blocking": await asyncio.to_thread(
+                                        self.tools.is_blocking, tool_call.name, tool_call.arguments
+                                    ),
                                     # Tool-authored call label; None -> UI derives one.
                                     "display": _display_label(_tool, tool_call.arguments),
                                 },
@@ -2646,7 +2646,7 @@ class TurnPathMixin:
                         call_args = tool_call.arguments if isinstance(tool_call.arguments, dict) else {}
                         producing_tool = self.tools.get(tool_call.name)
                         owner_of = getattr(producing_tool, "metadata_owner", None)
-                        produced = owner_of(call_args) if owner_of is not None else None
+                        produced = await asyncio.to_thread(owner_of, call_args) if owner_of is not None else None
                         produced_name = produced.name if produced is not None else tool_call.name
                         if produced_name == "ask_user":
                             from raven.agent.subagent import watch_work as _ww
@@ -2722,7 +2722,7 @@ class TurnPathMixin:
                                 from raven.context_engine.segments import render
 
                                 watch_note += render.worker_table_note(
-                                    render.live_dispatch_tools(self.tools.get_definitions)
+                                    await asyncio.to_thread(render.live_dispatch_tools, self.tools.get_definitions)
                                 )
                             from raven.context_engine.segments import render
 
@@ -2730,7 +2730,11 @@ class TurnPathMixin:
                             # tool_call, the only route to a run_subagent_dag the fold hides,
                             # a dispatch's receipt comes back under tool_call's name.
                             called = self.tools.get(tool_call.name)
-                            reached = called.metadata_owner(tool_call.arguments or {}) if called is not None else None
+                            reached = (
+                                await asyncio.to_thread(called.metadata_owner, tool_call.arguments or {})
+                                if called is not None
+                                else None
+                            )
                             if reached is not None and reached.name in render.DISPATCH_TOOLS:
                                 channel = (session_key or "").partition(":")[0]
                                 watch_note += render.reply_rules_note(
@@ -2746,7 +2750,9 @@ class TurnPathMixin:
                                 if render.is_work_call(reached.name, reached_args):
                                     work_note_due = False
                                     watch_note += render.work_tool_note(
-                                        reached.name, reached_args, render.live_dispatch_tools(self.tools.get_definitions)
+                                        reached.name,
+                                        reached_args,
+                                        await asyncio.to_thread(render.live_dispatch_tools, self.tools.get_definitions),
                                     )
                         # The registry already unwrapped any ToolResult: `result` is
                         # the model-facing text, with the optional display string
@@ -2776,7 +2782,13 @@ class TurnPathMixin:
                             duration_ms,
                             preview.replace("\n", " ")[:200],
                         )
-                        tool_metadata = self.tools.take_metadata(tool_call.name, tool_call.arguments)
+                        called = self.tools.get(tool_call.name)
+                        metadata_owner = (
+                            await asyncio.to_thread(called.metadata_owner, tool_call.arguments or {})
+                            if called is not None
+                            else None
+                        )
+                        tool_metadata = metadata_owner.take_metadata() if metadata_owner is not None else None
                         if agent_output:
                             # Overwritten, not merged: the key is derived from the
                             # result's own provenance and the spec it ran under, and
@@ -2827,7 +2839,11 @@ class TurnPathMixin:
                         # them.
                         arguments = tool_call.arguments if isinstance(tool_call.arguments, dict) else {}
                         producing = self.tools.get(tool_call.name)
-                        owner = producing.metadata_owner(arguments) if producing is not None else None
+                        owner = (
+                            await asyncio.to_thread(producing.metadata_owner, arguments)
+                            if producing is not None
+                            else None
+                        )
                         result_name = owner.name if owner is not None else tool_call.name
                         result_blocks = _scrubbed_blocks(
                             tool_call.arguments, getattr(result, "blocks", None), agent_output=agent_output
@@ -5164,7 +5180,7 @@ class TurnPathMixin:
         if not self.sessions.append_metadata_patch(session.key, {"annotated_through": n}):
             logger.debug("episodic cursor for {} not persisted: no session file yet", session.key)
 
-    def _save_turn(
+    def _save_turn(  # noqa: C901 (cc 42: pre-existing, above the ceiling)
         self,
         session: Session,
         messages: list[dict],

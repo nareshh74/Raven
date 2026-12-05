@@ -410,7 +410,7 @@ class RavenLoopBackend:
 
         parent = _ap.current_guard()
         parent_policy = autopilot_policy or (parent.policy if parent is not None else AutopilotPolicy())
-        grant = self.resolve_mcp_grant(mcps)
+        grant = await asyncio.to_thread(self.resolve_mcp_grant, mcps)
         # The in-process half of what ``_meta`` carries over ACP. A forked
         # worker reads its charter off the wire and opens the scope in its own
         # turn; a sub-agent that runs here never crosses a process boundary, so
@@ -553,7 +553,7 @@ class RavenLoopBackend:
         # binding is the fallback it was always meant to be. Read per run
         # because this backend is cached across bindings; a pin that resolves
         # to nothing usable leaves the pair alone (see `live_pin_resolver`).
-        pinned = self._pin() if self._pin is not None else None
+        pinned = await asyncio.to_thread(self._pin) if self._pin is not None else None
         if pinned is not None:
             provider, model = pinned.provider, pinned.model
         # Build subagent tools (no message tool, no spawn tool). The gate is
@@ -602,8 +602,11 @@ class RavenLoopBackend:
         from raven.agent.tools.skill_gates import SkillEnforcementGate, SkillReadTracker
         from raven.memory_engine import LocalSkillCatalog
 
-        skill_catalog = LocalSkillCatalog(
-            self.agent_home, start_watcher=False, blocklist_reader=lambda: skill_blocklist(_LIVE_CONFIG)
+        skill_catalog = await asyncio.to_thread(
+            LocalSkillCatalog,
+            self.agent_home,
+            start_watcher=False,
+            blocklist_reader=lambda: skill_blocklist(_LIVE_CONFIG),
         )
         skill_read_tracker = SkillReadTracker()
         skill_gate = SkillEnforcementGate(
@@ -685,14 +688,14 @@ class RavenLoopBackend:
             web_search = WebSearchTool(
                 api_key=live_key(search_provider), proxy=self.web_proxy, provider=search_provider
             )
-            if web_search.ready:
+            if await asyncio.to_thread(lambda: web_search.ready):
                 tools.register(web_search)
         if self.image_search and allowed("image_search"):
             picture_vendor = image_search_vendor(self.web_search_provider, self._web_key)
             image_search = ImageSearchTool(
                 api_key=live_key(picture_vendor), proxy=self.web_proxy, provider=picture_vendor
             )
-            if image_search.api_key:
+            if await asyncio.to_thread(lambda: image_search.api_key):
                 tools.register(image_search)
         if allowed("web_fetch"):
             # Both halves are read live, as the main loop's fetch tool reads
@@ -725,22 +728,21 @@ class RavenLoopBackend:
         # fresh run's prompt carries the role's skill whitelist.
         from raven.skills.protocol import LegacySkillEngine
 
-        messages: list[dict[str, Any]] = (
-            list(history)
-            if history
-            else [
-                {
-                    "role": "system",
-                    "content": LegacySkillEngine().build_subagent_prompt(
-                        build_subagent_prompt, self.agent_home, workspace, tools.tool_names, self.skills_allow,
-                        catalog=skill_catalog,
-                    )
-                    + _autopilot_subagent_rule(),
-                }
-            ]
-        )
+        if history:
+            messages: list[dict[str, Any]] = list(history)
+        else:
+            prompt = await asyncio.to_thread(
+                LegacySkillEngine().build_subagent_prompt,
+                build_subagent_prompt,
+                self.agent_home,
+                workspace,
+                tools.tool_names,
+                self.skills_allow,
+                catalog=skill_catalog,
+            )
+            messages = [{"role": "system", "content": prompt + _autopilot_subagent_rule()}]
         iteration = 0
-        max_iterations = self._resolved_max_iterations()
+        max_iterations = await asyncio.to_thread(self._resolved_max_iterations)
         participants = charter_mod.charter_participants()
         # The question a generated function reads is the task the dispatching
         # model wrote, not the one this lane hands the loop: the charter's
@@ -761,7 +763,7 @@ class RavenLoopBackend:
                 logger.exception("generated charter participant %s raised; treating it as silence", verb)
                 return None
 
-        def participant_step(phase: str, *, response: Any = None) -> StepView:
+        async def participant_step(phase: str, *, response: Any = None) -> StepView:
             return StepView(
                 session_key=session_key or task_id,
                 iteration=iteration,
@@ -774,12 +776,12 @@ class RavenLoopBackend:
                 mode=None,
                 mode_overlay=None,
                 phase=phase,
-                tools=tuple(tools.get_definitions()),
+                tools=tuple(await asyncio.to_thread(tools.get_definitions)),
                 max_iterations=max_iterations,
             )
 
         if participants:
-            intake = await participant_answer("intake", task, participant_step("user_inbound"))
+            intake = await participant_answer("intake", task, await participant_step("user_inbound"))
             if isinstance(intake, Mapping):
                 if intake.get("reply") is not None:
                     return str(intake["reply"])
@@ -828,17 +830,18 @@ class RavenLoopBackend:
                 break
             iteration += 1
             if participants:
-                advice = await participant_answer("advise", participant_step("iteration"))
+                advice = await participant_answer("advise", await participant_step("iteration"))
                 if isinstance(advice, str) and advice:
                     _append_participant_note(messages, advice)
             reply_streamed = False
+            tool_defs = await asyncio.to_thread(tools.get_definitions)
             deadline = (time.monotonic() + self.llm_deadline_seconds
                         if self.llm_deadline_seconds is not None else None)
             async with llm_deadline(deadline):
                 if on_delta is None:
                     response = await provider.chat_with_retry(
                         messages=messages,
-                        tools=tools.get_definitions(),
+                        tools=tool_defs,
                         model=model,
                     )
                     if response.finish_reason == "error" and not response.has_tool_calls:
@@ -872,7 +875,7 @@ class RavenLoopBackend:
                     response = await stream_llm_call(
                         provider,
                         messages=messages,
-                        tools=tools.get_definitions(),
+                        tools=tool_defs,
                         model=model,
                         on_token_delta=on_delta,
                         retry_delays=self.retry_delays,
@@ -919,7 +922,7 @@ class RavenLoopBackend:
                         )
                         response = await provider.chat_with_retry(
                             messages=messages,
-                            tools=tools.get_definitions(),
+                            tools=await asyncio.to_thread(tools.get_definitions),
                             model=model,
                         )
                         reply_streamed = False
@@ -1102,7 +1105,7 @@ class RavenLoopBackend:
                                 raise SubagentActionAbortedError
                             break
                 if participants:
-                    advice = await participant_answer("advise", participant_step("after_iteration", response=response))
+                    advice = await participant_answer("advise", await participant_step("after_iteration", response=response))
                     if isinstance(advice, str) and advice:
                         _append_participant_note(messages, advice)
             else:
@@ -1186,7 +1189,7 @@ class RavenLoopBackend:
         if cut_at_ceiling:
             activity.note_output_limit()
         if final_result is None and participants:
-            salvaged = await participant_answer("salvage", participant_step("answerless"))
+            salvaged = await participant_answer("salvage", await participant_step("answerless"))
             final_result = salvaged if isinstance(salvaged, str) and salvaged else None
         if final_result is None:
             # Nothing to hand back. Raised rather than returned, so the node

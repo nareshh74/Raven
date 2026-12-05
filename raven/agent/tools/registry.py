@@ -1533,17 +1533,17 @@ class ToolRegistry:
         # longer registered. The freeze admits on an unset scope (a registry
         # that never enters one, an internally-initiated call), so unlike the
         # channel gate it refuses nothing it should not.
+        withheld = await asyncio.to_thread(self.withheld_names)
         tool = self._visible(name)
         # A registered tool answers data questions from its admitted spec; a
         # session overlay tool never passed the door and answers live.
         spec = self._specs.get(name) if tool is not None and self._tools.get(name) is tool else None
-        withheld = self.withheld_names()
         if not tool or name in withheld or not self._visible_to_this_turn(name):
             # A name in the session's frozen array that is withheld is
             # advertised: the model can see its schema, so answer with the
             # reason and the fact that it returns, not with "not found".
             if tool is not None and name in withheld:
-                refusal = self.unavailable_refusal(name)
+                refusal = await asyncio.to_thread(self.unavailable_refusal, name)
                 if refusal is not None:
                     return refusal
             # No catalog listing on the end of it. Unfolded, every schema is
@@ -1646,10 +1646,10 @@ class ToolRegistry:
             ceiling = (spec or tool).timeout_seconds or self.DEFAULT_TOOL_TIMEOUT_S
             timeout_for = getattr(tool, "timeout_for", None)
             if timeout_for is not None:
-                ceiling = timeout_for(params) or ceiling
+                ceiling = await asyncio.to_thread(timeout_for, params) or ceiling
             # The body sees the gate that admitted it, so an action it finds
             # while it runs is asked about the same way (raven.permissions.runtime).
-            if tool.blocking_for(params):
+            if await asyncio.to_thread(tool.blocking_for, params):
                 # Intentionally waits on a human — must not be timer-killed.
                 with self._tool_body():
                     result = await tool.execute(**params)
@@ -1684,7 +1684,8 @@ class ToolRegistry:
             # declaration is read off the tool it forwarded to.
             declared = getattr(spec or tool, "agent_output", False)
             if not declared:
-                declared = bool(getattr(tool.metadata_owner(params), "agent_output", False))
+                owner = await asyncio.to_thread(tool.metadata_owner, params)
+                declared = bool(getattr(owner, "agent_output", False))
             agent_output = declared and bool(getattr(result, "agent_output", False))
             if isinstance(result, (ToolResult, ToolOutput)):
                 model_text = result.model_text if isinstance(result, ToolResult) else str(result)
