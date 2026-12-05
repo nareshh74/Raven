@@ -943,13 +943,37 @@ def _ensure_rebuild_view(conn: sqlite3.Connection) -> None:
     )
 
 
-def _rebuild_daily_aggregates(conn: sqlite3.Connection, days: set[str]) -> None:
+def _stored_raven_days(conn: sqlite3.Connection) -> set[str]:
+    """Every date persisted Raven rows touch, even when their raw telemetry is gone."""
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(session_log)")}
+    pick = [c for c in ("date", "daily_usage_json", "daily_metrics_json", "parent_daily_usage_json") if c in cols]
+    if not pick:
+        return set()
+    out: set[str] = set()
+    for row in conn.execute(f"SELECT {', '.join(pick)} FROM session_log WHERE jsonl_path LIKE 'raven:%'"):
+        for c, v in zip(pick, row):
+            if c == "date":
+                if v:
+                    out.add(str(v))
+                continue
+            try:
+                d = json.loads(v) if v else {}
+            except ValueError:
+                d = {}
+            if isinstance(d, dict):
+                out.update(str(k) for k in d)
+    return out
+
+
+def _rebuild_daily_aggregates(conn: sqlite3.Connection, days: set[str]) -> bool:
     """Recompute daily_stats/model_daily/skill_daily/subagent_daily for ``days``
     from the session_activity-equivalent projection, so non-Raven rows keep their
     per-day metrics and multi-day sessions split per calendar day."""
     tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-    if not days or "daily_stats" not in tables:
-        return
+    if "daily_stats" not in tables:
+        return False
+    if not days:
+        return True
     _ensure_rebuild_view(conn)
 
     def _load(raw: Any) -> dict:
@@ -1011,6 +1035,7 @@ def _rebuild_daily_aggregates(conn: sqlite3.Connection, days: set[str]) -> None:
                 )
     finally:
         conn.execute("DROP VIEW IF EXISTS temp.ro_activity")
+    return True
 
 
 def _payload_days(payload: dict[str, Any]) -> set[str]:
@@ -1223,8 +1248,10 @@ def sync_raven_to_trends(
                         "UPDATE pending_savings_events SET synced_to_trends = 1 WHERE id = ?",
                         [(i,) for i in synced_ids],
                     )
-                _rebuild_daily_aggregates(tconn, touched_days)
-                if days is None:  # a date-filtered sync has not repaired every session
+                if stale_aggregates and days is None:
+                    touched_days.update(_stored_raven_days(tconn))
+                rebuilt = _rebuild_daily_aggregates(tconn, touched_days)
+                if days is None and rebuilt:  # a date-filtered sync has not repaired every session
                     lconn.execute(
                         "INSERT INTO sync_state (key, value) VALUES ('aggregate_version', ?) "
                         "ON CONFLICT(key) DO UPDATE SET value=excluded.value",

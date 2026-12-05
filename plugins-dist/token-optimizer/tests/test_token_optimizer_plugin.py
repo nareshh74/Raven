@@ -1467,3 +1467,37 @@ def test_days_filtered_sync_does_not_persist_global_repair_marker(tmp_path: Path
     models = {r[0] for r in c.execute("SELECT model FROM model_daily WHERE date='2026-11-20'")}
     assert "claude-sonnet-4-6" not in models
     c.close()
+
+
+def _clear_marker(tmp_path: Path) -> None:
+    led = sqlite3.connect(str(tmp_path / "ledger.sqlite3"))
+    led.execute("DELETE FROM sync_state")
+    led.commit()
+    led.close()
+
+
+def test_full_sync_repairs_stored_raven_rows_without_raw_telemetry(tmp_path: Path) -> None:
+    trends = _seed_prefix_session(tmp_path, "2026-12-01", "")
+    for f in (tmp_path / "tel").glob("usage-*.jsonl"):
+        f.unlink()  # raw telemetry gone
+    c = sqlite3.connect(str(trends))
+    c.execute("DELETE FROM model_daily")
+    c.execute("INSERT INTO model_daily VALUES ('2026-12-01','stale-model',1)")
+    c.commit()
+    c.close()
+    _clear_marker(tmp_path)
+    _sync(tmp_path)
+    c = sqlite3.connect(str(trends))
+    assert not c.execute("SELECT 1 FROM model_daily WHERE model='stale-model'").fetchone()
+    c.close()
+    led = sqlite3.connect(str(tmp_path / "ledger.sqlite3"))
+    assert led.execute("SELECT 1 FROM sync_state WHERE key='aggregate_version'").fetchone()
+    led.close()
+
+
+def test_marker_not_written_when_daily_stats_missing(tmp_path: Path) -> None:
+    _write_usage(tmp_path / "tel", "2026-12-02", _usage_row("tui:a", "2026-12-02T10:00:00Z", 10))
+    _sync(tmp_path)  # no aggregate tables in the minimal schema
+    led = sqlite3.connect(str(tmp_path / "ledger.sqlite3"))
+    assert led.execute("SELECT 1 FROM sync_state WHERE key='aggregate_version'").fetchone() is None
+    led.close()
