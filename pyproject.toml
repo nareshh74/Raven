@@ -196,6 +196,7 @@ dev = [
     "ppt-engine",
     "design-engine",
     "raven-skill-kernel",
+    "raven-token-optimizer",
 ]
 eval = [
     # benchmarks/proactivity_eval PROBE adapter (deprioritized stretch test) needs
@@ -286,6 +287,7 @@ everos-memory = { workspace = true }
 ppt-engine = { workspace = true }
 design-engine = { workspace = true }
 raven-skill-kernel = { workspace = true }
+raven-token-optimizer = { workspace = true }
 everos-cloud-memory = { workspace = true }
 
 [tool.uv]
@@ -436,7 +438,7 @@ target-version = "py312"
 # The distributables beside the host wheel are first-party to this repo's
 # lint: without their root here, ruff reads `raven_everos` as a third-party
 # package and wants its imports in another block than `raven`'s.
-src = [".", "plugins-dist/everos-memory", "plugins-dist/everos-cloud-memory", "plugins-dist/ppt-engine", "plugins-dist/design-engine", "plugins-dist/raven-skill-kernel"]
+src = [".", "plugins-dist/everos-memory", "plugins-dist/everos-cloud-memory", "plugins-dist/ppt-engine", "plugins-dist/design-engine", "plugins-dist/raven-skill-kernel", "plugins-dist/token-optimizer"]
 extend-exclude = [
     # Byte snapshots of the retired vendored fork: the records the parity
     # guards compare against. Reformatting a record destroys its fidelity.
@@ -470,6 +472,7 @@ max-complexity = 40
 # unused variables, deferred imports, ambiguous names — idiomatic in tests, not
 # product code. (Auto-fixable churn E702/F401/I001 is left for the reformat branch.)
 "tests/**" = ["E402", "E741", "F811", "F841", "N802", "N805", "N806", "N817", "N818", "S101", "S105", "S106", "S107", "S607"]
+"plugins-dist/*/tests/**" = ["E402", "E741", "F811", "F841", "N802", "N805", "N806", "N817", "N818", "S101", "S105", "S106", "S107", "S607"]
 
 # A port kept recognisable against its original (Infinity's `rag_tokenizer`).
 # The names are upstream's -- `preTks`, `_strQ2B`, and single capitals for the
@@ -561,7 +564,7 @@ max-complexity = 40
 "benchmarks/proactivity_eval/runners/synthesizers/keyword.py" = ["E741"]
 
 [tool.pytest.ini_options]
-testpaths = ["tests"]
+testpaths = ["tests", "plugins-dist/token-optimizer/tests"]
 # The evolver is a repo-level tool package, not installed with raven; the
 # tests import it from the checkout.
 pythonpath = [".", "plugins-dist/raven-skill-kernel"]

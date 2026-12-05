@@ -875,10 +875,13 @@ function Install-Raven([string]$UvPath, [string]$NodePath) {
         # `engine` block in each agents/<product>/subagent.json and disables the
         # row when that package is not importable where raven runs. Without
         # these two the products are listed and cannot be dispatched to.
-        $enginePlugins = @(
-            "--with-editable", (Join-Path $scriptDir "plugins-dist\design-engine"),
-            "--with-editable", (Join-Path $scriptDir "plugins-dist\ppt-engine")
-        )
+    $enginePlugins = @(
+        "--with-editable", (Join-Path $scriptDir "plugins-dist\design-engine"),
+        "--with-editable", (Join-Path $scriptDir "plugins-dist\ppt-engine")
+    )
+    # Pure-python and engine-independent: it stays installed when the native
+    # engines fail to build.
+    $tokenPlugin = @("--with-editable", (Join-Path $scriptDir "plugins-dist\token-optimizer"))
         # Install all channel adapters by default; fall back to base raven if
         # the umbrella extra fails to build on this platform, so one broken
         # channel SDK cannot block the whole install. Four rungs, dropping one
@@ -886,14 +889,14 @@ function Install-Raven([string]$UvPath, [string]$NodePath) {
         # plotting) a platform can refuse on its own, so they fall before the
         # memory plugins rather than taking them down too.
         try {
-            & $UvPath tool install --force -c "$constraints" @memoryPlugin @enginePlugins -e "$scriptDir[channels]"
+            & $UvPath tool install --force -c "$constraints" @memoryPlugin @tokenPlugin @enginePlugins -e "$scriptDir[channels]"
             if ($LASTEXITCODE -ne 0) { throw "channel extras install failed" }
         } catch {
             Write-Warn "Channel dependencies failed to install; retrying with base raven. Some channels stay unavailable (see: raven channels list)."
-            & $UvPath tool install --force -c "$constraints" @memoryPlugin @enginePlugins -e "$scriptDir"
+            & $UvPath tool install --force -c "$constraints" @memoryPlugin @tokenPlugin @enginePlugins -e "$scriptDir"
             if ($LASTEXITCODE -ne 0) {
                 Write-Warn "A product engine failed to build; Raven-Design and Raven-PPT stay disabled (raven doctor explains)."
-                & $UvPath tool install --force -c "$constraints" @memoryPlugin -e "$scriptDir"
+                & $UvPath tool install --force -c "$constraints" @memoryPlugin @tokenPlugin -e "$scriptDir"
                 if ($LASTEXITCODE -ne 0) {
                     Write-Warn "The EverOS memory plugins failed to install; long-term memory stays off (raven doctor explains)."
                     & $UvPath tool install --force -c "$constraints" -e "$scriptDir"

@@ -1,7 +1,7 @@
 [project]
 name = "raven-token-optimizer"
-version = "0.1.0"
-description = "Token Optimizer native tool plugin for Raven"
+version = "0.2.0"
+description = "Token Optimizer native integration plugin for Raven (tool, ToolGate, AgentHook, trends.db sync)"
 requires-python = ">=3.12"
 dependencies = ["raven"]
 

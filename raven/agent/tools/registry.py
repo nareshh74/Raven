@@ -384,6 +384,11 @@ class ToolRegistry:
             sorted(tool_gates, key=lambda g: (str(getattr(g, "name", "")), str(getattr(g, "contributed_by", ""))))
         )
         self._builtin_gates: tuple[Any, ...] = tuple(builtin_gates)
+        # A gate may ask for authoritative MCP origins (resolved lazily per call).
+        for gate in self._tool_gates:
+            bind = getattr(gate, "bind_registry", None)
+            if callable(bind):
+                bind(self)
         self._skill_path_advisory_provider: Callable[[str, Mapping[str, Any], str], str] | None = None
         # The strictest permission mode a gate declares it applies, which a
         # run-time ask inside a tool body is held to (raven.permissions.runtime).
@@ -746,8 +751,20 @@ class ToolRegistry:
         self._origins.pop(name, None)
 
     def origin_of(self, name: str) -> "MCPToolRef | None":
-        """Where this registered tool came from, or None if it has no origin."""
+        """Where the tool dispatch would run under this name came from, or None.
+
+        Origins are process-wide. A session-overlay tool that shadows the name
+        is a different tool, so it has no origin rather than the global one's.
+        """
+        visible = self._visible(name)
+        if visible is not None and visible is not self._tools.get(name):
+            return None
         return self._origins.get(name)
+
+    def is_session_overlay(self, name: str) -> bool:
+        """True when dispatch would run a session-overlay tool instead of the process-wide one."""
+        visible = self._visible(name)
+        return visible is not None and visible is not self._tools.get(name)
 
     def spec_of(self, name: str) -> ToolSpec | None:
         """The admitted shape of a registered tool, or None for a name the door

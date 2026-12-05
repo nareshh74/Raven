@@ -123,8 +123,9 @@ also upgrades, and ends on the running page.
 - Version: `__VERSION__` <!-- TODO: link the version bump PR -->
 - Tag: `__TAG__`
 - Release type: <!-- TODO: patch / minor / major -->
-- Assets: the `raven` wheel and source distribution, four plugin wheels
-  (`everos_memory`, `everos_cloud_memory`, `design_engine`, `ppt_engine`), the
+- Assets: the `raven` wheel and source distribution, five plugin wheels
+  (`everos_memory`, `everos_cloud_memory`, `design_engine`, `ppt_engine`,
+  `raven_token_optimizer`), the
   locked constraints file `raven-constraints.txt`, and the plugin list
   `raven-plugins.txt`, which installs every plugin wheel the release carries
 

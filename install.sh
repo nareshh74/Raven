@@ -744,6 +744,8 @@ install_raven() {
     # remedy stated nowhere the installer ran.
     design_dir="$script_dir/plugins-dist/design-engine"
     ppt_dir="$script_dir/plugins-dist/ppt-engine"
+    # Pure-python and engine-independent: kept when the native engines fail.
+    token_dir="$script_dir/plugins-dist/token-optimizer"
     # tool_install <target> [<plugin dir>...]. The directories ride in the
     # positional parameters rather than in one string: sh has no arrays, and a
     # checkout path holding a space must stay one argv entry -- encoding the
@@ -765,11 +767,11 @@ install_raven() {
     # Four rungs, dropping one capability each: the engines carry native
     # builds (PDF, raster, plotting) that a platform can refuse on its own, so
     # they fall before the memory plugins rather than taking them down too.
-    if ! tool_install "$script_dir[channels]" "$memory_dir" "$cloud_dir" "$design_dir" "$ppt_dir"; then
+    if ! tool_install "$script_dir[channels]" "$memory_dir" "$cloud_dir" "$token_dir" "$design_dir" "$ppt_dir"; then
       warn "Channel dependencies failed to install; retrying with base raven. Some channels stay unavailable (see: raven channels list)."
-      if ! tool_install "$script_dir" "$memory_dir" "$cloud_dir" "$design_dir" "$ppt_dir"; then
+      if ! tool_install "$script_dir" "$memory_dir" "$cloud_dir" "$token_dir" "$design_dir" "$ppt_dir"; then
         warn "A product engine failed to build; Raven-Design and Raven-PPT stay disabled (raven doctor explains)."
-        if ! tool_install "$script_dir" "$memory_dir" "$cloud_dir"; then
+        if ! tool_install "$script_dir" "$memory_dir" "$cloud_dir" "$token_dir"; then
           warn "The EverOS memory plugins failed to install; long-term memory stays off (raven doctor explains)."
           tool_install "$script_dir"
         fi

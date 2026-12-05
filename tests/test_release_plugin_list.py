@@ -15,7 +15,7 @@ from pathlib import Path
 
 from raven.config.raven import MEMORY_BACKEND_DISTRIBUTIONS
 from raven.updates import upgrade
-from scripts.publish_beta import PLUGIN_DISTRIBUTIONS, PLUGIN_LIST_NAME
+from scripts.publish_beta import PLUGIN_DISTRIBUTIONS, PLUGIN_LIST_NAME, plugin_wheel_stem
 
 ROOT = Path(__file__).resolve().parents[1]
 RELEASE_YML = (ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
@@ -37,7 +37,8 @@ def _step(text: str, name: str) -> str:
 def test_the_release_workflow_lists_exactly_the_beta_publisher_distributions() -> None:
     step = _step(RELEASE_YML, "Write the plugin list")
     listed = re.findall(r"dist/([a-z_]+)-\*\.whl", step)
-    assert listed == [name.replace("-", "_") for name in PLUGIN_DISTRIBUTIONS]
+    assert listed == [plugin_wheel_stem(ROOT, name) for name in PLUGIN_DISTRIBUTIONS]
+    assert "raven_token_optimizer" in listed
     assert f"-eq {len(PLUGIN_DISTRIBUTIONS)}" in step, "the line count guards a glob that matched nothing"
     for name in PLUGIN_DISTRIBUTIONS:
         assert f"uv build --wheel plugins-dist/{name} -o dist" in RELEASE_YML
@@ -85,7 +86,7 @@ def test_the_release_notes_template_matches_the_roster_it_describes() -> None:
     cloud one, which stopped being true the moment that wheel joined the list."""
     template = (ROOT / ".github" / "release-notes-template.md").read_text(encoding="utf-8")
     for name in PLUGIN_DISTRIBUTIONS:
-        assert f"`{name.replace('-', '_')}`" in template, name
+        assert f"`{plugin_wheel_stem(ROOT, name)}`" in template, name
     assert "installs every plugin wheel the release carries" in template
 
 
@@ -138,7 +139,7 @@ def test_the_release_installs_itself_before_it_is_published() -> None:
     step = _step(RELEASE_YML, "Install the release from dist with install.sh")
     assert "sh -c 'cat install.sh | sh'" in step
     assert 'RAVEN_NO_LAUNCH: "1"' in step
-    assert "import raven_everos, raven_everos_cloud, raven_design, raven_ppt" in step
+    assert "import raven_everos, raven_everos_cloud, raven_design, raven_ppt, raven_token_optimizer" in step
     assert "web --help" in step
     assert RELEASE_YML.index("Install the release from dist") < RELEASE_YML.index("Create draft GitHub Release")
 
@@ -151,3 +152,10 @@ def test_the_helper_keeps_the_distributions_the_release_actually_ships() -> None
     assert match is not None
     assert tuple(re.findall(r'"([a-z-]+)"', match.group(1))) == MEMORY_DISTRIBUTIONS
     assert upgrade._UPGRADE_HELPER_SOURCE.count(f"/{PLUGIN_LIST_NAME}") == 1
+
+
+def test_beta_wheel_lookup_uses_the_distribution_name(tmp_path) -> None:
+    stems = [plugin_wheel_stem(ROOT, n) for n in PLUGIN_DISTRIBUTIONS]
+    assert "raven_token_optimizer" in stems
+    toml = (ROOT / "plugins-dist" / "token-optimizer" / "pyproject.toml").read_text(encoding="utf-8")
+    assert 'name = "raven-token-optimizer"' in toml
