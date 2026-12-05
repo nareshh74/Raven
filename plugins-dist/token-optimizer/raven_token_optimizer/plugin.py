@@ -157,9 +157,7 @@ def _normalize_runtime(runtime: str | None, default_runtime: str | None = None) 
     if not raw or raw == "auto":
         return None
     if raw not in SUPPORTED_RUNTIMES:
-        raise ValueError(
-            f"Unsupported runtime {raw!r}; choose one of: {', '.join(sorted(SUPPORTED_RUNTIMES))}"
-        )
+        raise ValueError(f"Unsupported runtime {raw!r}; choose one of: {', '.join(sorted(SUPPORTED_RUNTIMES))}")
     return raw
 
 
@@ -177,9 +175,7 @@ def build_measure_command(
     """Construct measure.py CLI argv list."""
     act = (action or "report").strip().lower()
     if act not in MEASURE_CLI_ACTIONS:
-        raise ValueError(
-            f"Unsupported action {act!r}; choose one of: {', '.join(MEASURE_CLI_ACTIONS)}"
-        )
+        raise ValueError(f"Unsupported action {act!r}; choose one of: {', '.join(MEASURE_CLI_ACTIONS)}")
 
     subcommand = "quick" if act == "scan" else act
     if subcommand == "doctor" and runtime == "hermes":

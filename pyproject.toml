@@ -472,6 +472,7 @@ max-complexity = 40
 # unused variables, deferred imports, ambiguous names — idiomatic in tests, not
 # product code. (Auto-fixable churn E702/F401/I001 is left for the reformat branch.)
 "tests/**" = ["E402", "E741", "F811", "F841", "N802", "N805", "N806", "N817", "N818", "S101", "S105", "S106", "S107", "S607"]
+"plugins-dist/*/tests/**" = ["E402", "E741", "F811", "F841", "N802", "N805", "N806", "N817", "N818", "S101", "S105", "S106", "S107", "S607"]
 
 # A port kept recognisable against its original (Infinity's `rag_tokenizer`).
 # The names are upstream's -- `preTks`, `_strQ2B`, and single capitals for the

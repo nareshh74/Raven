@@ -103,9 +103,7 @@ def test_manifest_parses_and_activates_all_contributions(tmp_path: Path) -> None
 # ---------------------------------------------------------------------------
 
 
-def test_resolve_measure_script_picks_highest_semver_cache(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_resolve_measure_script_picks_highest_semver_cache(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     cache_root = tmp_path / "cache" / "token-optimizer"
     for ver in ("5.9.1", "5.13.75", "5.13.9", "5.2.0"):
         p = cache_root / ver / "skills" / "token-optimizer" / "scripts" / "measure.py"
@@ -119,9 +117,7 @@ def test_resolve_measure_script_picks_highest_semver_cache(
     assert "5.13.75" in str(resolved)
 
 
-def test_resolve_measure_script_precedence(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_resolve_measure_script_precedence(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     configured = tmp_path / "configured_measure.py"
     env_script = tmp_path / "env_measure.py"
     fallback = tmp_path / "fallback_measure.py"
@@ -374,9 +370,7 @@ async def test_tool_gate_read_dedup_ranged_passthrough_and_edit_invalidation(tmp
     tracker.flush_savings()
     # Verify realized savings event was logged idempotently in trends.db
     conn = sqlite3.connect(str(trends_db))
-    rows = conn.execute(
-        "SELECT event_type, tokens_saved, backfill_key FROM savings_events"
-    ).fetchall()
+    rows = conn.execute("SELECT event_type, tokens_saved, backfill_key FROM savings_events").fetchall()
     conn.close()
     assert len(rows) >= 1
     assert rows[0][0] == "read_cache_dedup"
@@ -654,8 +648,7 @@ async def test_hook_lifecycle_compaction_and_trends_session_activity_view(tmp_pa
 async def test_execute_runs_stub_measure_script(tmp_path: Path) -> None:
     fake_script = tmp_path / "measure.py"
     fake_script.write_text(
-        "import json, os, sys\n"
-        "print(json.dumps({'argv': sys.argv[1:], 'cwd': os.getcwd()}))\n",
+        "import json, os, sys\nprint(json.dumps({'argv': sys.argv[1:], 'cwd': os.getcwd()}))\n",
         encoding="utf-8",
     )
     proj_dir = tmp_path / "proj"
@@ -873,7 +866,9 @@ def test_savings_queued_not_written_until_flush(tmp_path: Path) -> None:
 def test_days_window_keeps_lifetime_totals_and_stale_guard(tmp_path: Path) -> None:
     tel = tmp_path / "tel"
     _write_usage(tel, "2026-12-01", _usage_row("tui:a", "2026-12-01T10:00:00Z"))
-    _write_usage(tel, "2026-12-02", _usage_row("tui:a", "2026-12-02T10:00:00Z"), _usage_row("tui:b", "2026-12-02T11:00:00Z"))
+    _write_usage(
+        tel, "2026-12-02", _usage_row("tui:a", "2026-12-02T10:00:00Z"), _usage_row("tui:b", "2026-12-02T11:00:00Z")
+    )
     _sync(tmp_path)
     _sync(tmp_path, days=1)  # window only contains day 2, session a spans both days
     conn = sqlite3.connect(str(tmp_path / "trends.db"))
@@ -893,8 +888,10 @@ def test_topic_redacted_by_default_and_opt_in(tmp_path: Path) -> None:
     sdir = tmp_path / "sess" / "tui"
     sdir.mkdir(parents=True)
     (sdir / "t.jsonl").write_text(
-        json.dumps({"_type": "metadata", "key": "tui:t", "metadata": {}}) + "\n"
-        + json.dumps({"role": "user", "content": "my secret password is hunter2"}) + "\n",
+        json.dumps({"_type": "metadata", "key": "tui:t", "metadata": {}})
+        + "\n"
+        + json.dumps({"role": "user", "content": "my secret password is hunter2"})
+        + "\n",
         encoding="utf-8",
     )
     _sync(tmp_path)
@@ -910,10 +907,22 @@ def test_topic_redacted_by_default_and_opt_in(tmp_path: Path) -> None:
 def test_savings_replayed_into_fresh_trends_db(tmp_path: Path) -> None:
     ledger = tmp_path / "ledger.sqlite3"
     t1 = tmp_path / "t1.db"
-    sync_raven_to_trends(telemetry_dir=tmp_path / "x", sessions_dir=tmp_path / "y", trends_db_path=t1, ledger_db_path=ledger)
-    record_savings_event(backfill_key="k1", event_type="read_cache_dedup", tokens_saved=50, session_id="s", detail="d", ledger_db_path=ledger, trends_db_path=t1)
+    sync_raven_to_trends(
+        telemetry_dir=tmp_path / "x", sessions_dir=tmp_path / "y", trends_db_path=t1, ledger_db_path=ledger
+    )
+    record_savings_event(
+        backfill_key="k1",
+        event_type="read_cache_dedup",
+        tokens_saved=50,
+        session_id="s",
+        detail="d",
+        ledger_db_path=ledger,
+        trends_db_path=t1,
+    )
     t2 = tmp_path / "t2.db"  # brand-new target
-    res = sync_raven_to_trends(telemetry_dir=tmp_path / "x", sessions_dir=tmp_path / "y", trends_db_path=t2, ledger_db_path=ledger)
+    res = sync_raven_to_trends(
+        telemetry_dir=tmp_path / "x", sessions_dir=tmp_path / "y", trends_db_path=t2, ledger_db_path=ledger
+    )
     assert res["savings_events_synced"] == 1
     conn = sqlite3.connect(str(t2))
     assert conn.execute("SELECT COUNT(*) FROM savings_events WHERE backfill_key='raven:k1'").fetchone()[0] == 1
@@ -924,7 +933,16 @@ def test_make_tool_registers_without_measure_script(tmp_path: Path, monkeypatch:
     monkeypatch.setattr("raven_token_optimizer.plugin.DEFAULT_MEASURE_CANDIDATES", ())
     monkeypatch.setattr("raven_token_optimizer.plugin.DEFAULT_CLAUDE_CACHE_ROOT", tmp_path / "none")
     monkeypatch.delenv("TOKEN_OPTIMIZER_MEASURE_SCRIPT", raising=False)
-    tool = make_tool(SimpleNamespace(config={"telemetry_dir": str(tmp_path / "tel"), "sessions_dir": str(tmp_path / "s"), "trends_db_path": str(tmp_path / "t.db"), "ledger_db_path": str(tmp_path / "l.db")}))
+    tool = make_tool(
+        SimpleNamespace(
+            config={
+                "telemetry_dir": str(tmp_path / "tel"),
+                "sessions_dir": str(tmp_path / "s"),
+                "trends_db_path": str(tmp_path / "t.db"),
+                "ledger_db_path": str(tmp_path / "l.db"),
+            }
+        )
+    )
     assert isinstance(tool, TokenOptimizerTool)
     import asyncio
 
@@ -952,12 +970,15 @@ def test_daily_aggregates_rebuilt_after_sync(tmp_path: Path) -> None:
     conn = sqlite3.connect(str(trends))
     row = conn.execute("SELECT session_count, total_input FROM daily_stats WHERE date='2026-12-02'").fetchone()
     assert row == (1, 500)
-    assert conn.execute("SELECT total_tokens FROM model_daily WHERE date='2026-12-02' AND model='m1'").fetchone()[0] == 510
+    assert (
+        conn.execute("SELECT total_tokens FROM model_daily WHERE date='2026-12-02' AND model='m1'").fetchone()[0] == 510
+    )
     conn.close()
     _sync(tmp_path)  # idempotent
     conn = sqlite3.connect(str(trends))
     assert conn.execute("SELECT COUNT(*) FROM daily_stats").fetchone()[0] == 1
     conn.close()
+
 
 # ---------------------------------------------------------------------------
 # Second review round
@@ -996,7 +1017,9 @@ def test_days_is_calendar_window(tmp_path: Path) -> None:
 
 def test_stale_snapshot_does_not_touch_ledger(tmp_path: Path) -> None:
     tel = tmp_path / "tel"
-    _write_usage(tel, "2026-12-02", _usage_row("tui:a", "2026-12-02T10:00:00Z"), _usage_row("tui:a", "2026-12-02T11:00:00Z"))
+    _write_usage(
+        tel, "2026-12-02", _usage_row("tui:a", "2026-12-02T10:00:00Z"), _usage_row("tui:a", "2026-12-02T11:00:00Z")
+    )
     _sync(tmp_path)
     _write_usage(tel, "2026-12-02", _usage_row("tui:a", "2026-12-02T10:00:00Z"))
     _sync(tmp_path)
@@ -1010,8 +1033,10 @@ def test_disabling_include_topic_clears_topic(tmp_path: Path) -> None:
     sdir = tmp_path / "sess" / "tui"
     sdir.mkdir(parents=True)
     (sdir / "t.jsonl").write_text(
-        json.dumps({"_type": "metadata", "key": "tui:t", "metadata": {}}) + "\n"
-        + json.dumps({"role": "user", "content": "secret topic"}) + "\n",
+        json.dumps({"_type": "metadata", "key": "tui:t", "metadata": {}})
+        + "\n"
+        + json.dumps({"role": "user", "content": "secret topic"})
+        + "\n",
         encoding="utf-8",
     )
     _sync(tmp_path, include_topic=True)
@@ -1031,7 +1056,9 @@ def test_observe_read_does_no_hashing_on_loop(tmp_path: Path, monkeypatch: pytes
     f.write_text("x = 1\n" * 500, encoding="utf-8")
     tracker = SessionOptimizationTracker(min_dedup_bytes=10, ledger_db_path=tmp_path / "l.db")
     monkeypatch.setattr(g, "_file_fingerprint", lambda *_: (_ for _ in ()).throw(AssertionError("hashed")))
-    monkeypatch.setattr(g, "_build_structure_summary", lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("parsed")))
+    monkeypatch.setattr(
+        g, "_build_structure_summary", lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("parsed"))
+    )
     tracker.observe_tool_call("read_file", {"path": str(f)}, session_key="s", session_workdir=tmp_path)
     monkeypatch.undo()
     out = tracker.check_read_file({"path": str(f)}, session_key="s", session_workdir=tmp_path)
@@ -1062,9 +1089,19 @@ def test_replay_creates_unique_index_on_legacy_schema(tmp_path: Path) -> None:
     c.commit()
     c.close()
     ledger = tmp_path / "l.db"
-    record_savings_event(backfill_key="k", event_type="e", tokens_saved=9, session_id="s", detail="d", ledger_db_path=ledger, trends_db_path=t)
+    record_savings_event(
+        backfill_key="k",
+        event_type="e",
+        tokens_saved=9,
+        session_id="s",
+        detail="d",
+        ledger_db_path=ledger,
+        trends_db_path=t,
+    )
     for _ in range(2):
-        sync_raven_to_trends(telemetry_dir=tmp_path / "x", sessions_dir=tmp_path / "y", trends_db_path=t, ledger_db_path=ledger)
+        sync_raven_to_trends(
+            telemetry_dir=tmp_path / "x", sessions_dir=tmp_path / "y", trends_db_path=t, ledger_db_path=ledger
+        )
     c = sqlite3.connect(str(t))
     assert c.execute("SELECT COUNT(*) FROM savings_events").fetchone()[0] == 1
     c.close()
@@ -1110,7 +1147,9 @@ def test_local_date_days_cutoff(tmp_path: Path) -> None:
 
 def test_ledger_itself_rejects_stale_snapshot_with_fresh_trends_db(tmp_path: Path) -> None:
     tel = tmp_path / "tel"
-    _write_usage(tel, "2026-12-02", _usage_row("tui:a", "2026-12-02T10:00:00Z"), _usage_row("tui:a", "2026-12-02T11:00:00Z"))
+    _write_usage(
+        tel, "2026-12-02", _usage_row("tui:a", "2026-12-02T10:00:00Z"), _usage_row("tui:a", "2026-12-02T11:00:00Z")
+    )
     _sync(tmp_path)
     _write_usage(tel, "2026-12-02", _usage_row("tui:a", "2026-12-02T10:00:00Z"))
     _sync(tmp_path, trends=tmp_path / "rebuilt.db")  # trends.db missing/rebuilt
@@ -1124,8 +1163,10 @@ def test_topic_cleared_for_all_raven_rows_regardless_of_days(tmp_path: Path) -> 
     sdir = tmp_path / "sess" / "tui"
     sdir.mkdir(parents=True)
     (sdir / "old.jsonl").write_text(
-        json.dumps({"_type": "metadata", "key": "tui:old", "metadata": {}}) + "\n"
-        + json.dumps({"role": "user", "content": "leaky"}) + "\n",
+        json.dumps({"_type": "metadata", "key": "tui:old", "metadata": {}})
+        + "\n"
+        + json.dumps({"role": "user", "content": "leaky"})
+        + "\n",
         encoding="utf-8",
     )
     _sync(tmp_path, include_topic=True)
@@ -1148,7 +1189,15 @@ def test_duplicate_backfill_keys_deduped_before_unique_index(tmp_path: Path) -> 
     c.commit()
     c.close()
     ledger = tmp_path / "l.db"
-    record_savings_event(backfill_key="n", event_type="e", tokens_saved=3, session_id="s", detail="d", ledger_db_path=ledger, trends_db_path=t)
+    record_savings_event(
+        backfill_key="n",
+        event_type="e",
+        tokens_saved=3,
+        session_id="s",
+        detail="d",
+        ledger_db_path=ledger,
+        trends_db_path=t,
+    )
     c = sqlite3.connect(str(t))
     assert c.execute("SELECT COUNT(*) FROM savings_events WHERE backfill_key='dup'").fetchone()[0] == 1
     assert c.execute("SELECT COUNT(*) FROM savings_events WHERE backfill_key IS NULL").fetchone()[0] == 2
@@ -1188,11 +1237,21 @@ def test_aggregates_keep_non_raven_rows_accurate(tmp_path: Path) -> None:
     )
     c.commit()
     c.close()
-    _write_usage(tmp_path / "tel", "2026-12-02", _usage_row("tui:a", "2026-12-02T10:00:00Z", 100), _usage_row("tui:a", "2026-12-02T11:00:00Z", 100))
+    _write_usage(
+        tmp_path / "tel",
+        "2026-12-02",
+        _usage_row("tui:a", "2026-12-02T10:00:00Z", 100),
+        _usage_row("tui:a", "2026-12-02T11:00:00Z", 100),
+    )
     _sync(tmp_path)  # touches 2026-12-02 -> rebuild
     c = sqlite3.connect(str(trends))
-    assert c.execute("SELECT session_count, total_input, total_output FROM daily_stats WHERE date='2026-12-02'").fetchone() == (2, 300, 27)
-    assert c.execute("SELECT total_tokens FROM model_daily WHERE date='2026-12-02' AND model='claude-x'").fetchone()[0] == 47
+    assert c.execute(
+        "SELECT session_count, total_input, total_output FROM daily_stats WHERE date='2026-12-02'"
+    ).fetchone() == (2, 300, 27)
+    assert (
+        c.execute("SELECT total_tokens FROM model_daily WHERE date='2026-12-02' AND model='claude-x'").fetchone()[0]
+        == 47
+    )
     assert c.execute("SELECT invocations FROM skill_daily WHERE date='2026-12-02' AND skill='sk'").fetchone()[0] == 1
     c.close()
     _write_usage(tmp_path / "tel", "2026-12-03", _usage_row("tui:b", "2026-12-03T10:00:00Z", 5))
@@ -1200,7 +1259,10 @@ def test_aggregates_keep_non_raven_rows_accurate(tmp_path: Path) -> None:
     c = sqlite3.connect(str(trends))
     assert c.execute("SELECT session_count, total_input FROM daily_stats WHERE date='2026-12-03'").fetchone() == (2, 15)
     assert c.execute("SELECT invocations FROM skill_daily WHERE date='2026-12-03' AND skill='sk'").fetchone()[0] == 2
-    assert c.execute("SELECT spawn_count FROM subagent_daily WHERE date='2026-12-03' AND agent_type='ag'").fetchone()[0] == 1
+    assert (
+        c.execute("SELECT spawn_count FROM subagent_daily WHERE date='2026-12-03' AND agent_type='ag'").fetchone()[0]
+        == 1
+    )
     c.close()
 
 
@@ -1278,9 +1340,7 @@ def test_partial_schema_dedupes_backfill_keys_before_unique_index(tmp_path: Path
     assert _sync(tmp_path)["ok"] is True
     c = sqlite3.connect(str(trends))
     assert c.execute("SELECT COUNT(*) FROM savings_events WHERE backfill_key='dup'").fetchone()[0] == 1
-    assert c.execute(
-        "SELECT 1 FROM sqlite_master WHERE name='idx_savings_events_backfill_key'"
-    ).fetchone()
+    assert c.execute("SELECT 1 FROM sqlite_master WHERE name='idx_savings_events_backfill_key'").fetchone()
     c.close()
 
 
@@ -1302,7 +1362,9 @@ def test_mcp_prefix_ambiguity_passes_through_and_origin_is_authoritative() -> No
     name = "mcp_acme_delete_get_item"
     assert not _is_readonly_mcp_tool(name, servers=srv)  # two prefixes match: ambiguous
     # Origin says server=acme, tool=delete_get_item -> mutating verb, never suppressed.
-    assert not _is_readonly_mcp_tool(name, servers=srv, origin=MCPToolRef(name=name, server="acme", tool="delete_get_item"))
+    assert not _is_readonly_mcp_tool(
+        name, servers=srv, origin=MCPToolRef(name=name, server="acme", tool="delete_get_item")
+    )
     # Origin says server=acme_delete, tool=get_item -> read-only.
     assert _is_readonly_mcp_tool(name, servers=srv, origin=MCPToolRef(name=name, server="acme_delete", tool="get_item"))
 

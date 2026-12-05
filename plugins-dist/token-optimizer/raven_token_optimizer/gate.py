@@ -144,11 +144,7 @@ def _build_structure_summary(path: Path, max_chars: int = _DEFAULT_MAX_OUTLINE_C
             tree = ast.parse(text)
             for node in tree.body:
                 if isinstance(node, ast.ClassDef):
-                    methods = [
-                        n.name
-                        for n in node.body
-                        if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
-                    ][:8]
+                    methods = [n.name for n in node.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))][:8]
                     m_str = f" ({', '.join(methods)})" if methods else ""
                     items.append(f"L{node.lineno}: class {node.name}{m_str}")
                 elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -183,11 +179,7 @@ def _build_structure_summary(path: Path, max_chars: int = _DEFAULT_MAX_OUTLINE_C
 
     if not items:
         head = [f"L{i + 1}: {ln[:100]}" for i, ln in enumerate(lines[:5])]
-        tail = (
-            [f"L{line_count - 2 + i}: {ln[:100]}" for i, ln in enumerate(lines[-3:])]
-            if line_count > 8
-            else []
-        )
+        tail = [f"L{line_count - 2 + i}: {ln[:100]}" for i, ln in enumerate(lines[-3:])] if line_count > 8 else []
         items = head + (["..."] if tail else []) + tail
 
     header = f"File outline ({line_count} lines, {len(text.encode('utf-8', errors='replace'))} bytes):"
@@ -198,19 +190,33 @@ def _build_structure_summary(path: Path, max_chars: int = _DEFAULT_MAX_OUTLINE_C
     return summary
 
 
-_READONLY_MCP_VERBS = frozenset({
-    "read", "get", "list", "search", "find", "fetch", "query", "inspect", "status",
-    "health", "view", "show", "cat", "describe", "count", "check",
-})
+_READONLY_MCP_VERBS = frozenset(
+    {
+        "read",
+        "get",
+        "list",
+        "search",
+        "find",
+        "fetch",
+        "query",
+        "inspect",
+        "status",
+        "health",
+        "view",
+        "show",
+        "cat",
+        "describe",
+        "count",
+        "check",
+    }
+)
 
 
 def _is_mcp_tool(tool_name: str) -> bool:
     return tool_name.startswith("mcp_")
 
 
-def _split_mcp_name(
-    tool_name: str, servers: frozenset[str], origin: Any = None
-) -> tuple[str | None, list[str]]:
+def _split_mcp_name(tool_name: str, servers: frozenset[str], origin: Any = None) -> tuple[str | None, list[str]]:
     """Split a registered MCP name into (server, tool tokens).
 
     Registry origin metadata (``origin.server`` / ``origin.tool``) is authoritative.
@@ -674,6 +680,7 @@ class TokenOptimizerToolGate:
     def bind_registry(self, registry: Any) -> None:
         """Called by ToolRegistry so the guard reads authoritative MCP origins."""
         self.tracker.set_origin_lookup(registry.origin_of, getattr(registry, "is_session_overlay", None))
+
     async def adjudicate(
         self,
         name: str,
@@ -683,9 +690,7 @@ class TokenOptimizerToolGate:
     ) -> str | None:
         try:
             if name == "read_file":
-                return await asyncio.to_thread(
-                    self.tracker.check_read_file, params, session_workdir=session_workdir
-                )
+                return await asyncio.to_thread(self.tracker.check_read_file, params, session_workdir=session_workdir)
             if _is_mcp_tool(name):
                 return self.tracker.check_mcp_call(name, params)
             return None

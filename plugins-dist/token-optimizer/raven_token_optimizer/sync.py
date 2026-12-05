@@ -14,13 +14,7 @@ from pathlib import Path
 from typing import Any
 
 DEFAULT_TRENDS_DB = (
-    Path.home()
-    / ".claude"
-    / "plugins"
-    / "data"
-    / "token-optimizer-alexgreensh-token-optimizer"
-    / "data"
-    / "trends.db"
+    Path.home() / ".claude" / "plugins" / "data" / "token-optimizer-alexgreensh-token-optimizer" / "data" / "trends.db"
 )
 DEFAULT_LEDGER_DB = Path.home() / ".raven" / "token-optimizer" / "rollup_ledger.sqlite3"
 DEFAULT_TELEMETRY_DIR = Path.home() / ".raven" / "telemetry"
@@ -205,9 +199,7 @@ def _day_from_ts(ts: datetime | None, fallback_day: str) -> str:
     return fallback_day
 
 
-_SONNET_LEGACY_RE = re.compile(
-    r"(?:^|[^0-9])(?:4[-._]?6|4[-._]?5|4[-._]?0|4|3[-._]?7|3[-._]?5|3)(?:[^0-9]|$)"
-)
+_SONNET_LEGACY_RE = re.compile(r"(?:^|[^0-9])(?:4[-._]?6|4[-._]?5|4[-._]?0|4|3[-._]?7|3[-._]?5|3)(?:[^0-9]|$)")
 
 
 def _normalize_model_name(model_id: Any) -> str | None:
@@ -317,9 +309,7 @@ class _SessionRollup:
         if cost_usd is not None and cost_usd >= 0:
             call_cost = float(cost_usd)
         else:
-            call_cost = _estimate_model_cost(
-                model, fresh_input, output_tokens, cache_read, cache_write
-            )
+            call_cost = _estimate_model_cost(model, fresh_input, output_tokens, cache_read, cache_write)
         self.cost_usd += call_cost
         self.daily_cost[day] = self.daily_cost.get(day, 0.0) + call_cost
 
@@ -366,9 +356,7 @@ class _SessionRollup:
         dt[name] = dt.get(name, 0) + 1
 
 
-def _scan_session_metadata(
-    sessions_dir: Path, *, include_topic: bool = False
-) -> dict[str, dict[str, Any]]:
+def _scan_session_metadata(sessions_dir: Path, *, include_topic: bool = False) -> dict[str, dict[str, Any]]:
     """Collect lightweight metadata (message count, mtime, project, topic) from Raven session JSONLs."""
     meta: dict[str, dict[str, Any]] = {}
     if not sessions_dir.is_dir():
@@ -405,11 +393,7 @@ def _scan_session_metadata(
                             key = obj["key"].strip()
                         md = obj.get("metadata")
                         if isinstance(md, dict):
-                            if (
-                                include_topic
-                                and isinstance(md.get("title"), str)
-                                and md["title"].strip()
-                            ):
+                            if include_topic and isinstance(md.get("title"), str) and md["title"].strip():
                                 topic = md["title"].strip()[:160]
                             if isinstance(md.get("workdir"), str) and md["workdir"].strip():
                                 project = Path(md["workdir"]).name or project
@@ -444,11 +428,7 @@ def _session_keys_in_files(files: list[Path]) -> set[str]:
                         continue
                     if not isinstance(row, dict):
                         continue
-                    skey = str(
-                        row.get("session_key")
-                        or row.get("root_session_key")
-                        or f"raven:{fallback_day}"
-                    ).strip()
+                    skey = str(row.get("session_key") or row.get("root_session_key") or f"raven:{fallback_day}").strip()
                     keys.add(skey or f"raven:{fallback_day}")
         except OSError:
             continue
@@ -476,9 +456,7 @@ def collect_raven_sessions(
         only_keys: set[str] | None = None
         if days is not None and days > 0:
             cutoff = (datetime.now().astimezone().date() - timedelta(days=int(days) - 1)).isoformat()
-            only_keys = _session_keys_in_files(
-                [f for f in usage_files if f.stem.removeprefix("usage-") >= cutoff]
-            )
+            only_keys = _session_keys_in_files([f for f in usage_files if f.stem.removeprefix("usage-") >= cutoff])
         for uf in usage_files:
             fallback_day = uf.stem.removeprefix("usage-")
             if len(fallback_day) != 10:
@@ -496,9 +474,7 @@ def collect_raven_sessions(
                         if not isinstance(row, dict):
                             continue
                         skey = str(
-                            row.get("session_key")
-                            or row.get("root_session_key")
-                            or f"raven:{fallback_day}"
+                            row.get("session_key") or row.get("root_session_key") or f"raven:{fallback_day}"
                         ).strip()
                         if not skey:
                             skey = f"raven:{fallback_day}"
@@ -510,8 +486,7 @@ def collect_raven_sessions(
                                 session_key=skey,
                                 root_session_key=(
                                     str(row["root_session_key"]).strip()
-                                    if isinstance(row.get("root_session_key"), str)
-                                    and row["root_session_key"].strip()
+                                    if isinstance(row.get("root_session_key"), str) and row["root_session_key"].strip()
                                     else None
                                 ),
                                 project=(skey.split(":", 1)[0] if ":" in skey else "raven"),
@@ -650,12 +625,7 @@ def record_savings_event(
 
 
 def _ensure_trends_tables(conn: sqlite3.Connection) -> None:
-    tables = {
-        r[0]
-        for r in conn.execute(
-            "SELECT name FROM sqlite_master WHERE type='table'"
-        ).fetchall()
-    }
+    tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
     if "session_log" not in tables or "savings_events" not in tables:
         conn.executescript(_MINIMAL_TRENDS_SCHEMA)
         cols = {r[1] for r in conn.execute("PRAGMA table_info(savings_events)")}
@@ -740,10 +710,7 @@ def _session_payload(rollup: _SessionRollup) -> dict[str, Any]:
     p95_gap: float | None = None
     if len(ts_sorted) >= 2:
         duration_minutes = round((ts_sorted[-1] - ts_sorted[0]).total_seconds() / 60.0, 2)
-        gaps = sorted(
-            max(0.0, (ts_sorted[i] - ts_sorted[i - 1]).total_seconds())
-            for i in range(1, len(ts_sorted))
-        )
+        gaps = sorted(max(0.0, (ts_sorted[i] - ts_sorted[i - 1]).total_seconds()) for i in range(1, len(ts_sorted)))
         if gaps:
             avg_gap = round(sum(gaps) / len(gaps), 2)
             max_gap = round(gaps[-1], 2)
@@ -751,8 +718,7 @@ def _session_payload(rollup: _SessionRollup) -> dict[str, Any]:
             p95_gap = round(gaps[p95_idx], 2)
 
     model_usage = {
-        m: int(b["fresh_input"] + b["cache_create"] + b["output"])
-        for m, b in rollup.model_breakdown.items()
+        m: int(b["fresh_input"] + b["cache_create"] + b["output"]) for m, b in rollup.model_breakdown.items()
     }
     daily_usage_json = json.dumps(rollup.daily_usage, sort_keys=True)
     daily_calls_json = json.dumps(rollup.daily_calls, sort_keys=True) if rollup.daily_calls else None
@@ -920,9 +886,7 @@ def _ensure_rebuild_view(conn: sqlite3.Connection) -> None:
     }
     skills = metric("skills", "skills", cohort("skills_json", "'{}'"))
     agents = metric("subagents", "subagents", cohort("subagents_json", "'{}'"))
-    base["duration_minutes"] = metric(
-        "duration_minutes", "duration_minutes", cohort("duration_minutes", "0")
-    )
+    base["duration_minutes"] = metric("duration_minutes", "duration_minutes", cohort("duration_minutes", "0"))
     day_ok = (
         "length(d.key)=10 AND d.key GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]' "
         "AND date(d.key)=d.key AND d.type='object'"
@@ -930,8 +894,8 @@ def _ensure_rebuild_view(conn: sqlite3.Connection) -> None:
     head = ", ".join(f'{e} AS "{n}"' for n, e in base.items())
     conn.execute(
         f"""CREATE TEMP VIEW ro_activity AS
-        SELECT {head}, {inp} AS input_tokens, {tot('output')} AS output_tokens,
-               CASE WHEN {inp}>0 THEN 1.0*{tot('cache_read')}/{inp} ELSE 0 END AS cache_hit_rate,
+        SELECT {head}, {inp} AS input_tokens, {tot("output")} AS output_tokens,
+               CASE WHEN {inp}>0 THEN 1.0*{tot("cache_read")}/{inp} ELSE 0 END AS cache_hit_rate,
                {mix} AS model_usage_json, {skills} AS skills_json, {agents} AS subagents_json
         FROM main.session_log s, json_each(CASE WHEN json_valid({usage}) THEN {usage} ELSE '{{}}' END) d
         WHERE {day_ok}
@@ -1080,16 +1044,13 @@ def sync_raven_to_trends(
     lconn = _open_sqlite(ledger_path)
     try:
         lconn.executescript(_LEDGER_SCHEMA)
-        if "transcript_mtime" not in {
-            r[1] for r in lconn.execute("PRAGMA table_info(synced_sessions)")
-        }:
+        if "transcript_mtime" not in {r[1] for r in lconn.execute("PRAGMA table_info(synced_sessions)")}:
             lconn.execute("ALTER TABLE synced_sessions ADD COLUMN transcript_mtime REAL")
         lconn.commit()
         lconn.isolation_level = None
         lconn.execute("BEGIN IMMEDIATE")
         stale_aggregates = (
-            lconn.execute("SELECT value FROM sync_state WHERE key='aggregate_version'").fetchone()
-            or (None,)
+            lconn.execute("SELECT value FROM sync_state WHERE key='aggregate_version'").fetchone() or (None,)
         )[0] != _AGGREGATE_VERSION
         existing_fp = {r[0]: r[1] for r in lconn.execute("SELECT session_key, fingerprint FROM synced_sessions")}
         ledger_fresh = {
@@ -1113,9 +1074,7 @@ def sync_raven_to_trends(
             if tconn is not None and not include_topic:
                 cols = {r[1] for r in tconn.execute("PRAGMA table_info(session_log)")}
                 if {"topic", "platform"} <= cols:
-                    tconn.execute(
-                        "UPDATE session_log SET topic = NULL WHERE platform = 'raven' AND topic IS NOT NULL"
-                    )
+                    tconn.execute("UPDATE session_log SET topic = NULL WHERE platform = 'raven' AND topic IS NOT NULL")
             touched_days: set[str] = set()
             for skey, rollup in sorted(rollups.items()):
                 payload = _session_payload(rollup)
@@ -1367,10 +1326,7 @@ def summarize_raven_costs(
             d_entry["cost_usd"] += r.daily_cost.get(day, 0.0)
 
     totals["cost_usd"] = round(totals["cost_usd"], 6)
-    daily_list = [
-        {**v, "cost_usd": round(v["cost_usd"], 6)}
-        for _, v in sorted(by_date.items(), reverse=True)
-    ]
+    daily_list = [{**v, "cost_usd": round(v["cost_usd"], 6)} for _, v in sorted(by_date.items(), reverse=True)]
     sessions_out.sort(key=lambda s: (s["last_activity_day"], s["input_tokens"]), reverse=True)
     return {
         "ok": True,
