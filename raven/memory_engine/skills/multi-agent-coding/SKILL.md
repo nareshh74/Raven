@@ -15,6 +15,13 @@ instead: pick the worker whose brief covers the coding work. When none does, tel
 and ask how to go on rather than writing the code yourself or sending it to an agent
 outside the enum.
 
+When the user names no agent and several coding agents are on the roster (Claude Code,
+Codex, GitHub Copilot, DSH, Hermes Agent, Raven-Code), spread new tasks across all of them
+instead of defaulting to one: rotate round robin via `coding-router` (`round_robin` mode)
+to the agent that took a coding task least recently, and break ties by past success. Each
+role runs on the model pinned in its agent's manifest. A follow-up still goes to its own
+instance (section 2), and an agent out of quota is skipped (section 5).
+
 ## 2. One instance per task
 
 An instance is one conversation with one agent, named by the `instance` handle.
