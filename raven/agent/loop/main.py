@@ -528,6 +528,14 @@ class AgentLoop(TurnPathMixin, WiringMixin, McpGlueMixin, OrganGlueMixin):
                 live_config=self._live_config,
             )
 
+        bind_compaction = getattr(self.context_engine, "bind_skill_compaction", None)
+        if callable(bind_compaction):
+            bind_compaction(tracker=self._skill_read_tracker, defer_tracker_eviction=True)
+        elif getattr(skill_forge_config, "engine", "legacy") == "v2":
+            startup_builder = getattr(self.context_engine, "skill_startup_builder", None)
+            if startup_builder is not None:
+                startup_builder.tracker = self._skill_read_tracker
+
         # The four strategy roles this generation runs on. Assembled here
         # because both organs they wrap are in hand by now -- the registry
         # from above and the engine just bound -- and frozen for the

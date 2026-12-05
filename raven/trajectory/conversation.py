@@ -686,7 +686,9 @@ def _emit_tool(info: _SpanInfo, records: list[dict[str, Any]], state: Path, *, r
 
 
 def _emit_skill_read(info: _SpanInfo, records: list[dict[str, Any]], state: Path, *, read: bool = True) -> None:
-    meta = _str(info.attrs.get("skill.name")) or _str(info.attrs.get("skill.id"))
+    name = _str(info.attrs.get("skill.name")) or _str(info.attrs.get("skill.id"))
+    injection_source = _str(info.attrs.get("skill.injection_source")) or _str(info.attrs.get("injection_source"))
+    meta = " · ".join(part for part in (name, injection_source) if part) or None
     _emit_slot(
         info,
         records,

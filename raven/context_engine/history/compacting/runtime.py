@@ -179,6 +179,65 @@ class CompactingHistoryBuilder:
         self._now_fn = now_fn
         self.store = CheckpointStore(workspace / CHECKPOINT_DIR)
         self._sessions: dict[str, _Memo] = {}
+        self._skill_read_tracker: Any = None
+        self._on_compaction_boundary: Callable[[str], None] | None = None
+        self._pending_catalog_refresh: bool = False
+        self._defer_tracker_eviction: bool = False
+
+    def bind_skill_compaction(
+        self,
+        *,
+        tracker: Any = None,
+        on_compaction_boundary: Callable[[str], None] | None = None,
+        defer_tracker_eviction: bool = False,
+    ) -> None:
+        if tracker is not None:
+            self._skill_read_tracker = tracker
+        if on_compaction_boundary is not None:
+            self._on_compaction_boundary = on_compaction_boundary
+        self._defer_tracker_eviction = bool(defer_tracker_eviction)
+
+    def mark_catalog_dirty(self) -> None:
+        self._pending_catalog_refresh = True
+
+    def consume_pending_catalog_refresh(self) -> bool:
+        dirty = self._pending_catalog_refresh
+        self._pending_catalog_refresh = False
+        return dirty
+
+    def _fire_compaction_boundary(self, session_key: str) -> None:
+        if self._on_compaction_boundary is not None:
+            self._on_compaction_boundary(session_key)
+        self._pending_catalog_refresh = False
+
+    def apply_skill_compaction(
+        self,
+        session_key: str,
+        restored_names: tuple[str, ...] | list[str] | set[str] | frozenset[str] = (),
+        *,
+        tracker: Any = None,
+        always_enabled: tuple[str, ...] | list[str] | set[str] | frozenset[str] = (),
+        fire_boundary: bool = True,
+    ) -> tuple[str, ...]:
+        active_tracker = tracker if tracker is not None else self._skill_read_tracker
+        session_start: frozenset[str] = frozenset()
+        if active_tracker is not None:
+            reader = getattr(active_tracker, "session_start_skill_names", None)
+            if callable(reader):
+                session_start = reader(session_key=session_key)
+        merged = self.planner.surviving_skill_names(
+            restored_names,
+            session_start_skills=session_start,
+            always_enabled=always_enabled,
+        )
+        evicted: tuple[str, ...] = ()
+        if active_tracker is not None:
+            apply_fn = getattr(active_tracker, "apply_compaction", None)
+            if callable(apply_fn):
+                evicted = apply_fn(merged, session_key=session_key)
+        if fire_boundary:
+            self._fire_compaction_boundary(session_key)
+        return evicted
 
     # ------------------------------------------------------------------
     # The turn's model and window
@@ -445,6 +504,12 @@ class CompactingHistoryBuilder:
             # what makes turning both off a true rollback.
             checkpoint = dataclass_replace(written, retired=tuple(selection.dropped))
             self.store.write(checkpoint)
+
+        if removed:
+            if self._skill_read_tracker is not None and not self._defer_tracker_eviction:
+                self.apply_skill_compaction(ctx.session_key, fire_boundary=True)
+            else:
+                self._fire_compaction_boundary(ctx.session_key)
 
         if not state.lagging:
             self._persist(

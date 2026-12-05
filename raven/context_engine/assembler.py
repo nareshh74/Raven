@@ -167,6 +167,63 @@ class ContextAssembler(ContextEngine):
             if callable(setter):
                 setter(provider, model)
 
+    def _compacting_builder(self) -> Any:
+        for builder in self._phase_b:
+            if hasattr(builder, "bind_skill_compaction") or hasattr(builder, "planner"):
+                return builder
+        return None
+
+    def _skill_startup_builder(self) -> Any:
+        explicit = getattr(self, "skill_startup_builder", None)
+        if explicit is not None:
+            return explicit
+        for builder in self._phase_a:
+            if hasattr(builder, "invalidate_session") and hasattr(builder, "skill_engine"):
+                return builder
+        return None
+
+    def pinned_skill_ids(self) -> tuple[str, ...]:
+        builder = self._compacting_builder()
+        planner = getattr(builder, "planner", None)
+        pinned = getattr(planner, "pinned_skill_ids", None)
+        if pinned is None:
+            return ()
+        return tuple(pinned)
+
+    def bind_skill_compaction(
+        self,
+        *,
+        tracker: Any = None,
+        on_compaction_boundary: Callable[[str], None] | None = None,
+        defer_tracker_eviction: bool = False,
+    ) -> None:
+        startup = self._skill_startup_builder()
+        if startup is not None and tracker is not None:
+            startup.tracker = tracker
+        compacting = self._compacting_builder()
+        if compacting is None or not hasattr(compacting, "bind_skill_compaction"):
+            return
+
+        def _boundary(session_key: str) -> None:
+            if startup is not None and hasattr(startup, "invalidate_session"):
+                consume = getattr(compacting, "consume_pending_catalog_refresh", None)
+                if callable(consume) and consume():
+                    startup.invalidate_session(session_key)
+            if on_compaction_boundary is not None:
+                on_compaction_boundary(session_key)
+
+        compacting.bind_skill_compaction(
+            tracker=tracker,
+            on_compaction_boundary=_boundary,
+            defer_tracker_eviction=defer_tracker_eviction,
+        )
+
+    def mark_skill_catalog_dirty(self) -> None:
+        compacting = self._compacting_builder()
+        marker = getattr(compacting, "mark_catalog_dirty", None)
+        if callable(marker):
+            marker()
+
     async def assemble(
         self,
         session_key: str,
@@ -198,6 +255,8 @@ class ContextAssembler(ContextEngine):
         degraded: list[str] = []
         for builder, seg in zip(self._phase_a, a_segs):
             if isinstance(seg, Exception):
+                if getattr(builder, "required", False):
+                    raise seg
                 degraded.append(builder.name)
                 logger.opt(exception=seg).error("segment builder {} failed; assembling without it", builder.name)
         meta: dict[str, Any] = {}

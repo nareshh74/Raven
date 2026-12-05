@@ -234,14 +234,10 @@ def test_find_skill_distinguishes_no_match_from_source_unavailable() -> None:
 
 
 def test_find_skill_never_calls_decision_model() -> None:
-    called = []
-
-    def binding():
-        called.append(1)
-        return object()
-
-    out = asyncio.run(FindSkillTool(lambda: _StatusRouter([_Hit()], []), decision_binding=binding).execute(query="q"))
-    assert "local/x" in out and called == []
+    tool = FindSkillTool(lambda: _StatusRouter([_Hit()], []))
+    assert not hasattr(tool, "_decision_binding")
+    out = asyncio.run(tool.execute(query="q"))
+    assert "local/x" in out
 
 
 def test_router_times_out_slow_source_and_reports_it(monkeypatch) -> None:

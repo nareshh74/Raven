@@ -26,6 +26,7 @@ removing everything around it never orphans a tool result.
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -76,6 +77,20 @@ class RetentionPlanner:
     def __init__(self, cfg: "ContextCompactionConfig", pinned_skill_ids: list[str] | None = None) -> None:
         self.cfg = cfg
         self.pinned_skill_ids = list(pinned_skill_ids or [])
+
+    def surviving_skill_names(
+        self,
+        restored_names: Iterable[str] = (),
+        *,
+        session_start_skills: Iterable[str] = (),
+        always_enabled: Iterable[str] = (),
+    ) -> tuple[str, ...]:
+        return merge_compaction_restored_skill_names(
+            restored_names,
+            pinned_skill_ids=self.pinned_skill_ids,
+            session_start_skills=session_start_skills,
+            always_enabled_skills=always_enabled,
+        )
 
     def split(self, ledger: "MessageLedger", plan: "CompactionPlan", *, generation: int) -> Ranges:
         """Where HEAD ends, where TAIL starts, and which exchanges are holes."""
@@ -234,4 +249,35 @@ def project_with_sources(
     return HistoryTrimmer.history_from_ids_with_sources(messages, ids)
 
 
-__all__ = ["Ranges", "RetentionPlanner", "Selection", "project", "project_with_sources"]
+def merge_compaction_restored_skill_names(
+    restored_names: Iterable[str],
+    *,
+    pinned_skill_ids: Iterable[str] = (),
+    session_start_skills: Iterable[str] = (),
+    always_enabled_skills: Iterable[str] = (),
+) -> tuple[str, ...]:
+    merged: list[str] = []
+    seen: set[str] = set()
+    for group in (restored_names, pinned_skill_ids, session_start_skills, always_enabled_skills):
+        for raw in group:
+            name = str(raw or "").strip()
+            if not name:
+                continue
+            if "/" in name:
+                name = name.rsplit("/", 1)[-1].strip()
+            norm = name.lower()
+            if not norm or norm in seen:
+                continue
+            seen.add(norm)
+            merged.append(norm)
+    return tuple(merged)
+
+
+__all__ = [
+    "Ranges",
+    "RetentionPlanner",
+    "Selection",
+    "merge_compaction_restored_skill_names",
+    "project",
+    "project_with_sources",
+]

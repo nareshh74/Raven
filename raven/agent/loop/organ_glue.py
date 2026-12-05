@@ -5,6 +5,7 @@ injection, vision routing.
 from __future__ import annotations
 
 import asyncio
+import re
 import time
 from collections.abc import Sequence
 
@@ -450,13 +451,18 @@ class OrganGlueMixin:
         *,
         log_id: str | None = None,
         active_full_ids: frozenset[str] | None = None,
+        read_only: bool = False,
     ) -> None:
         """Re-inject up to 3 most recently read resident skills after compaction and evict the rest."""
         tracker = getattr(self, "_skill_read_tracker", None)
-        if tracker is None:
+        if tracker is None or read_only:
             return
-        router = self._get_session_skill_router(session_key, log_id=log_id, active_full_ids=active_full_ids)
-        if router is None:
+        if self._skill_engine_mode == "v2":
+            snapshot = self._v2_catalog_snapshot(session_key, log_id=log_id, active_full_ids=active_full_ids)
+        else:
+            router = self._get_session_skill_router(session_key, log_id=log_id, active_full_ids=active_full_ids)
+            snapshot = router.snapshot if router is not None else None
+        if snapshot is None:
             tracker.apply_compaction((), session_key=session_key)
             return
         from raven.agent.skills.router import render_restored_skills_block
@@ -464,13 +470,38 @@ class OrganGlueMixin:
         recent = tracker.most_recent_records(session_key=session_key, resident_only=True)
         candidates = []
         for rec in recent:
-            skill = router.snapshot.by_canonical_id.get(rec.canonical_id) or router.snapshot.by_name.get(rec.skill_name)
+            if rec.loaded_sections != "FULL":
+                continue
+            skill = snapshot.by_canonical_id.get(rec.canonical_id) or snapshot.by_name.get(rec.skill_name)
             if skill is not None:
                 candidates.append(skill)
         block, restored = render_restored_skills_block(candidates, max_skills=3)
-        evicted = tracker.apply_compaction([s.name for s in restored], session_key=session_key)
+        ctx_engine = getattr(self, "context_engine", None)
+        pinned_attr = getattr(ctx_engine, "pinned_skill_ids", None)
+        pinned = pinned_attr() if callable(pinned_attr) else (pinned_attr or ())
+        if not pinned:
+            history_strategy = getattr(ctx_engine, "history", None)
+            planner = getattr(history_strategy, "retention", None) or getattr(history_strategy, "_retention", None)
+            pinned = getattr(planner, "pinned_skill_ids", None) or ()
+        from raven.context_engine.history.compacting.retention import merge_compaction_restored_skill_names
+
+        restored_names = merge_compaction_restored_skill_names(
+            [s.name for s in restored],
+            pinned_skill_ids=pinned,
+            session_start_skills=tracker.session_start_skill_names(session_key=session_key),
+        )
+        evicted = tracker.apply_compaction(restored_names, session_key=session_key)
         if block:
             self._append_to_user_message_tail(messages, block)
+            if self._skill_engine_mode == "v2":
+                for skill in restored:
+                    tracker.mark_read(
+                        skill.name, session_key=session_key, canonical_id=skill.canonical_id,
+                        content_digest=skill.content_digest,
+                        resident_in_context=True, delivered_in_session=True,
+                    )
+                    self._trace_v2_skill(skill.name, str(getattr(skill, "path", "") or ""), skill.canonical_id,
+                                         "compaction_restore", "full_body", 0, session_key)
         if restored or evicted:
             logger.info(
                 "skill_router.compaction session={} restored={} evicted={}",
@@ -489,24 +520,23 @@ class OrganGlueMixin:
         active_full_ids: frozenset[str] | None = None,
         scent_ids: Sequence[str] | None = None,
         input_resolution: Any = None,
+        read_only: bool = False,
     ) -> None:
         """Route skills for the current turn and append ``<raven-skill-context>`` to the user message tail."""
-        router = self._get_session_skill_router(session_key, log_id=log_id, active_full_ids=active_full_ids)
-        explicit_cids: set[str] = set()
-        if self._skill_engine_mode == "v2" and input_resolution is not None and getattr(input_resolution, "explicit_skills", ()):
+        if self._skill_engine_mode == "v2":
             skill_engine = getattr(self.context_engine, "skill_engine", None)
             if skill_engine is None:
                 raise RuntimeError("skillForge.engine is 'v2' but no skill_engine is attached to the context engine")
-            explicit_cids = await self._apply_v2_explicit_skills(
-                skill_engine=skill_engine,
-                router=router,
-                session_key=session_key,
-                current_message=current_message,
-                messages=messages,
-                input_resolution=input_resolution,
+            snapshot = self._v2_catalog_snapshot(session_key, log_id=log_id, active_full_ids=active_full_ids)
+            from types import SimpleNamespace
+
+            await self._apply_v2_explicit_skills(
+                skill_engine=skill_engine, router=SimpleNamespace(snapshot=snapshot),
+                session_key=session_key, current_message=current_message, messages=messages,
+                input_resolution=input_resolution, read_only=read_only,
             )
-            if not current_message:
-                return
+            return
+        router = self._get_session_skill_router(session_key, log_id=log_id, active_full_ids=active_full_ids)
         if router is None or (not current_message and not getattr(input_resolution, "explicit_skills", ())):
             if router is None and current_message and self._skill_engine_mode == "shadow":
                 await self._shadow_observe(
@@ -521,10 +551,6 @@ class OrganGlueMixin:
         tracker = getattr(self, "_skill_read_tracker", None)
         resident_keys = set(tracker.resident_keys(session_key=session_key)) if tracker is not None else set()
         resident_names = set(tracker.read_skills(session_key=session_key)) if tracker is not None else set()
-        if explicit_cids:
-            for cid in explicit_cids:
-                resident_keys.add((cid, ""))
-                resident_names.add(cid.rsplit("/", 1)[-1])
         workspace = getattr(self, "workspace", None)
         legacy_t0 = time.perf_counter()
         try:
@@ -562,6 +588,32 @@ class OrganGlueMixin:
                     delivered_in_session=True,
                 )
 
+    def _active_toolsets(self) -> tuple[str, ...]:
+        names: list[str] = []
+        seen: set[str] = set()
+
+        def _add(item: Any) -> None:
+            s = str(item or "").strip()
+            if s and s not in seen:
+                seen.add(s)
+                names.append(s)
+
+        for item in getattr(self, "active_toolsets", ()) or ():
+            _add(item)
+        tools = getattr(self, "tools", None)
+        if tools is not None:
+            tool_names_fn = getattr(tools, "tool_names", None) or getattr(tools, "names", None)
+            if callable(tool_names_fn):
+                for name in tool_names_fn() or ():
+                    _add(name)
+            origins = getattr(tools, "_origins", None)
+            if isinstance(origins, dict):
+                for ref in origins.values():
+                    server = getattr(ref, "server", None)
+                    if server:
+                        _add(server)
+        return tuple(names)
+
     async def _apply_v2_explicit_skills(
         self,
         *,
@@ -571,16 +623,21 @@ class OrganGlueMixin:
         current_message: str,
         messages: list[dict[str, Any]],
         input_resolution: Any,
+        read_only: bool = False,
     ) -> set[str]:
         from types import SimpleNamespace
-        from raven.tracing import trace as _trace
         from raven.utils.tokens import estimate_message_tokens
 
         tracker = getattr(self, "_skill_read_tracker", None)
         resident_keys = tracker.resident_keys(session_key=session_key) if tracker is not None else frozenset()
         resident_names = tracker.read_skills(session_key=session_key) if tracker is not None else frozenset()
         touched_paths = tuple(tracker.touched_paths(session_key=session_key)) if tracker is not None else ()
-        records = tuple(tracker.records(session_key=session_key)) if tracker is not None and hasattr(tracker, "records") else ()
+        if tracker is not None and hasattr(tracker, "records"):
+            records = tuple(tracker.records(session_key=session_key))
+        elif tracker is not None and hasattr(tracker, "most_recent_records"):
+            records = tuple(tracker.most_recent_records(session_key=session_key, resident_only=False))
+        else:
+            records = ()
         snapshot = router.snapshot if router is not None else None
         registry = getattr(getattr(getattr(self, "context", None), "skills", None), "registry", None)
         snapshot_skills = snapshot.skills if snapshot is not None else (
@@ -589,9 +646,13 @@ class OrganGlueMixin:
         snapshot_full_ids = snapshot.system_full_ids if snapshot is not None else frozenset()
         ctx_window = getattr(self, "context_window_tokens", None)
         reserved_out = 0
+        budget = getattr(self, "_last_token_budget", None)
+        if budget is not None:
+            ctx_window = getattr(budget, "context_window", ctx_window)
+            reserved_out = int(getattr(budget, "reserved_output", 0) or 0)
         plan_ctx = SimpleNamespace(
             session_key=session_key,
-            turn_index=0,
+            turn_index=len(messages),
             current_message=current_message,
             workspace=getattr(self, "workspace", None),
             router=router,
@@ -605,8 +666,18 @@ class OrganGlueMixin:
             context_window_tokens=ctx_window,
             reserved_output_tokens=reserved_out,
             existing_message_tokens=sum(estimate_message_tokens(m) for m in messages),
+            use_for_skills=getattr(self.context_engine, "skill_decision_enabled", False),
+            decision_binding=getattr(self.context_engine, "skill_decision_binding", None),
+            active_toolsets=self._active_toolsets(),
+            conversation_window="\n".join(
+                m["content"] for m in messages[-7:-1] if isinstance(m.get("content"), str)
+            ),
         )
-        plan = await asyncio.to_thread(skill_engine.plan_turn_fast, input_resolution, plan_ctx, read_only=False)
+        if input_resolution is None:
+            input_resolution = skill_engine.resolve_input(current_message, "tui", plan_ctx)
+        plan = await asyncio.to_thread(skill_engine.plan_turn_fast, input_resolution, plan_ctx, read_only=read_only)
+        if hasattr(skill_engine, "plan_turn_semantic"):
+            plan = await skill_engine.plan_turn_semantic(plan, input_resolution, plan_ctx, read_only=read_only)
         explicit_cids: set[str] = set()
         for cid in getattr(plan, "explicit_ids", ()) or ():
             if cid:
@@ -614,23 +685,42 @@ class OrganGlueMixin:
         for cid in getattr(plan, "skipped_ids", ()) or ():
             if cid:
                 explicit_cids.add(str(cid))
-        for delta in plan.deltas:
-            if delta.skill_id:
+        for delta in getattr(plan, "deltas", ()) or ():
+            if delta.skill_id and delta.injection_source == "explicit_slash":
                 explicit_cids.add(delta.skill_id)
         for ref in getattr(input_resolution, "explicit_skills", ()) or ():
             slug = str(getattr(ref, "slug", "") or "").strip().lower()
             scope = getattr(ref, "scope", None)
             if slug:
                 explicit_cids.add(f"{scope}/{slug}" if scope else slug)
-        if not plan.deltas:
+        if read_only:
             return explicit_cids
-        rendered_parts = [d.rendered_text for d in plan.deltas if d.rendered_text]
-        if rendered_parts:
-            block = "<raven-skill-context source=\"explicit_slash\">\n" + "\n\n".join(rendered_parts) + "\n</raven-skill-context>"
-            self._append_to_user_message_tail(messages, block)
+        plan_deltas = tuple(getattr(plan, "deltas", ()) or ())
+        plan_candidates = tuple(getattr(plan, "semantic_candidate_ids", ()) or ())
+        plan_advisories = tuple(getattr(plan, "path_advisory_ids", ()) or ())
+        if not plan_deltas and not plan_candidates and not plan_advisories:
+            return explicit_cids
+
+        def safe(text: str) -> str:
+            return re.sub(r"</?raven-(?:skill-context|restored-skills)\b[^>]*>", "", text, flags=re.IGNORECASE)
+
+        for explicit in (True, False):
+            rendered_parts = [safe(d.rendered_text) for d in plan_deltas if d.rendered_text
+                              and (d.injection_source == "explicit_slash") == explicit]
+            if not explicit:
+                selected = set(getattr(plan, "auto_ids", ()) or ()) | set(getattr(plan, "explicit_ids", ()) or ()) | set(getattr(plan, "skipped_ids", ()) or ())
+                candidates = [safe(cid) for cid in plan_candidates if cid not in selected]
+                if candidates:
+                    rendered_parts.append("## Candidate Skills\n" + "\n".join(f"- {cid}" for cid in candidates))
+                if plan_advisories:
+                    rendered_parts.append("## Path Advisories\n" + "\n".join(f"- {safe(cid)}" for cid in plan_advisories))
+            if rendered_parts:
+                tag = '<raven-skill-context source="explicit_slash">' if explicit else "<raven-skill-context>"
+                block = tag + "\n" + "\n\n".join(rendered_parts) + "\n</raven-skill-context>"
+                self._append_to_user_message_tail(messages, block)
 
         skill_by_cid = {s.canonical_id: s for s in snapshot_skills}
-        for delta in plan.deltas:
+        for delta in plan_deltas:
             if delta.mode == "overflow_warning":
                 continue
             skill_obj = skill_by_cid.get(delta.skill_id)
@@ -645,21 +735,61 @@ class OrganGlueMixin:
                     resident_in_context=True,
                     delivered_in_session=True,
                 )
-            with _trace.span(
+            self._trace_v2_skill(skill_name, skill_path, delta.skill_id,
+                                 delta.injection_source, delta.mode, delta.token_cost, session_key)
+        return explicit_cids
+
+    @staticmethod
+    def _trace_v2_skill(skill_name: str, skill_path: str, skill_id: str,
+                        source: str, mode: str, token_cost: int, session_key: str) -> None:
+        from raven.tracing import trace as _trace
+
+        with _trace.span(
                 "skill.read",
                 {
                     "skill.name": skill_name,
                     "skill.path": skill_path,
-                    "skill.id": delta.skill_id,
-                    "skill.injection_source": delta.injection_source or "explicit_slash",
-                    "skill.mode": delta.mode,
-                    "skill.token_cost": delta.token_cost,
+                    "skill.id": skill_id,
+                    "skill.injection_source": source or "explicit_slash",
+                    "skill.mode": mode,
+                    "skill.token_cost": token_cost,
                 },
                 kind="skill",
                 session_key=session_key,
             ):
                 pass
-        return explicit_cids
+    def _v2_catalog_snapshot(
+        self, session_key: str, *, log_id: str | None = None,
+        active_full_ids: frozenset[str] | None = None,
+    ) -> Any:
+        from dataclasses import replace
+        from raven.agent.skills.router import build_session_snapshot
+
+        cache = getattr(self, "_v2_skill_snapshots", None)
+        if cache is None:
+            cache = self._v2_skill_snapshots = {}
+        cached = cache.get(session_key)
+        if cached is None or cached[0] != log_id:
+            catalog = getattr(getattr(self, "context", None), "skills", None)
+            registry = getattr(catalog, "registry", None)
+            if registry is None and type(self)._get_session_skill_router is not OrganGlueMixin._get_session_skill_router:
+                legacy_router = self._get_session_skill_router(
+                    session_key, log_id=log_id, active_full_ids=active_full_ids,
+                )
+                if legacy_router is not None and getattr(legacy_router, "snapshot", None) is not None:
+                    return legacy_router.snapshot
+            metas = tuple(registry.list_all()) if registry is not None else ()
+            snapshot = build_session_snapshot(
+                metas, session_key=session_key,
+                specialist_id=getattr(getattr(self, "memory_config", None), "agent_id", None),
+                blocked_names=getattr(catalog, "blocklist", ()) or (),
+            )
+            cache[session_key] = (log_id, snapshot)
+        else:
+            snapshot = cached[1]
+        if active_full_ids is not None:
+            snapshot = replace(snapshot, system_full_ids=active_full_ids)
+        return snapshot
 
     async def _shadow_observe(
         self, session_key: str, message: str, legacy_source: str, legacy_plan: Any, legacy_ms: float,

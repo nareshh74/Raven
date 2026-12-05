@@ -315,6 +315,7 @@ class IndexedSkill:
     inject: str = "full"
     disable_model_invocation: bool = False
     headings: tuple[str, ...] = ()
+    requires_toolsets: tuple[str, ...] = ()
     path_str: str = ""
     normalized_triggers: tuple[str, ...] = ()
     compiled_globs: tuple[re.Pattern[str], ...] = ()
@@ -372,6 +373,7 @@ def build_session_snapshot(
         keywords = tuple(str(k).strip() for k in (getattr(meta, "keywords", ()) or ()) if str(k).strip())
         paths = tuple(str(p).strip() for p in (getattr(meta, "paths", ()) or ()) if str(p).strip())
         headings = tuple(str(h).strip() for h in (getattr(meta, "headings", ()) or ()) if str(h).strip())
+        requires_toolsets = tuple(str(t).strip() for t in (getattr(meta, "requires_toolsets", ()) or ()) if str(t).strip())
         priority = int(getattr(meta, "priority", 0) or 0)
         always = bool(getattr(meta, "always", False))
         always_apply = bool(getattr(meta, "always_apply", False))
@@ -408,6 +410,7 @@ def build_session_snapshot(
             inject=inject,
             disable_model_invocation=disable_model_invocation,
             headings=headings,
+            requires_toolsets=requires_toolsets,
             path_str=path_str,
             normalized_triggers=norm_triggers,
             compiled_globs=compiled_globs,

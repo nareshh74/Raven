@@ -163,6 +163,14 @@ def build_context_engine(
             project_enabled_reader=lambda: project_skills_enabled(live),
         )
 
+    startup_builder = None
+    if skill_mode == "v2":
+        from raven.context_engine.segments.render import FrozenSkillCatalogBuilder
+
+        startup_builder = FrozenSkillCatalogBuilder(
+            skill_engine, builder.skills, context_window_tokens=context_window_tokens,
+            specialist_id=memory_config.agent_id,
+        )
     builders = [
         IdentitySegmentBuilder(
             workspace,
@@ -178,7 +186,7 @@ def build_context_engine(
             user_id=memory_config.user_id,
             memory_top_k=memory_config.memory_top_k,
         ),
-        ActiveSkillsSegmentBuilder(
+        startup_builder if startup_builder is not None else ActiveSkillsSegmentBuilder(
             LegacySkillEngine().build_startup_catalog(builder.skills), get_tool_definitions=get_tool_definitions,
         ),
     ]
@@ -206,7 +214,7 @@ def build_context_engine(
     # hot-path latency. find_skill still searches through ``router``.
     scent = None
     turn_router_on = bool(getattr(skill_forge_config, "skill_router_enabled", True))
-    if router is not None and not turn_router_on:
+    if skill_mode != "v2" and router is not None and not turn_router_on:
         scent = ScentMenu(
             router,
             policy=SkillPolicy.create(
@@ -240,6 +248,10 @@ def build_context_engine(
     # reads; a master switch that is off leaves the engine with neither.
     engine.skills_router = router
     engine.skill_engine = skill_engine if skill_mode in ("shadow", "v2") else None
+    if skill_mode == "v2":
+        engine.skill_startup_builder = startup_builder
+        engine.skill_decision_enabled = lambda: decision_for_skills(live)
+        engine.skill_decision_binding = lambda: resolve_decision_binding(live, provider_pool)
     return engine
 
 

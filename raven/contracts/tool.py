@@ -1,7 +1,7 @@
 """Base class for agent tools."""
 
 from abc import ABC, abstractmethod
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any, Literal, TypedDict
 
@@ -215,6 +215,7 @@ class ToolResult:
     file_change: "FileChange | None" = None
     removed: tuple["FileRemoval", ...] = ()
     written: tuple["FileWrite", ...] = ()
+    metadata: dict[str, Any] = field(default_factory=dict)
 
 
 class ToolOutput(str):
