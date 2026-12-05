@@ -365,7 +365,9 @@ class RecordStore:
         self._path.parent.mkdir(parents=True, exist_ok=True)
         tmp = self._path.with_suffix(self._path.suffix + ".tmp")
         tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-        os.replace(tmp, self._path)
+        from raven.agent.task_board.files import replace
+
+        replace(tmp, self._path)
 
     # ── knowledge bases ───────────────────────────────────────────
 

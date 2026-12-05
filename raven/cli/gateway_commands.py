@@ -404,6 +404,11 @@ def register(app: typer.Typer) -> None:  # noqa: C901 (cc 87: pre-existing, abov
         ),
         verbose: bool = typer.Option(False, "--verbose", "-v", help="Verbose output"),
         config: str | None = typer.Option(None, "--config", help="Path to config file"),
+        role: str = typer.Option(
+            "active",
+            "--role",
+            help="active: own the lane lock and run schedules. standby: read-only, no lock, schedules paused.",
+        ),
         fake_now: str | None = typer.Option(
             None,
             "--fake-now",
@@ -456,9 +461,13 @@ def register(app: typer.Typer) -> None:  # noqa: C901 (cc 87: pre-existing, abov
 
         from raven.gateway.lock import GatewayAlreadyRunningError, acquire, publish_control_endpoint
 
+        if role not in ("active", "standby"):
+            console.print(f"[red]✗[/red] --role must be 'active' or 'standby', not {role!r}")
+            raise typer.Exit(code=2)
         # Held for the whole process; closing/GC of this handle releases the lock.
+        # A standby holds none: that is what lets the active lane gateway keep it.
         try:
-            _lock_handle = acquire(now=time.time())
+            _lock_handle = acquire(now=time.time()) if role == "active" else None
         except GatewayAlreadyRunningError as exc:
             since = datetime.fromtimestamp(exc.info.started_at).strftime("%Y-%m-%d %H:%M:%S")
             console.print(
@@ -678,8 +687,10 @@ def register(app: typer.Typer) -> None:  # noqa: C901 (cc 87: pre-existing, abov
                 term_signalled = True
                 main_task.cancel()
 
-            with suppress(NotImplementedError, RuntimeError, ValueError):
-                asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, _on_term)
+            # SIGTERM plus Windows SIGBREAK (CTRL_BREAK); SIGINT stays with the runner.
+            from raven.gateway.lifecycle import install_shutdown_signals
+
+            restore_signals = install_shutdown_signals(asyncio.get_running_loop(), _on_term)
             # No test runs this closure -- it serves until it is killed -- so
             # what it schedules is pinned by source in
             # tests/test_cli_gateway_commands.py instead.
@@ -1252,8 +1263,51 @@ def register(app: typer.Typer) -> None:  # noqa: C901 (cc 87: pre-existing, abov
                 )
 
             control_dispatcher = Dispatcher()
+            from raven.gateway.lifecycle import GatewayLifecycle, set_gateway_role
+
+            async def _quiesce(grace: float) -> bool:
+                return await _await_idle(_busy, limit_s=grace)
+
+            async def _activate() -> None:
+                from raven.agent.subagent.resume_remote import schedule_remote_resume
+
+                # A standby boot started none of these (claims were paused); each
+                # start() is a no-op when already running.
+                publish_control_endpoint(control_endpoint[0], control_endpoint[1], control_endpoint[2])
+                schedule_remote_resume(agent.subagents)
+                await cron.start()
+                await heartbeat.start()
+                if sentinel_runner is not None:
+                    await sentinel_runner.start()
+
+            async def _detach() -> None:
+                from raven.agent.subagent.resume_remote import pause_remote_resume
+
+                await agent.subagents.detach_remote_runs()
+                await pause_remote_resume()
+
+            def _snapshot() -> dict:
+                page_questions = page_mount.question_broker.pending_count() if page_mount is not None else 0
+                from raven.rpc.methods.turn import any_turn_in_flight
+
+                return {
+                    "active_turns": int(bool(agent.is_processing or (gw_scheduler and gw_scheduler.has_running()))),
+                    "local_dags": agent.subagents.get_running_dag_count(),
+                    "page_questions": page_questions,
+                    "any_turn_in_flight": int(bool(page_mount is not None and any_turn_in_flight())),
+                }
+
+            from raven.home import get_lane_dir
+
+            control_endpoint: list = [None, None, None]
+            lifecycle = GatewayLifecycle(
+                role=role, handle=_lock_handle, snapshot=_snapshot,
+                roots=lambda: [get_lane_dir()], quiesce=_quiesce, activate=_activate, detach=_detach,
+            )
+            set_gateway_role(role)
             register_control_methods(
                 control_dispatcher,
+                lifecycle=lifecycle,
                 channel_manager=channels,
                 request_swap=_reload,
                 status=_status,
@@ -1272,7 +1326,9 @@ def register(app: typer.Typer) -> None:  # noqa: C901 (cc 87: pre-existing, abov
                 control = ControlPlaneServer(await _control_plane_port(), auth_token=control_token)  # pragma: no cover
                 control.bind(control_dispatcher)
                 bound_host, bound_port = await control.start()
-                publish_control_endpoint(bound_host, bound_port, control_token)
+                control_endpoint[:] = [bound_host, bound_port, control_token]
+                if role == "active":  # a standby must not overwrite the owner's endpoint
+                    publish_control_endpoint(bound_host, bound_port, control_token)
                 console.print(f"[green]✓[/green] Control plane: ws://{bound_host}:{bound_port}/ws")
                 await _bind_generation()
                 # The runs a gateway before this one left on registered machines
@@ -1280,7 +1336,8 @@ def register(app: typer.Typer) -> None:  # noqa: C901 (cc 87: pre-existing, abov
                 # generation is bound, so the announce has a spine to go to.
                 from raven.agent.subagent.resume_remote import schedule_remote_resume
 
-                schedule_remote_resume(agent.subagents)
+                if role == "active":
+                    schedule_remote_resume(agent.subagents)
                 await cron.start()
                 await heartbeat.start()
                 if sentinel_runner is not None:
@@ -1325,6 +1382,8 @@ def register(app: typer.Typer) -> None:  # noqa: C901 (cc 87: pre-existing, abov
                 else:
                     raise
             finally:
+                lifecycle.close()
+                restore_signals()
                 # Before anything that waits: a cover still converting holds a
                 # LibreOffice child, and the thread waiting on it would hold the
                 # interpreter open past every teardown below.

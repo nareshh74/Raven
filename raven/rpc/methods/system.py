@@ -425,6 +425,9 @@ async def system_upgrade(params: dict) -> dict:
             command,
         )
 
+    if os.environ.get("RAVEN_MANAGED_BY") == "raven-ctl":
+        raise _refuse("managed", "This Raven is managed by raven-ctl; upgrade it with raven-ctl.", _NO_COMMAND)
+
     if not SERVE.running:
         raise _refuse("not_serving", "system.upgrade is only available while `raven serve` is running")
 

@@ -8,6 +8,7 @@ pool and event sink are placeholders filled in by later sub-steps.
 import asyncio
 import contextlib
 import contextvars
+import os
 import time
 from collections import deque
 from collections.abc import Awaitable, Callable
@@ -664,7 +665,7 @@ class Scheduler:
             # Off-loop (e.g. a channel's ws thread running its own loop) would
             # build the lane on the wrong loop — fail loud, don't bridge silently.
             raise RuntimeError("submit must be called from the scheduler's event loop")
-        if self._draining:
+        if self._draining or os.environ.get("RAVEN_GATEWAY_ROLE") in {"standby", "draining"}:
             logger.info("submit rejected: scheduler draining (origin={})", req.origin)
             raise SchedulerDrainingError("scheduler is draining; new turns are not accepted")
         policy = self._effective_busy(req)
@@ -772,6 +773,13 @@ class Scheduler:
         gateway's reload guard asks this: a cron or sentinel turn mid-tool is
         as much in flight as a user's."""
         return any(lane.running_future() is not None for lane in self._lanes.values())
+
+    def inflight_count(self) -> int:
+        """Accepted turns still running or queued, including a worker between turns."""
+        return sum(
+            max(int(lane.running_future() is not None), int(lane.busy()))
+            for lane in self._lanes.values()
+        )
 
     async def _reap_loop(self) -> None:
         # Self-terminating, like the lane worker: runs while there are lanes to

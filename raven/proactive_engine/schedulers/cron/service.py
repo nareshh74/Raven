@@ -21,7 +21,9 @@ from raven.proactive_engine.schedulers.cron.types import (
     CronStartupDrop,
     CronStore,
 )
+from raven.proactive_engine.schedulers.tick_ledger import TickClaim, TickLedger, WakeGap, autonomous_schedules_enabled
 from raven.utils.atomic_io import atomic_replace
+from raven.utils.pid import pid_alive
 from raven.utils.portable_lock import file_lock
 
 # Stale-claim TTL — if a claim is older than this, another process may steal
@@ -190,6 +192,9 @@ class CronService:
         # kept so the embedding process can surface them to the user (the
         # drop itself only leaves a warning log).
         self.last_startup_drops: list[CronStartupDrop] = []
+        self._ledger = TickLedger(None if os.environ.get("RAVEN_LANE_DIR") else store_path.parent / "ticks.sqlite3")
+        self._wake_gap = WakeGap()
+        self._ledger_recovered = False
 
     def _now_ms(self) -> int:
         """Return current time in ms, honouring fake-clock injection."""
@@ -257,6 +262,7 @@ class CronService:
                             updated_at_ms=j.get("updatedAtMs", 0),
                             delete_after_run=j.get("deleteAfterRun", False),
                             silent_fire_limit=j.get("silentFireLimit", 12),
+                            catchup_window_s=max(0, int(j.get("catchupWindowS", 300))),
                         )
                     )
                 self._store = CronStore(jobs=jobs)
@@ -309,6 +315,7 @@ class CronService:
                     "updatedAtMs": j.updated_at_ms,
                     "deleteAfterRun": j.delete_after_run,
                     "silentFireLimit": j.silent_fire_limit,
+                    "catchupWindowS": j.catchup_window_s,
                 }
                 for j in self._store.jobs
             ],
@@ -319,13 +326,15 @@ class CronService:
 
     async def start(self) -> None:
         """Start the cron service."""
+        if self._running or not autonomous_schedules_enabled():
+            return
         self._running = True
         # Under the store lock: two runners starting at once both rewrite the
         # shared file here, and an unlocked load/recompute/save pair can lose
         # the other runner's update.
         with self._locked():
             self._load_store()
-            self._recompute_next_runs()
+            self._recompute_next_runs(preserve_due=bool(os.environ.get("RAVEN_LANE_DIR", "").strip()))
             self._save_store()
         self._check_missed_foreign()
         self._loop_task = asyncio.create_task(self._run_loop())
@@ -346,7 +355,7 @@ class CronService:
         """
         return not channel or self.allowed_channels is None or channel in self.allowed_channels
 
-    def _recompute_next_runs(self) -> None:
+    def _recompute_next_runs(self, *, preserve_due: bool = False) -> None:
         """Recompute next run times for enabled jobs this runner may own.
 
         Past-due one-shot 'at' reminders are dropped — we don't re-deliver
@@ -373,6 +382,9 @@ class CronService:
         kept = []
         for job in self._store.jobs:
             if not job.enabled or not self._owns_channel(job.payload.channel):
+                kept.append(job)
+                continue
+            if preserve_due and job.state.next_run_at_ms is not None:
                 kept.append(job)
                 continue
             next_run = _compute_next_run(job.schedule, now)
@@ -455,7 +467,8 @@ class CronService:
             except Exception:
                 logger.exception("Cron: wake tick failed; continuing in {}s", _ERROR_BACKOFF_S)
                 await asyncio.sleep(_ERROR_BACKOFF_S)
-            self._check_missed_foreign()
+            if autonomous_schedules_enabled():
+                self._check_missed_foreign()
             delay = self._compute_wake_delay()
             try:
                 await asyncio.wait_for(self._wake_event.wait(), timeout=delay)
@@ -475,7 +488,11 @@ class CronService:
         reason: str | None = None
         cb = job.state.claimed_by_pid
         ca = job.state.claimed_at_ms
-        if cb is not None and cb != os.getpid() and ca is not None and (now - ca) < _CLAIM_TTL_MS:
+        if job.id in self._in_flight and (job.schedule.kind != "at" or self._is_this_run(job)):
+            reason = "already running in this process"
+        elif cb is not None and cb != os.getpid() and ca is not None and (
+            (now - ca) < _CLAIM_TTL_MS or pid_alive(cb)
+        ):
             reason = f"claimed by live peer pid {cb}"
         elif not self._owns_channel(job.payload.channel):
             reason = f"channel '{job.payload.channel}' is outside this runner's partition"
@@ -493,6 +510,8 @@ class CronService:
         Jobs this runner cannot claim (foreign partition, live peer claim)
         are excluded so a due-but-unclaimable job cannot busy-loop us.
         """
+        if not autonomous_schedules_enabled():
+            return _MAX_WAKE_INTERVAL_S
         store = self._load_store()
         now = self._now_ms()
         times = [
@@ -506,46 +525,95 @@ class CronService:
         return min(max(delay_s, 0.0), _MAX_WAKE_INTERVAL_S)
 
     async def _process_due(self) -> None:
-        """Run due jobs once.
-
-        Claim phase (under exclusive lock): reload from disk, pick due jobs
-        this runner may claim, stamp them with this pid+now, save. Execution
-        phase (lock released): run each claimed job; then reacquire the lock
-        to write post-run state and clear the claim.
-        """
+        """Sweep due jobs, committing each claim immediately before dispatch."""
+        if not autonomous_schedules_enabled():
+            return
+        if not self._ledger_recovered:
+            self._ledger.recover_crashed()
+            self._ledger_recovered = True
+        woke = self._wake_gap.sample(self._now_ms())
         my_pid = os.getpid()
-        with self._locked():
-            # Force reread — peer process may have mutated in the meantime.
-            self._store = None
-            self._load_store()
-            if not self._store:
+        now = self._now_ms()
+        job_ids = [job.id for job in self._load_store().jobs if job.state.next_run_at_ms is not None]
+        for job_id in job_ids:
+            if not autonomous_schedules_enabled():
                 return
-
-            now = self._now_ms()
-            my_jobs: list[CronJob] = []
-            for j in self._store.jobs:
-                if not (j.enabled and j.state.next_run_at_ms and now >= j.state.next_run_at_ms):
+            with self._locked():
+                self._store = None
+                store = self._load_store()
+                job = next((entry for entry in store.jobs if entry.id == job_id and entry.enabled), None)
+                if job is None or not self._may_claim(job, now)[0]:
                     continue
-                if not self._may_claim(j, now)[0]:
+                nominal = job.state.next_run_at_ms
+                if nominal is None or nominal > now:
                     continue
-                j.state.claimed_by_pid = my_pid
-                j.state.claimed_at_ms = now
-                self._skip_logged.discard(j.id)
-                my_jobs.append(j)
-            if my_jobs:
+                schedule_id = f"cron:{job.id}"
+                if job.schedule.kind == "at":
+                    nominal = job.schedule.at_ms if job.schedule.at_ms is not None else nominal
+                cutoff = now - job.catchup_window_s * 1000
+                if woke or os.environ.get("RAVEN_LANE_DIR", "").strip() and nominal < cutoff:
+                    nominal = self._catch_up(job, schedule_id, nominal, now, cutoff)
+                    if nominal is None:
+                        self._advance_without_dispatch(job, now)
+                        continue
+                claim = self._ledger.claim(schedule_id, nominal)
+                if claim is None:
+                    return
+                if not isinstance(claim, TickClaim):
+                    if claim == "CLAIMED" and job.state.claimed_by_pid and pid_alive(job.state.claimed_by_pid):
+                        continue
+                    self._advance_without_dispatch(job, now)
+                    continue
+                job.state.claimed_by_pid = my_pid
+                job.state.claimed_at_ms = now
+                self._skip_logged.discard(job.id)
                 self._save_store()
+            await self._run_claimed(job, my_pid, claim)
 
-        for job in my_jobs:
-            await self._run_claimed(job, my_pid)
+    def _catch_up(self, job: CronJob, schedule_id: str, nominal: int, now: int, cutoff: int) -> int | None:
+        """Record expired occurrences and return at most the latest eligible tick."""
+        latest = None
 
-    async def _run_claimed(self, job: CronJob, my_pid: int) -> None:
+        def expired_ticks():
+            nonlocal latest, nominal
+            interval = job.schedule.every_ms if job.schedule.kind == "every" else None
+            while nominal is not None and nominal <= now:
+                if nominal < cutoff and not job.payload.fire_missed:
+                    yield nominal
+                else:
+                    latest = nominal
+                    if interval:
+                        latest += (now - nominal) // interval * interval
+                        break
+                nominal = _compute_next_run(job.schedule, nominal)
+
+        missed = self._ledger.mark_missed(schedule_id, expired_ticks())
+        if missed:
+            logger.warning("Cron: MISSED_HIBERNATION for '{}' ({} expired ticks)", job.name, missed)
+        return latest
+
+    def _advance_without_dispatch(self, job: CronJob, now: int) -> None:
+        job.state.next_run_at_ms = _compute_next_run(job.schedule, now)
+        job.state.claimed_by_pid = None
+        job.state.claimed_at_ms = None
+        if job.schedule.kind == "at":
+            job.enabled = False
+        self._save_store()
+
+    async def _run_claimed(self, job: CronJob, my_pid: int, claim: TickClaim | None = None) -> None:
         """Execute a claimed job and write its run back, the one path for both entrances."""
         self._in_flight[job.id] = job.schedule.at_ms
         try:
             await self._execute_job(job)
+            if claim is not None:
+                self._ledger.finish(claim, "FAILED" if job.state.last_status == "error" else "SUCCEEDED")
             # Shielded so a stop() mid-writeback cannot skip the post-run
             # flush (claim would leak and one-shots could re-fire).
             await asyncio.shield(self._writeback_after_run(job, my_pid))
+        except asyncio.CancelledError:
+            if claim is not None:
+                self._ledger.finish(claim, "INCOMPLETE_CRASH")
+            raise
         finally:
             self._in_flight.pop(job.id, None)
 

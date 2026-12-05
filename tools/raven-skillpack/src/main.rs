@@ -13,15 +13,26 @@ use std::fs;
 use std::io::{self, Read};
 use std::path::PathBuf;
 
+/// Per-lane skillpack dir: `RAVEN_LANE_DIR`, else `RAVEN_HOME`, else `<home>/.raven`.
+fn skillpack_dir_for_home(home: &std::path::Path) -> PathBuf {
+    for var in ["RAVEN_LANE_DIR", "RAVEN_HOME"] {
+        if let Ok(p) = std::env::var(var) {
+            if !p.trim().is_empty() {
+                return PathBuf::from(p).join("skillpack");
+            }
+        }
+    }
+    home.join(".raven").join("skillpack")
+}
+
 fn default_release_dir_for_home(home: &std::path::Path) -> PathBuf {
-    home.join(".raven")
-        .join("skillpack")
+    skillpack_dir_for_home(home)
         .join("releases")
         .join("current")
 }
 
 fn default_db_path_for_home(home: &std::path::Path) -> PathBuf {
-    home.join(".raven").join("skillpack").join("state.sqlite3")
+    skillpack_dir_for_home(home).join("state.sqlite3")
 }
 
 #[derive(Parser)]

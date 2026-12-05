@@ -48,7 +48,7 @@ from raven.config.keys import key_as_written as _spelled
 from raven.config.loader import EXTENSION_KEYS, get_config_path, read_raw_or_raise
 from raven.config.schema import REASONING_EFFORTS
 from raven.providers.registry import PROVIDERS
-from raven.utils.atomic_io import atomic_update
+from raven.config.write_gate import atomic_update
 
 
 class Effect(StrEnum):
@@ -311,9 +311,9 @@ SECTIONS: tuple[Section, ...] = (
                 _E.NEXT_TURN,
                 writer="settings",
             ),
-            Setting("decisionModel.protocol", "Decision wire dialect (unset uses chat and emits an advisory)", "str", _E.NEXT_TURN, writer="settings"),
-            Setting("decisionModel.endpointPath", "Origin-relative native decision endpoint path", "str", _E.NEXT_TURN, writer="settings"),
-            Setting("decisionModel.timeoutSeconds", "Routing deadline override (0.5 to 15 seconds)", "float", _E.NEXT_TURN, writer="settings"),
+            Setting("decisionModel.protocol", "Decision wire dialect (unset uses chat and emits an advisory)", "str", _E.NEXT_TURN, writer="settings", nullable=True),
+            Setting("decisionModel.endpointPath", "Origin-relative native decision endpoint path", "str", _E.NEXT_TURN, writer="settings", nullable=True),
+            Setting("decisionModel.timeoutSeconds", "Routing deadline override (0.5 to 15 seconds)", "float", _E.NEXT_TURN, writer="settings", nullable=True),
             Setting(
                 "decisionModel.useForSpecialists",
                 "Use the decision model to assign tasks to specialists",

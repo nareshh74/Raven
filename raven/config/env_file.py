@@ -83,7 +83,9 @@ def write_env_file() -> Optional[Path]:
     """
     from raven.config.paths import get_env_file, restrict_to_owner
     from raven.config.update_tools import get_web_provider_keys
+    from raven.config.write_gate import require_config_writable
 
+    require_config_writable("exported credentials")
     keys = get_web_provider_keys()
     path = get_env_file()
     if not keys and not path.exists():

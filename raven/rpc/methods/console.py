@@ -1772,7 +1772,7 @@ async def _restart_everos_for_config(loop: Any) -> None:
     ``memory.health``, the frame the page's standing banner already reads --
     success included, because that is the only thing that clears it.
     """
-    from raven_everos.config import everos_root, recorded_slice
+    from raven_everos.config import everos_mode, everos_root, recorded_slice
     from raven_everos.server import DEFAULT_EVEROS_BASE_URL, restart_for_config_change
 
     # Every session that asked, not the one that happened to start the run. The
@@ -1786,6 +1786,9 @@ async def _restart_everos_for_config(loop: Any) -> None:
         _everos_restart["again"] = True
         return
     _everos_restart["running"] = True
+    if everos_mode() != "managed":
+        _everos_restart["running"] = False
+        return
 
     def _report(ok: bool, error: str | None) -> None:
         for target in list(_everos_restart["loops"]):

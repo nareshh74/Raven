@@ -32,6 +32,8 @@ import httpx
 import numpy as np
 from loguru import logger
 
+from raven.home import get_slot_dir
+
 
 def _normalize(mat: np.ndarray) -> np.ndarray:
     norms = np.linalg.norm(mat, axis=-1, keepdims=True)
@@ -130,7 +132,7 @@ class KNNModelRouter:
         # read-only repo asset). Keyed by endpoint + memory path so a different
         # embedder or memory file gets its own cache.
         key = hashlib.sha1(f"{self._embed_url}|{Path(path).resolve()}".encode()).hexdigest()[:16]
-        d = Path.home() / ".raven" / "knn_embcache"
+        d = get_slot_dir() / "knn_embcache"
         try:
             d.mkdir(parents=True, exist_ok=True)
         except Exception:

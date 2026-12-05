@@ -35,6 +35,11 @@ def _held_off(call: Callable[[], T]) -> T:
     return call()
 
 
+def replace(src: Path, dst: Path) -> None:
+    """``os.replace`` retried on Windows ``PermissionError`` (WinError 5/32)."""
+    _held_off(lambda: os.replace(src, dst))
+
+
 def read_text(path: Path) -> str:
     return _held_off(lambda: path.read_text(encoding="utf-8"))
 

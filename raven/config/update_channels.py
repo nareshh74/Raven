@@ -24,7 +24,7 @@ from typing import Any
 from loguru import logger
 
 from raven.config.loader import get_config_path, read_raw_or_raise
-from raven.utils.atomic_io import atomic_update
+from raven.config.write_gate import atomic_update
 
 # The socket: what the host plugs every channel into, whatever the
 # transport. Uniform across the adapters; declared here and pinned by tests.

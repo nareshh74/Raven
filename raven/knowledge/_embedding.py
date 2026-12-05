@@ -95,7 +95,7 @@ def _legacy_everos_config_path() -> Path | None:
     """
     from raven.config.paths import get_data_dir
     from raven.config.raven import load_raven_config
-    from raven.home import get_config_path
+    from raven.home import get_config_path, get_slot_dir
 
     candidates: list[Path] = []
     try:
@@ -105,7 +105,7 @@ def _legacy_everos_config_path() -> Path | None:
         slice_ = {}
     if slice_.get("root"):
         candidates.append(Path(str(slice_["root"])).expanduser())
-    if get_config_path() == Path.home() / ".raven" / "config.json":
+    if get_config_path() == get_slot_dir() / "config.json":
         candidates.append(Path.home() / ".everos" / "raven")
     candidates.append(get_data_dir() / "everos")
 
