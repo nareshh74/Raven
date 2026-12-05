@@ -626,3 +626,79 @@ async def test_organ_glue_derives_active_toolsets_from_tools():
         else:
             assert "local/dbops" not in messages[-1]["content"]
 
+
+@pytest.mark.asyncio
+async def test_frozen_startup_catalog_ignores_uncompacted_session_history_and_reads_token_budget():
+    from raven.context_engine.segments.render import FrozenSkillCatalogBuilder
+    from raven.contracts.assembled import TokenBudget
+
+    always_skill = _skill("alpha", always=True, content="Always-on rule body. " * 400)
+    always_skill.inject = "full"
+    catalog = SimpleNamespace(registry=SimpleNamespace(list_all=lambda: [always_skill]))
+    builder = FrozenSkillCatalogBuilder(_engine(), catalog, context_window_tokens=1_000)
+    builder.tracker = SkillReadTracker()
+
+    raw_history = [{"role": "user", "content": "historical payload " * 2000} for _ in range(40)]
+    ctx = SimpleNamespace(
+        session_key="s-long-raw",
+        session_revision=None,
+        read_only=False,
+        budget=TokenBudget(
+            context_length=200_000,
+            reserved_output=32_768,
+            reserved_tools=2_000,
+            reserved_system=4_000,
+            available_history=161_232,
+        ),
+        session_messages=raw_history,
+    )
+    seg = await builder.build(ctx)
+    assert "local/alpha" in seg.meta["active_full_skill_ids"]
+    assert "Always-on rule body." in seg.text
+
+    tight_ctx = SimpleNamespace(
+        session_key="s-tight-real-budget",
+        session_revision=None,
+        read_only=False,
+        budget=TokenBudget(
+            context_length=500,
+            reserved_output=450,
+            reserved_tools=0,
+            reserved_system=0,
+            available_history=50,
+        ),
+        session_messages=[],
+    )
+    with pytest.raises(ValueError, match="exceed model context safety margin"):
+        await builder.build(tight_ctx)
+
+
+@pytest.mark.asyncio
+async def test_organ_glue_reads_token_budget_context_length():
+    from raven.agent.loop.organ_glue import OrganGlueMixin
+    from raven.contracts.assembled import TokenBudget
+
+    class Host(OrganGlueMixin):
+        pass
+
+    big_skill = _skill("big", content="detail word " * 4000)
+    host = Host()
+    host._skill_engine_mode = "v2"
+    host._skill_read_tracker = SkillReadTracker()
+    host.tools = SimpleNamespace(tool_names=lambda: [])
+    host.context = SimpleNamespace(skills=SimpleNamespace(registry=SimpleNamespace(list_all=lambda: [big_skill])))
+    host.context_engine = SimpleNamespace(skill_engine=_engine())
+    host.workspace = None
+    host.context_window_tokens = 200_000
+    host._last_token_budget = TokenBudget(
+        context_length=4096,
+        reserved_output=1024,
+        reserved_tools=0,
+        reserved_system=0,
+        available_history=3072,
+    )
+    messages = [{"role": "user", "content": "/big inspect"}]
+    await host._apply_turn_skill_routing("s-budget", "/big inspect", messages)
+    assert "CONTEXT_OVERFLOW" in messages[-1]["content"]
+
+
