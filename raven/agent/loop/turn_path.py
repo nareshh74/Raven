@@ -120,6 +120,7 @@ from raven.agent.loop.recovery import (
     empty_retry_delay,
     has_thinking_to_refeed,
     leaves_think_block_open,
+    looped,
     next_step_down,
     reasoning_excerpt,
     reply_kind,
@@ -157,6 +158,8 @@ from raven.providers.base import bound_llm_detail, canonical_llm_error, llm_erro
 from raven.providers.deadline import Deadline, LLMDeadlineExceeded, llm_deadline
 from raven.providers.first_byte import first_byte_budget
 from raven.providers.relay import RelayFaultError
+from raven.providers.reasoning_loop import LOOP_REDIRECT_NOTE, MAX_LOOP_REDIRECTS
+from raven.providers.text_tool_calls import recover_text_tool_calls
 from raven.providers.tool_calls import openai_tool_call
 from raven.session.manager import BUDGET_STOP_TURN_AT, OUTPUT_LIMIT_TURN_AT, SessionWriterConflictError
 from raven.session.refs import cap_tool_result, tool_result_view
@@ -203,6 +206,11 @@ def _scrubbed_blocks(arguments: Any, blocks: Any, *, agent_output: bool = False)
     return blocks if agent_output else scrub_tool_blocks(arguments, blocks)
 
 
+def _llm_failure_category(verdict: ErrorClassification | None) -> str:
+    """The category a model call the loop gave up on is recorded by."""
+    return verdict.category if verdict is not None else "unknown"
+
+
 def _llm_failure_detail(content: str | None, verdict: ErrorClassification | None) -> str:
     """The one line a model call the loop gave up on is reported by.
 
@@ -219,7 +227,7 @@ def _llm_failure_detail(content: str | None, verdict: ErrorClassification | None
     text = (content or "").strip()
     if text:
         return text if parse_llm_error(text) is not None else bound_llm_detail(text)
-    category = verdict.category if verdict is not None else "unknown"
+    category = _llm_failure_category(verdict)
     return canonical_llm_error(category, None, "the provider gave no detail")
 
 
@@ -805,6 +813,16 @@ _TURN_TRANSIENT_KEYS = ("_recovery_synthetic", ATTACHED_IMAGE_KEY)
 # to say which one the reader got.
 _ITERATION_CAP_FROM_LOOP = object()
 
+# The reply room at or below which the wrap-up steps one rung down. 7389 is the
+# p95 of a recorded call's total output -- reasoning included, not just the
+# visible reply -- over 4437 ``llm.call`` events (see the note on
+# ``rates.MAX_OUTPUT_TOKENS_PER_ITERATION``), and 8192 is the next power of two
+# above it. A ceiling this size therefore leaves the calls past that mark almost
+# no headroom once the model has thought. It is a cheap pre-downgrade, not the
+# whole fix: the recorded wrap-up failure behind the empty-length retry below
+# spent all 32768 tokens of its room on reasoning, far above this line.
+_TIGHT_SYNTHESIS_ROOM_TOKENS = 8_192
+
 #: Keys this loop adds to a row after that row may already be on disk. A
 #: turn_meta restates these and nothing else: a stored row is not always the
 #: row the loop holds (tool bodies are truncated on the way in).
@@ -862,6 +880,7 @@ _GIVEN_UP_ONCE_ANSWERED = frozenset(
 # The moves that ask the model again about the reply in hand, counted per step and kind for the failure texts.
 _ASKS_AGAIN = frozenset(
     {
+        RecoveryAction.REDIRECT,
         RecoveryAction.PREFILL,
         RecoveryAction.NUDGE,
         RecoveryAction.RETRY,
@@ -936,6 +955,38 @@ def _reasoning_wire_keys(provider: Any, model: str | None) -> Any:
     return shape
 
 
+def _step_down_synthesis_effort(
+    provider: Any,
+    model: str | None,
+    current: str | None,
+    levels: tuple[str, ...] | None,
+) -> str | None:
+    """The next rung below ``current`` that this model declares, or None to stay.
+
+    The wrap-up borrows Empty-Response Recovery's owner (``next_step_down``)
+    instead of inventing a second ordering: a rung is only ever *below* the one
+    the call just used, ``None`` (nothing below -- ``low`` is the floor) and an
+    unstated effort (the provider's default, not "off") both mean stay, and
+    ``wire_keys`` keeps a rung the provider would serialize like ``current``
+    from being paid for again. A model that does not declare the rung is not
+    sent it: an unreadable table fails open, as it does on every other
+    fallback hop.
+
+    ``levels`` is what the model declares -- the turn's own overlay included
+    (``_model_effort_levels``), so a model LiteLLM's table does not carry
+    still declares the rungs it takes. None is the table being unreadable,
+    which fails open.
+    """
+    if not (isinstance(current, str) and current.strip()):
+        return None
+    rung = next_step_down(current, _reasoning_wire_keys(provider, model))
+    if rung is None:
+        return None
+    if levels is not None and rung not in levels:
+        return None
+    return rung
+
+
 def _file_unanswered(messages: list[dict]) -> None:
     """Append one notice for questions this turn could not put to anyone.
 
@@ -1003,8 +1054,8 @@ def _taken_back_whole(messages: list[dict], skip: int) -> bool:
     return taken
 
 
-def _turn_trace_id() -> str | None:
-    """The trace id of the ``session.turn`` span this code runs directly inside.
+def _turn_span() -> trace.Span | None:
+    """The ``session.turn`` span this code runs directly inside, when there is one.
 
     With tracing off, ``instrument`` calls the turn without opening a span or
     touching the current-span slot, so the slot may still hold the span of
@@ -1013,9 +1064,19 @@ def _turn_trace_id() -> str | None:
     if not tracing_config.enabled():
         return None
     span = trace.current_span()
-    if isinstance(span, trace.Span) and span.name == "session.turn" and span.trace_id:
-        return span.trace_id
-    return None
+    return span if isinstance(span, trace.Span) and span.name == "session.turn" else None
+
+
+def _turn_trace_id() -> str | None:
+    """The trace id of the ``session.turn`` span this code runs directly inside."""
+    span = _turn_span()
+    return span.trace_id if span is not None and span.trace_id else None
+
+
+def _record_turn_end(outcome: LoopOutcome) -> None:
+    """Put how the turn ended on its ``session.turn`` span, for a trajectory to be read from."""
+    if (span := _turn_span()) is not None:
+        semconv.turn_end(span, stopped_by=outcome.stopped_by, failure=outcome.failure)
 
 
 def _autopilot_guard():
@@ -1212,6 +1273,10 @@ class TurnPathMixin:
 
         usage = normalize_usage(response.usage)
         usage.pop("total_tokens")
+        if looped(response) and not response.usage:
+            # Stopped by closing its stream, before the usage frame came: what the
+            # call read and wrote is unknown, and a zero would book it as free.
+            usage.update(input_tokens=None, output_tokens=None)
         return UsageSnapshot(model=model, session_key=session_key or None, **usage)
 
     def _reply_room(self, messages: list[dict], tools: list[dict] | None, model: str | None) -> int | None:
@@ -1341,22 +1406,48 @@ class TurnPathMixin:
         # longest, so it is sized to the room beside it like any other call.
         if reply_room := self._reply_room(synth_messages, None, model):
             effort_kwargs["max_tokens"] = reply_room
-            if (
-                reply_room <= 8_192
-                and isinstance(reasoning_effort, str)
-                and reasoning_effort.strip().lower() in {"medium", "high", "xhigh", "max"}
-            ):
-                effort_kwargs["reasoning_effort"] = "low"
+        if synthesis_policy is not None:
+            if synthesis_policy.reasoning_effort is not None:
+                effort_kwargs["reasoning_effort"] = synthesis_policy.reasoning_effort
+            if synthesis_policy.max_tokens:
+                effort_kwargs["max_tokens"] = min(
+                    reply_room or synthesis_policy.max_tokens, synthesis_policy.max_tokens
+                )
+        # What this model declares, the turn's own overlay included: a model
+        # LiteLLM's table does not carry still declares the rungs it takes, and
+        # a rung it does not declare is never sent to it.
+        levels = self._model_effort_levels(model or "", getattr(self.provider, "provider_name", "") or "")
+        # The tight room is the ceiling this call carries: a product's own cap
+        # on the wrap-up can make it tight, and the room beside the transcript
+        # is only what the turn would have allowed. The effort it starts from
+        # is the one the call will send -- a product's, when it named one.
+        room = effort_kwargs.get("max_tokens")
+        if room is not None and room <= _TIGHT_SYNTHESIS_ROOM_TOKENS:
+            tighter = _step_down_synthesis_effort(self.provider, model, effort_kwargs["reasoning_effort"], levels)
+            if tighter is not None:
+                effort_kwargs["reasoning_effort"] = tighter
 
         synthesis_deadline = (
             Deadline(time.monotonic() + self._llm_deadline_seconds) if self._llm_deadline_seconds is not None else None
         )
 
-        async def _invoke(rows: list[dict], call_kwargs: dict[str, Any], *, stream: bool) -> LLMResponse:
+        async def _invoke(
+            rows: list[dict],
+            call_kwargs: dict[str, Any],
+            *,
+            stream: bool,
+            stream_reasoning: bool = True,
+        ) -> LLMResponse:
             async with llm_deadline(synthesis_deadline):
-                return await _invoke_within_deadline(rows, call_kwargs, stream=stream)
+                return await _invoke_within_deadline(rows, call_kwargs, stream=stream, stream_reasoning=stream_reasoning)
 
-        async def _invoke_within_deadline(rows: list[dict], call_kwargs: dict[str, Any], *, stream: bool) -> LLMResponse:
+        async def _invoke_within_deadline(
+            rows: list[dict],
+            call_kwargs: dict[str, Any],
+            *,
+            stream: bool,
+            stream_reasoning: bool = True,
+        ) -> LLMResponse:
             with _llm_purpose("main"):
                 if stream:
                     return await self._llm_call_stream(
@@ -1364,7 +1455,7 @@ class TurnPathMixin:
                         tools=None,
                         model=model,
                         on_token_delta=on_token_delta,
-                        on_reasoning_delta=on_reasoning_delta,
+                        on_reasoning_delta=on_reasoning_delta if stream_reasoning else None,
                         **call_kwargs,
                     )
                 return await self.provider.chat_with_retry(
@@ -1378,14 +1469,21 @@ class TurnPathMixin:
         async def _call_with_length_retry(rows: list[dict], *, stream: bool) -> tuple[LLMResponse, str]:
             response = await _invoke(rows, effort_kwargs, stream=stream)
             text = (self._strip_think(response.content) or "") if response.finish_reason != "error" else ""
-            if not text and response.finish_reason == "length" and effort_kwargs.get("reasoning_effort"):
-                logger.warning(
-                    "Early-exit synthesis hit length with no visible text (reasoning_effort={}); retrying without reasoning_effort",
-                    effort_kwargs["reasoning_effort"],
-                )
-                retry_kwargs = {**effort_kwargs, "reasoning_effort": None}
-                response = await _invoke(rows, retry_kwargs, stream=stream)
-                text = (self._strip_think(response.content) or "") if response.finish_reason != "error" else ""
+            # A context-window cut is not the output ceiling: less thinking
+            # cannot make the prompt fit, so that re-ask only bills it again.
+            if not text and response.finish_reason == "length" and response.truncation_reason != "context_window":
+                rung = _step_down_synthesis_effort(self.provider, model, effort_kwargs.get("reasoning_effort"), levels)
+                if rung is not None:
+                    logger.warning(
+                        "Early-exit synthesis hit length with no visible text (reasoning_effort={}); stepping down to {}",
+                        effort_kwargs.get("reasoning_effort"),
+                        rung,
+                    )
+                    retry_kwargs = {**effort_kwargs, "reasoning_effort": rung}
+                    # The first attempt's reasoning was already shown; a second
+                    # copy of it would read as the model thinking twice.
+                    response = await _invoke(rows, retry_kwargs, stream=stream, stream_reasoning=False)
+                    text = (self._strip_think(response.content) or "") if response.finish_reason != "error" else ""
             return response, text
 
         if synthesis_policy is not None:
@@ -1411,6 +1509,11 @@ class TurnPathMixin:
                             text = revised
                     except Exception as exc:
                         logger.warning("Early-exit synthesis repair failed: {}", exc)
+            if not text and synthesis_policy.salvage is not None:
+                try:
+                    text = await synthesis_policy.salvage(messages) or ""
+                except Exception as exc:
+                    logger.warning("Early-exit synthesis salvage failed: {}", exc)
             if not text:
                 text = fallback or _MAX_ITER_STATIC_FALLBACK.format(n=cap or "unbounded")
                 if synthesis_policy.format_fallback is not None:
@@ -1499,6 +1602,24 @@ class TurnPathMixin:
         if isinstance(message_tool, MessageTool) and message_tool.sent_in_turn:
             return True
         return _delivered_files(turn_rows)
+
+    def _taken_at_its_word(
+        self, status: str, kind: ReplyKind, text: str | None, *, log: TurnLog | None, messages: list[dict], start: int
+    ) -> tuple[str, str | None]:
+        """How a reply with nothing in it is recorded when recovery is switched off.
+
+        The loop takes it at its word and the caller fails the turn on it, so
+        it is named as the failure recovery would have reported had it been
+        on: the name is the failure's, not the configuration's. A reply a tool
+        answered for is not a failure -- the delivery was the answer. A turn a
+        budget or the host's request then ends is recorded by that instead:
+        the exhaustion path clears what is named here.
+        """
+        if text is not None:
+            return status, None
+        if self._answered_by_tool((log.messages() if log is not None else messages)[start:]):
+            return status, None
+        return "error", kind.name.lower()
 
     async def _run_agent_loop(  # noqa: C901 (cc 100: pre-existing, above the ceiling)
         self,
@@ -1628,6 +1749,7 @@ class TurnPathMixin:
         status = "completed"
         error_detail: str | None = None
         error_full: str | None = None
+        failure: str | None = None
         # Set with the failure when the model produced nothing at all, which is
         # what tells a caller an empty run from one that failed in some other way.
         no_output = False
@@ -2358,6 +2480,19 @@ class TurnPathMixin:
                         break
                 # Read inside the bind: the count belongs to it and ends with it.
                 recorded_at_seam = usage_record.recorded_inbound()
+            shown = response.content
+            if (recovered := recover_text_tool_calls(response, call_tools)) is not None:
+                logger.warning(
+                    "text-tool-calls: read {} <use_mcp_tool> block(s) in the reply as calls to {}",
+                    len(recovered.tool_calls),
+                    ", ".join(call.name for call in recovered.tool_calls),
+                )
+                response = recovered
+                shown = self._strip_think(response.content)
+                # A streamed reply already sits in the draft with its blocks; an unstreamed one
+                # reaches the draft only below, so restating it too would show it twice.
+                if draft is not None and not unstreamed:
+                    draft.restate(shown)
             if response.tool_calls:
                 decision_deadline = None
             if unstreamed and response.finish_reason != "error":
@@ -2366,8 +2501,8 @@ class TurnPathMixin:
                 # delta passes, so a marker is still held and a reply still reaches the reader once.
                 if on_reasoning_delta is not None and response.reasoning_content:
                     await on_reasoning_delta(response.reasoning_content)
-                if (sink := draft or gate or downstream) is not None and response.content:
-                    await sink(response.content)
+                if (sink := draft or gate or downstream) is not None and shown:
+                    await sink(shown)
             if response.finish_reason != "error" and (note := getattr(self.context_engine, "note_request", None)):
                 # What went out and was answered, for a history strategy that
                 # summarises by replaying it (its prefix is what is cached).
@@ -2389,14 +2524,13 @@ class TurnPathMixin:
                 if gate is not None:
                     await gate.finish()
                 response.content = cut_reasoning_head(response.content)
-            if response.tool_calls:
+            if response.tool_calls and draft is None and silence_gate is not None:
                 # A preamble beside tool calls is not the answer a hook holds back
                 # as final, nor a reply a marker could be, and holding it would
-                # park it for the whole tool run.
-                if draft is not None:
-                    await draft.release()
-                if silence_gate is not None:
-                    await silence_gate.release()
+                # park it for the whole tool run. A held draft waits only for the
+                # hooks that read the calls before they run (released there): one
+                # of them can still end the turn on a reply in the preamble's place.
+                await silence_gate.release()
             _log_what_the_model_said(response)
             # TokenWise after-hook: strategies observe the response for
             # usage tracking, budget enforcement, etc. Errors are swallowed.
@@ -2543,6 +2677,8 @@ class TurnPathMixin:
                     hook_ctx.response = response
                     decision = await self.hooks.before_execute_tools(hook_ctx)
                     if _hook_rollback(decision):
+                        if draft is not None:
+                            draft.discard()
                         continue
                     _land_hook_note(decision)
                     if decision.short_circuit_result is not None:
@@ -2550,9 +2686,26 @@ class TurnPathMixin:
                         # an assistant message whose tool_calls never executed
                         # leaves dangling calls that strict providers reject.
                         final_content = str(decision.short_circuit_result)
+                        replacement = decision.short_circuit_result
+                        if draft is not None:
+                            # The preamble was held, so the reader is given the reply
+                            # the turn keeps in its place, as the record is.
+                            if isinstance(replacement, str):
+                                draft.restate(replacement, as_written=True)
+                            await draft.release()
+                            if silence_gate is not None:
+                                await silence_gate.release()
+                        elif isinstance(replacement, str) and downstream is not None:
+                            # Nothing held it: the preamble has streamed, and a streamed
+                            # turn sends no closing text, so the reply follows it.
+                            await downstream(("\n\n" if (said_beside or "").strip() else "") + replacement)
                         messages = self.context.add_assistant_message(messages, final_content)
                         _stamp_context_used(messages, response, measured_parts)
                         break
+                if draft is not None:
+                    await draft.release()
+                    if silence_gate is not None:
+                        await silence_gate.release()
                 # Blocking a call is handled where the call is: the
                 # branch below refuses it and cancels the siblings the
                 # model wrote beside it. The only answer that has to
@@ -2983,6 +3136,7 @@ class TurnPathMixin:
                             **({"detail": abort_reason} if abort_reason else {}),
                         }
                     final_content = _ABORTED_ACTION_REPLY
+                    stopped_by = "action_blocked"
                     if on_notice is not None:
                         # Not staged the way the retry notice is: this notice IS
                         # the turn's answer, so abandoning it on a wedged outlet
@@ -3062,6 +3216,11 @@ class TurnPathMixin:
                     _land_hook_note(decision)
                     if decision.short_circuit_result is not None:
                         final_content = str(decision.short_circuit_result)
+                        # The step's words went out before its calls ran, and a streamed
+                        # turn sends no closing text: the reply that ends the turn follows
+                        # them for the reader, as it follows them in the record.
+                        if isinstance(decision.short_circuit_result, str) and downstream is not None:
+                            await downstream(("\n\n" if (said_beside or "").strip() else "") + final_content)
                         messages = self.context.add_assistant_message(messages, final_content)
                         break
                 prev_had_tool_calls = True
@@ -3133,6 +3292,7 @@ class TurnPathMixin:
                     logger.error("LLM returned error: {}", (clean or "")[:200])
                     final_content = clean or "Sorry, I encountered an error calling the AI model."
                     status = "error"
+                    failure = _llm_failure_category(verdict)
                     error_detail = _llm_failure_detail(clean, verdict)
                     error_full = response_failure_text(clean, response.call_record)
                     _stamp_context_used_on_kept(messages, response, measured_parts)
@@ -3201,6 +3361,7 @@ class TurnPathMixin:
                     next_rung=next_rung,
                     fallback_left=bool(fallbacks_left),
                     resend_budget=resends_allowed,
+                    looping=looped(response),
                 )
                 answered_by_tool = False
                 if action in _GIVEN_UP_ONCE_ANSWERED:
@@ -3221,6 +3382,23 @@ class TurnPathMixin:
                     action = RecoveryAction.COMPLETE
                 if action in _ASKS_AGAIN:
                     recovery.step_asks[kind] += 1
+                if action is RecoveryAction.REDIRECT:
+                    recovery.redirects += 1
+                    logger.warning(
+                        "empty-recovery: reasoning went in circles; dropping it and asking for the next step {}/{}",
+                        recovery.redirects,
+                        MAX_LOOP_REDIRECTS,
+                    )
+                    # The looping thought is not carried: re-fed, it is continued. The
+                    # (empty) assistant keeps the note from following a tool result.
+                    _drop_trailing_prefills(messages)
+                    messages = self.context.add_assistant_message(messages, "(empty)")
+                    messages[-1]["_recovery_synthetic"] = True
+                    messages.append({"role": "user", "content": LOOP_REDIRECT_NOTE, "_recovery_synthetic": True})
+                    prev_had_tool_calls = False
+                    await _announce_wait("thinking_only")
+                    iteration -= 1
+                    continue
                 if action is RecoveryAction.PREFILL:
                     recovery.prefills += 1
                     logger.warning(
@@ -3374,6 +3552,7 @@ class TurnPathMixin:
                         no_output = False
                         final_content = error_detail
                         status = "error"
+                        failure = kind.name.lower()
                         break
                     # Cut at the ceiling with nothing in it: the model is told so
                     # and given more room. Effort is left alone -- there was no
@@ -3429,6 +3608,7 @@ class TurnPathMixin:
                     # reaches this branch.
                     final_content = error_detail
                     status = "error"
+                    failure = kind.name.lower()
                     break
 
                 # A continuation that came back a marker on its own has nothing to add.
@@ -3492,6 +3672,10 @@ class TurnPathMixin:
                             draft.discard()
                         continue
                     if draft is not None:
+                        # A reply a hook replaced reaches the reader as replaced: a streamed
+                        # turn sends no closing text, so what is held is all the reader gets.
+                        if isinstance(decision.short_circuit_result, str):
+                            draft.restate(decision.short_circuit_result, as_written=True)
                         await draft.release()
                     await _settle_silence(silence_gate, silent=ends_silent, dropped_marker=dropped_marker)
                     _land_hook_note(decision)
@@ -3534,6 +3718,9 @@ class TurnPathMixin:
                 # Reachable with no text only when recovery is switched off, or
                 # when the message tool had already answered.
                 no_output = not clean
+                status, failure = self._taken_at_its_word(
+                    status, kind, clean, log=turn_log, messages=messages, start=turn_start_idx
+                )
                 ended_answered = answered_by_tool
                 break
 
@@ -3572,6 +3759,7 @@ class TurnPathMixin:
             final_content = await _end_on_the_partial(response)
             # The budget stopped it, so it is interrupted even when its reply is the marker,
             # as a wrap-up that is one is.
+            # No ``failure`` to clear: a partial makes ``final_content`` a string, and failure needs a textless reply.
             status = "interrupted"
         elif exhausted:
             if reporting:
@@ -3594,6 +3782,9 @@ class TurnPathMixin:
             #      canned apology. Synthesis falls back to a static message
             #      internally if the call fails, so the turn never ends empty.
             status = "completed" if reporting else "interrupted"
+            # The budget or the host's request ended the turn, not the reply it was
+            # holding when the room ran out: that reply is not a failure of its own.
+            failure = None
             # The wrap-up is the turn's last reply, so it may be a Silence Marker as an
             # answer may: its stream is held back as the answering call's is, and a
             # marker ends the turn silent.
@@ -3671,7 +3862,8 @@ class TurnPathMixin:
             # Written for every turn, not only an answerless one. "This turn was cut
             # short" is not recoverable from ``status``: the iteration cap, a stalled
             # tool and a spent wall clock all land on ``interrupted``, and the wrap-up
-            # reply they produce reads as an ordinary answer to everything downstream.
+            # reply they produce reads as an ordinary answer to everything downstream;
+            # the host's report request and a tool's refusal land on ``completed``.
             # Ints and None only -- an observer chain that keeps scalars by type drops a
             # float without a word.
             #
@@ -3687,6 +3879,7 @@ class TurnPathMixin:
                 "attempt": attempt,
                 "iterations": iteration,
                 "stopped_by": stopped_by,
+                "failure": failure,
                 "wall_clock_budget_s": int(budgets.wall_clock_seconds) if budgets.wall_clock_seconds else None,
                 "turn_elapsed_s": int(monotonic() - turn_t0),
             }
@@ -3725,6 +3918,8 @@ class TurnPathMixin:
 
         outcome = LoopOutcome(
             status=status,
+            stopped_by=stopped_by,
+            failure=failure,
             error=error_detail,
             error_full=error_full,
             no_output=no_output,
@@ -4464,6 +4659,9 @@ class TurnPathMixin:
                     final_content, _, turn_window, outcome = await _attempt(
                         _seed_for_the_rerun(live["log"].messages()), attempt_no
                     )
+                # Here and not where the loop ends: an attempt a rerun discarded is not what
+                # the turn ended on, and the span is the turn's.
+                _record_turn_end(outcome)
                 # Session-level because this turn may persist no assistant row at
                 # all -- a turn whose whole budget went to reasoning has no
                 # message to hang a record on. Stamped with the index this turn's

@@ -52,7 +52,7 @@ import httpx
 from loguru import logger
 
 from raven.contracts.tool import Tool
-from raven.security.network import validate_url_target
+from raven.security.network import judge_under_deadline, resolver_timeout_reason, validate_url_target
 from research_flow.support.evidence_round import EvidenceRound
 from research_flow.support.harness_text import search_closed_notice
 from raven.utils.win_env import host_env as _host_env
@@ -1522,6 +1522,32 @@ def fetch_result_ok(out: object) -> bool:
 #: nothing" should not be able to disagree.
 _THIN_PAGE_CHARS = 400
 
+# The reader's header carries when it saw or re-rendered the page, which for an arXiv paper
+# is often months after submission (2602.20722 read as 24 Aug 2026), and the model took it
+# as the publication date. An arXiv ID's first four digits are the first version's year
+# and month, so the date is read from the ID instead.
+_PAGE_TIME_RE = re.compile(r"^Published Time:[ \t]*(.+)$", re.M)
+_PAGE_TIME_LABEL = "Page timestamp (when the page was crawled or rendered, not when the work was published): "
+_ARXIV_ID_RE = re.compile(
+    r"^https?://(?:www\.)?(?:arxiv\.org|alphaxiv\.org|huggingface\.co/papers)/"
+    r"(?:(?:abs|pdf|html|overview)/)?(\d{2})(0[1-9]|1[0-2])\.\d{4,5}",
+    re.I,
+)
+
+
+def first_version(url: str) -> str | None:
+    """``YYYY-MM`` of an arXiv paper's first version, read from the ID in ``url``."""
+    m = _ARXIV_ID_RE.match(url)
+    return f"20{m.group(1)}-{m.group(2)}" if m else None
+
+
+def _dated(url: str, text: str) -> tuple[str, dict[str, str]]:
+    """``text`` with the reader's page time named for what it is, and the arXiv month as a result field."""
+    text = _PAGE_TIME_RE.sub(lambda m: _PAGE_TIME_LABEL + m.group(1), text)
+    month = first_version(url)
+    return text, ({"first_version": month} if month else {})
+
+
 #: How many rewrites one fetch may try. The chains below are two deep at most, and a
 #: budget states the cost in the file rather than leaving it to the length of a table.
 _FALLBACK_LIMIT = 2
@@ -1970,11 +1996,21 @@ class WebFetchTool(Tool):
             )
         # Off the event loop: ``socket.getaddrinfo`` is synchronous and can hang for
         # seconds on a slow resolver, and one process serves every session's turn.
-        is_valid, error_msg = await asyncio.to_thread(_judge_fetch_target, url)
+        # The deadline refuses rather than allows: a resolver that never answers
+        # is not a reason to fetch unchecked.
+        verdict = await judge_under_deadline(_judge_fetch_target, url)
+        if verdict is None:
+            is_valid, error_msg, retryable = False, resolver_timeout_reason(), True
+        else:
+            is_valid, error_msg = verdict
+            retryable = False
         if not is_valid:
             # The same rule as the handlers below: most of these reasons name the
             # hostname, and a reader whose every target is refused is one cause.
-            return json.dumps({"error": "URL validation failed", "detail": error_msg, "url": url}, ensure_ascii=False)
+            envelope = {"error": "URL validation failed", "detail": error_msg, "url": url}
+            if retryable:
+                envelope["retryable"] = True
+            return json.dumps(envelope, ensure_ascii=False)
 
         # "no explicit proxy" is not "direct": with trust_env on, httpx
         # still honours HTTP(S)_PROXY from the environment.
@@ -2025,6 +2061,7 @@ class WebFetchTool(Tool):
         encoding_lost = _encoding_lost(text)
         source_chars = len(text)
         self._record_source(url, text, self.spec.extractor)
+        text, dated = _dated(url, text)
 
         recovery: dict[str, Any] = {}
         target_status, blocked = self._target_verdict(text)
@@ -2060,6 +2097,7 @@ class WebFetchTool(Tool):
                     "source_chars": source_chars,
                     "length": len(extracted),
                     "text": extracted,
+                    **dated,
                     **recovery,
                     **_ledger_only_field(side),
                 },
@@ -2079,6 +2117,7 @@ class WebFetchTool(Tool):
             "truncated": truncated,
             "length": len(text),
             "text": text,
+            **dated,
             **recovery,
         }
         if encoding_lost:
@@ -2106,8 +2145,8 @@ class WebFetchTool(Tool):
         best_text, best_status, served = text, status, url
         tried: list[str] = []
         for candidate in fetch_fallbacks(url)[:_FALLBACK_LIMIT]:
-            is_valid, _error = await asyncio.to_thread(_judge_fetch_target, candidate)
-            if not is_valid:
+            verdict = await judge_under_deadline(_judge_fetch_target, candidate)
+            if verdict is None or not verdict[0]:
                 continue
             tried.append(candidate)
             try:

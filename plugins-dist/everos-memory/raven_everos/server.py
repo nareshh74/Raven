@@ -105,16 +105,20 @@ def _speaks_our_api(base_url: str) -> bool | None:
 
     Probed with a deliberately empty body: a served route rejects that with 422
     (or 400), a missing one answers 404. Either way no memory is written.
-    Returns ``None`` on timeout or transport error so callers do not mistake an
-    unresponsive server for an outdated one.
+
+    Three answers: ``True`` for any status but 404, ``False`` for 404 only, and
+    ``None`` when the request got no status line at all -- an
+    ``httpx.TransportError``: a timeout, a refused or dropped connection, a
+    protocol break. ``/health`` has just answered, so that is a server between
+    states, not an old one. Any other exception propagates: it is not evidence
+    that the server is booting, so filing it as a boot in progress would hide a
+    probe defect behind a notice that promises the problem will clear itself.
     """
     import httpx
 
     try:
         r = httpx.post(f"{base_url}{_API_PROBE_PATH}", json={}, timeout=3.0)
-    except (httpx.TimeoutException, httpx.TransportError):
-        return None
-    except Exception:  # noqa: BLE001 — unexpected probe failure is transient, not proof of 404
+    except httpx.TransportError:
         return None
     return r.status_code != 404
 
@@ -1148,8 +1152,7 @@ async def ensure_everos_server(
             )
         if speaks_api is None:
             raise EverosStillStartingError(
-                f"EverOS server at {base_url} answered /health but timed out or failed "
-                f"on {_API_PROBE_PATH} probe."
+                f"EverOS server at {base_url} answered /health but timed out or failed on {_API_PROBE_PATH} probe."
             )
         from raven_everos.config import everos_root
 
