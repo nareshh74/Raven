@@ -85,8 +85,9 @@ def test_warning_dump_thresholds_rate_limit_and_file_ownership(tmp_path, monkeyp
     detector._last_tick = 0.0
     detector._stopped = Mock()
     detector._stopped.wait.side_effect = [False] * 6 + [True]
-    clock = iter((5.0, 5.1, 15.0, 15.1, 74.9, 75.2))
-    monkeypatch.setattr(mod, "time", SimpleNamespace(monotonic=lambda: next(clock)))
+    clock = iter((0.0, 5.0, 5.1, 15.0, 15.1, 74.9, 75.2))
+    monkeypatch.setattr(mod, "_SUSPEND_SLACK", 1e9)
+    monkeypatch.setattr(mod, "time", SimpleNamespace(monotonic=lambda: next(clock), time=lambda: 0.0))
     outputs = []
 
     def dump(*, file, all_threads):
@@ -120,8 +121,9 @@ def test_dump_error_closes_file_and_keeps_polling(tmp_path, monkeypatch):
     detector._last_tick = 0.0
     detector._stopped = Mock()
     detector._stopped.wait.side_effect = [False, False, True]
-    clock = iter((16.0, 76.0))
-    monkeypatch.setattr(mod, "time", SimpleNamespace(monotonic=lambda: next(clock)))
+    clock = iter((0.0, 16.0, 76.0))
+    monkeypatch.setattr(mod, "_SUSPEND_SLACK", 1e9)
+    monkeypatch.setattr(mod, "time", SimpleNamespace(monotonic=lambda: next(clock), time=lambda: 0.0))
     outputs = []
 
     def dump(*, file, all_threads):
@@ -132,3 +134,34 @@ def test_dump_error_closes_file_and_keeps_polling(tmp_path, monkeypatch):
     detector._watch()
     assert len(outputs) == 2
     assert all(output.closed for output in outputs)
+
+
+def test_suspend_gap_is_not_reported_as_stall(tmp_path, monkeypatch):
+    path = tmp_path / "gateway-hangs.log"
+    real_wall = time.time
+    jumped = threading.Event()
+
+    def wall():
+        # One forward jump of the wall clock, as after OS sleep.
+        return real_wall() + (3600 if jumped.is_set() else 0)
+
+    monkeypatch.setattr(mod.time, "time", wall)
+    monkeypatch.setattr(mod, "_SUSPEND_SLACK", 0.5)
+    logger = Mock()
+    monkeypatch.setattr("loguru.logger.info", logger)
+
+    async def run():
+        watchdog = LoopWatchdog(
+            asyncio.get_running_loop(), path, interval=0.01, poll_interval=0.01, warn_threshold=0.02, threshold=0.05
+        )
+        watchdog.start()
+        await asyncio.sleep(0.1)
+        jumped.set()
+        await asyncio.sleep(0.2)
+        watchdog.stop()
+
+    asyncio.run(run())
+    text = path.read_text(encoding="utf-8")
+    assert "suspend detected" in text
+    assert "stalled" not in text
+    logger.assert_not_called()

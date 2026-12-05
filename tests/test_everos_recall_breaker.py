@@ -226,3 +226,32 @@ async def test_backoff_expiry_requires_health_readiness(monkeypatch):
     await backend.recall("q", user_id="u", top_k=5)
     assert adapter.search.await_count == 2
     assert backend._recall_failures == 0
+
+
+@pytest.mark.asyncio
+async def test_store_breaker_skips_writes_then_recovers(monkeypatch):
+    now = [1000.0]
+    monkeypatch.setattr(mod.time, "monotonic", lambda: now[0])
+    adapter = MagicMock()
+    adapter.memorize = AsyncMock(side_effect=httpx.ReadTimeout("hung"))
+    backend = make_backend(adapter)
+    backend._state = ServiceState.READY
+    backend._flush_every_turns = 2
+    msgs = [{"role": "user", "content": "hi"}]
+    assert await backend.store("s", msgs) is False
+    assert backend._store_retry_at == now[0] + 10
+    backend._state = ServiceState.READY
+    calls = adapter.memorize.await_count
+    turn_counts = backend._turn_counts.copy()
+    last_is_final = backend._last_is_final.copy()
+    assert await backend.store("s", msgs) is False
+    assert adapter.memorize.await_count == calls  # skipped while open
+    assert backend._turn_counts == turn_counts
+    assert backend._last_is_final == last_is_final
+    now[0] += 10
+    adapter.memorize.side_effect = None
+    backend._state = ServiceState.READY
+    assert await backend.store("s", msgs) is True
+    assert backend._store_failures == 0
+    assert backend._turn_counts["s"] == turn_counts["s"] + 1
+    assert adapter.memorize.call_args.kwargs["is_final"] is True

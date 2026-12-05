@@ -84,3 +84,25 @@ async def test_subagent_timeout_and_default(tmp_path):
     backend = RavenLoopBackend(provider=provider, model="stub", agent_home=tmp_path)
     result = await backend.run("go", task_id="t2", workspace=tmp_path, executor=None)
     assert "answer" in result
+
+
+@pytest.mark.asyncio
+async def test_litellm_requests_disable_sdk_retries(monkeypatch):
+    from raven.providers import litellm_provider
+    from raven.providers.litellm_provider import LiteLLMProvider
+
+    seen: list[dict] = []
+
+    async def fake(**kwargs):
+        seen.append(kwargs)
+        raise RuntimeError("stop")
+
+    monkeypatch.setattr(litellm_provider, "acompletion", fake)
+    provider = LiteLLMProvider(api_key="k", default_model="openai/gpt-4o")
+    await provider.chat([{"role": "user", "content": "x"}])
+    try:
+        async for _ in provider.chat_stream([{"role": "user", "content": "x"}]):
+            pass
+    except RuntimeError:
+        pass
+    assert seen and all(kw.get("max_retries") == 0 for kw in seen)

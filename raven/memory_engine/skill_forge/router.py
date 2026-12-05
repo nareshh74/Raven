@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from collections import OrderedDict
 from typing import Any
 
@@ -44,6 +45,15 @@ _HELD_HITS = 256
 
 # find_skill is the only caller on the hot path now; a stalled source costs only itself.
 SOURCE_TIMEOUT_S = 2.5
+# A source that timed out or failed is skipped this long (per router).
+SOURCE_COOLDOWN_S = 60.0
+
+
+def _consume_exception(task: asyncio.Task[Any]) -> None:
+    if not task.cancelled():
+        error = task.exception()
+        if error is not None:
+            logger.warning("skill search task cleanup failed: %s", error)
 
 
 class SkillForgeRouter:
@@ -67,6 +77,7 @@ class SkillForgeRouter:
         self._dedup_by = dedup_by
         self._rrf_k = rrf_k
         self._held: OrderedDict[str, RouterHit] = OrderedDict()
+        self._source_cooldown: dict[str, float] = {}
 
     def add_source(self, source: ForgeSkillSource) -> None:
         """Wire one more source, for a switch that turns memory on.
@@ -109,9 +120,11 @@ class SkillForgeRouter:
         query: str,
         history: list[dict[str, Any]],
         k: int = 5,
+        *,
+        timeout: float | None = None,
     ) -> list[RouterHit]:
         """Fan out to every source concurrently, fuse to top-K."""
-        hits, _ = await self.select_with_status(query, history, k)
+        hits, _ = await self.select_with_status(query, history, k, timeout=timeout)
         return hits
 
     async def select_with_status(
@@ -119,6 +132,8 @@ class SkillForgeRouter:
         query: str,
         history: list[dict[str, Any]],
         k: int = 5,
+        *,
+        timeout: float | None = None,
     ) -> tuple[list[RouterHit], list[str]]:
         """Like :meth:`select`, plus the names of sources that timed out or failed."""
         per_source_k = k * self._over_fetch_factor
@@ -127,7 +142,22 @@ class SkillForgeRouter:
         # ``self._sources`` would pair one source's hits with another's name
         # and weight.
         sources = tuple(self._sources)
-        results = await asyncio.gather(*[self._safe_search(s, query, history, per_source_k) for s in sources])
+        searches = [self._safe_search(source, query, history, per_source_k) for source in sources]
+        if timeout is None or not searches:
+            results = await asyncio.gather(*searches)
+        else:
+            tasks = [asyncio.create_task(search) for search in searches]
+            try:
+                done, pending = await asyncio.wait(tasks, timeout=timeout)
+            finally:
+                for task in tasks:
+                    task.add_done_callback(_consume_exception)
+                    if not task.done():
+                        task.cancel()
+            for source, task in zip(sources, tasks):
+                if task in pending:
+                    self._source_cooldown[source.name] = time.monotonic() + SOURCE_COOLDOWN_S
+            results = [task.result() if task in done and not task.cancelled() else ([], False) for task in tasks]
         per_source = [hits for hits, _ in results]
         unavailable = [s.name for s, (_, ok) in zip(sources, results) if not ok]
         fused = rrf_merge_weighted(
@@ -150,14 +180,19 @@ class SkillForgeRouter:
         history: list[dict[str, Any]],
         k: int,
     ) -> tuple[list[RouterHit], bool]:
+        cooled = self._source_cooldown
+        if time.monotonic() < cooled.get(source.name, 0.0):
+            return [], False
         try:
             return await asyncio.wait_for(source.search(query, history, k), timeout=SOURCE_TIMEOUT_S), True
         except TimeoutError:
+            cooled[source.name] = time.monotonic() + SOURCE_COOLDOWN_S
             # One slow (remote hub) source must not hold the fast local ones
             # past the caller's budget: it counts as empty, the rest still flow.
             logger.warning("skill source %r timed out after %ss; treating as empty", source.name, SOURCE_TIMEOUT_S)
             return [], False
         except Exception as e:
+            cooled[source.name] = time.monotonic() + SOURCE_COOLDOWN_S
             # ``exception()`` writes the traceback; warning-level so a
             # transient blip doesn't spam ``error`` logs but still
             # shows up in normal aggregations.

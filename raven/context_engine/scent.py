@@ -17,7 +17,7 @@ a handful of rules and not a model.
 
 from __future__ import annotations
 
-import asyncio
+import inspect
 import re
 import unicodedata
 from dataclasses import dataclass, field
@@ -44,9 +44,7 @@ _NOVELTY_THRESHOLD = 0.3
 _ANAPHORA_NOVELTY = 0.8
 _WINDOW_USER_MESSAGES = 2
 _QUERY_WINDOW_CAP = 200
-# Assembly sits on the turn's critical path; a slow remote source must cost a
-# missing menu, never a stalled turn. Local BM25 answers in microseconds, so
-# only a remote source can hit this.
+# Assembly sits on the turn's critical path; a slow source must not hold up the menu.
 _BUILD_TIMEOUT_S = 2.0
 
 # Function words and interjections that carry no retrievable intent. Domain
@@ -224,12 +222,13 @@ class ScentMenu:
         binding = self._decision_binding() if self._decision_binding is not None else None
         fetch_k = max(self._top_k * 2, self._top_k) if binding is not None else self._top_k
         try:
-            hits = await asyncio.wait_for(
-                self._router.select(query, history=[], k=fetch_k), timeout=_BUILD_TIMEOUT_S
-            )
-        except TimeoutError:
-            logger.warning("scent menu lookup timed out after {}s; skipping this turn", _BUILD_TIMEOUT_S)
-            return _SILENT
+            select = self._router.select
+            try:
+                inspect.signature(select).bind(query, history=[], k=fetch_k, timeout=_BUILD_TIMEOUT_S)
+            except TypeError:
+                hits = await select(query, history=[], k=fetch_k)
+            else:
+                hits = await select(query, history=[], k=fetch_k, timeout=_BUILD_TIMEOUT_S)
         except Exception:  # noqa: BLE001 - a scent failure must never break assembly
             logger.opt(exception=True).warning("scent menu lookup failed; skipping this turn")
             return _SILENT

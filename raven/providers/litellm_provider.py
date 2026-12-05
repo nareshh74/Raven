@@ -449,6 +449,9 @@ class LiteLLMProvider(LiteLLMShape):
             # timer resets on every chunk), so the awaited call is also wrapped
             # in an asyncio.wait_for wall-clock cap below.
             "timeout": httpx_timeout(self.generation) or self.generation.timeout,
+            # Raven's retry/fallback ladder owns retries; the SDK default (2) would hide
+            # Retry-After sleeps inside a single attempt, beyond the shared deadline.
+            "max_retries": 0,
         }
         if max_tokens is not None:
             kwargs["max_tokens"] = max_tokens
@@ -580,6 +583,9 @@ class LiteLLMProvider(LiteLLMShape):
             # no token counts and downstream cost / context tracking sees zero.
             "stream_options": {"include_usage": True},
             "timeout": httpx_timeout(self.generation) or self.generation.timeout,
+            # Raven's retry/fallback ladder owns retries; the SDK default (2) would hide
+            # Retry-After sleeps inside a single attempt, beyond the shared deadline.
+            "max_retries": 0,
         }
         # Named even when nobody pinned: a silent request is bounded by the far
         # side, at a number this repo can neither report nor move. See
