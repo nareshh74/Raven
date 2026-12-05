@@ -213,7 +213,7 @@ def build_measure_command(
     return cmd
 
 
-def _run_subprocess(cmd: list[str], cwd: str, timeout: float = 45.0) -> subprocess.CompletedProcess[str]:
+def _run_subprocess(cmd: list[str], cwd: str, timeout: float = 110.0) -> subprocess.CompletedProcess[str]:
     env = os.environ.copy()
     env.setdefault("PYTHONUTF8", "1")
     env.setdefault("PYTHONIOENCODING", "utf-8")
@@ -287,7 +287,7 @@ def _check_dashboard(
 class TokenOptimizerTool(Tool):
     """Native Raven tool exposing Token Optimizer diagnostics, sync, cost, and dashboard."""
 
-    timeout_seconds = 60.0
+    timeout_seconds = 120.0
 
     def __init__(
         self,
@@ -497,7 +497,8 @@ class TokenOptimizerTool(Tool):
 
 
 def _tracker_from_ctx(ctx: Any) -> SessionOptimizationTracker:
-    cfg = getattr(ctx, "config", None) or {}
+    raw_cfg = getattr(ctx, "config", None)
+    cfg = raw_cfg if isinstance(raw_cfg, dict) else {}
     services = getattr(ctx, "services", None)
     workspace = getattr(services, "workspace", None)
     scope = str(workspace) if workspace is not None else "default"
@@ -512,12 +513,16 @@ def _tracker_from_ctx(ctx: Any) -> SessionOptimizationTracker:
         enable_read_dedup=bool(cfg.get("read_dedup_enabled", True)),
         enable_mcp_refetch_guard=bool(cfg.get("mcp_refetch_guard_enabled", True)),
     )
-    tracker.set_mcp_servers(cfg.get("mcp_servers") or _host_mcp_servers())
+    tracker.set_mcp_servers(cfg.get("mcp_servers") or _host_mcp_servers(ctx))
     return tracker
 
 
-def _host_mcp_servers() -> tuple[str, ...]:
+def _host_mcp_servers(ctx: Any = None) -> tuple[str, ...]:
     """Configured host `tools.mcp_servers` names, so `mcp_<server>_<tool>` splits authoritatively."""
+    ctx_tools = getattr(getattr(ctx, "config", None), "tools", None)
+    ctx_servers = getattr(ctx_tools, "mcp_servers", None)
+    if ctx_servers is not None:
+        return tuple(ctx_servers)
     try:
         from raven.config.loader import load_config_cached
 
