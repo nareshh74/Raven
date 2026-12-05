@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 import json
-from datetime import datetime
 import sqlite3
 import sys
+from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -24,7 +24,6 @@ from raven.plugins.discover import DiscoveredPlugin, ManifestOrigin  # noqa: E40
 from raven.plugins.manifest import PluginManifest  # noqa: E402
 from raven.plugins.registry import PluginRegistry  # noqa: E402
 from raven.token_wise import usage_context  # noqa: E402
-
 from raven_token_optimizer.gate import (  # noqa: E402
     SessionOptimizationTracker,
     TokenOptimizerToolGate,
@@ -1296,8 +1295,8 @@ def test_session_cost_uses_recorded_cost_for_daily_rollup(tmp_path: Path) -> Non
 
 
 def test_mcp_prefix_ambiguity_passes_through_and_origin_is_authoritative() -> None:
-    from raven_token_optimizer.gate import _is_readonly_mcp_tool
     from raven.mcp.naming import MCPToolRef
+    from raven_token_optimizer.gate import _is_readonly_mcp_tool
 
     srv = frozenset({"acme", "acme_delete"})
     name = "mcp_acme_delete_get_item"
@@ -1347,7 +1346,7 @@ def test_intermediate_tool_only_day_gets_metrics_and_rebuild(tmp_path: Path) -> 
     tel = tmp_path / "tel"
     _write_usage(tel, "2026-12-01", _usage_row("tui:a", "2026-12-01T10:00:00Z", 10))
     _write_usage(tel, "2026-12-03", _usage_row("tui:a", "2026-12-03T10:00:00Z", 10))
-    from raven_token_optimizer.sync import _SessionRollup, _session_payload, _payload_days
+    from raven_token_optimizer.sync import _payload_days, _session_payload, _SessionRollup
 
     r = _SessionRollup(session_key="tui:a")
     r.daily_usage = {"2026-12-01": {}, "2026-12-03": {}}
@@ -1500,4 +1499,28 @@ def test_marker_not_written_when_daily_stats_missing(tmp_path: Path) -> None:
     _sync(tmp_path)  # no aggregate tables in the minimal schema
     led = sqlite3.connect(str(tmp_path / "ledger.sqlite3"))
     assert led.execute("SELECT 1 FROM sync_state WHERE key='aggregate_version'").fetchone() is None
+    led.close()
+
+
+def test_full_sync_upgrades_v2_marker_and_repairs_stored_rows(tmp_path: Path) -> None:
+    trends = _seed_prefix_session(tmp_path, "2026-12-01", "")
+    for f in (tmp_path / "tel").glob("usage-*.jsonl"):
+        f.unlink()
+    c = sqlite3.connect(str(trends))
+    c.execute("DELETE FROM model_daily")
+    c.execute("INSERT INTO model_daily VALUES ('2026-12-01','stale-model',1)")
+    c.execute("UPDATE daily_stats SET total_input=999999 WHERE date='2026-12-01'")
+    c.commit()
+    c.close()
+    led = sqlite3.connect(str(tmp_path / "ledger.sqlite3"))
+    led.execute("INSERT OR REPLACE INTO sync_state (key, value) VALUES ('aggregate_version', '2')")
+    led.commit()
+    led.close()
+    _sync(tmp_path)
+    c = sqlite3.connect(str(trends))
+    assert not c.execute("SELECT 1 FROM model_daily WHERE model='stale-model'").fetchone()
+    assert c.execute("SELECT total_input FROM daily_stats WHERE date='2026-12-01'").fetchone()[0] != 999999
+    c.close()
+    led = sqlite3.connect(str(tmp_path / "ledger.sqlite3"))
+    assert led.execute("SELECT value FROM sync_state WHERE key='aggregate_version'").fetchone()[0] == "3"
     led.close()

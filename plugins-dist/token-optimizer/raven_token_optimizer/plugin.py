@@ -15,7 +15,6 @@ from typing import Any
 
 from raven.agent import workdir as raven_workdir
 from raven.contracts.tool import Tool, ToolResult
-
 from raven_token_optimizer.gate import (
     SessionOptimizationTracker,
     TokenOptimizerToolGate,

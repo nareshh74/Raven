@@ -8,7 +8,6 @@ from pathlib import Path
 from typing import Any
 
 from raven.contracts.loop_hooks import AgentHook, AgentHookContext, HookDecision
-
 from raven_token_optimizer.gate import SessionOptimizationTracker
 from raven_token_optimizer.sync import (
     resolve_ledger_db_path,

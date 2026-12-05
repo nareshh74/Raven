@@ -28,7 +28,7 @@ DEFAULT_SESSIONS_DIR = Path.home() / ".raven" / "workspace" / "sessions"
 DEFAULT_ESTIMATED_USD_PER_MTOK = 3.0
 
 # Bump when the aggregate rebuild changes; sessions' dates are rebuilt once on upgrade.
-_AGGREGATE_VERSION = "2"
+_AGGREGATE_VERSION = "3"
 
 _RAVEN_NAMESPACE = uuid.UUID("a3f0a4b8-5e2a-4c36-9f67-86a4c2a49b10")
 
