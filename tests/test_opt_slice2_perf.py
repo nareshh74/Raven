@@ -112,11 +112,11 @@ async def test_perf3_resolve_auto_subagents_parallel_and_ordered(monkeypatch: py
     }
     tool = _make_dag_tool(rows, {})
 
-    async def fake_select(_binding: Any, task_text: str, _roster: str, _names: list[str]) -> str:
+    async def fake_select(_binding: Any, task_text: str, _roster: str, _names: list[str], **_kw: Any) -> str:
         await asyncio.sleep(0.3)
         return "worker-a" if "even" in task_text else "worker-b"
 
-    monkeypatch.setattr("raven.agent.subagent.dag_tool.select_specialist_with_decision_model", fake_select)
+    monkeypatch.setattr("raven.agent.subagent.assignment.select_specialist_with_decision_model", fake_select)
 
     nodes = [
         {"id": f"n{i}", "subagent": "auto", "node_summary": "even" if i % 2 == 0 else "odd"}
