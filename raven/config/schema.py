@@ -1140,7 +1140,7 @@ class GatewayConfig(Base):
     send_max_retries: int = 3
     # Seconds an in-flight turn may finish within on shutdown; 0.0 restores
     # cancel-immediately.
-    shutdown_grace: float = 5.0
+    shutdown_grace: float = Field(default=30.0, ge=0.0, allow_inf_nan=False)
     watchdog_interval: float = Field(default=0.5, gt=0, allow_inf_nan=False)
     watchdog_poll_interval: float = Field(default=1.0, gt=0, allow_inf_nan=False)
     watchdog_warn_threshold: float = Field(default=5.0, gt=0, allow_inf_nan=False)

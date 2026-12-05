@@ -28,6 +28,9 @@ from raven.contracts.path_policy import CONFIG_FILENAME, DEFAULT_HOME_DIRNAME, H
 __all__ = [
     "SUBAGENT_ENV_VAR",
     "get_config_path",
+    "get_lane_dir",
+    "get_skillpack_dir",
+    "get_slot_dir",
     "is_subagent_process",
     "oauth_home",
     "raven_home",
@@ -55,6 +58,22 @@ def raven_home() -> Path:
     """
     home = os.environ.get(HOME_ENV_VAR, "").strip()
     return Path(home).expanduser() if home else Path.home() / DEFAULT_HOME_DIRNAME
+
+
+def get_slot_dir() -> Path:
+    """Return the process-specific Raven home."""
+    return raven_home()
+
+
+def get_lane_dir() -> Path:
+    """Return shared lane state, or the slot home when unspecified."""
+    lane = os.environ.get("RAVEN_LANE_DIR", "").strip()
+    return Path(lane).expanduser() if lane else get_slot_dir()
+
+
+def get_skillpack_dir() -> Path:
+    """Per-lane skillpack dir (``RAVEN_LANE_DIR`` else the slot home)."""
+    return get_lane_dir() / "skillpack"
 
 
 def oauth_home() -> Path:

@@ -365,6 +365,7 @@ class SubagentManager:
         # Read live by every run's network source; built on first use.
         self._live_config: "LiveConfig | None" = live_config
         self._running_tasks: dict[str, asyncio.Task[None]] = {}
+        self._running_dags: set[str] = set()
         self._session_tasks: dict[str, set[str]] = {}  # session_key -> {task_id, ...}
         # Why a run is being cancelled, by task id: written by the cancel
         # methods just before they cancel and read by the run on its way out.
@@ -948,6 +949,8 @@ class SubagentManager:
         caller yields between it and creating its task, so
         ``adopt_background_run`` checks again.
         """
+        if self._paused:
+            return "Error: delegation is paused; no DAG was started."
         if self._dispatch_closed:
             logger.info("DAG run refused: the host is shutting down")
             return _DAG_SHUTDOWN_REFUSAL
@@ -990,6 +993,11 @@ class SubagentManager:
             logger.info("DAG run {} refused: the host is shutting down; cancelling it unstarted", run_id)
             task.cancel()
             return _DAG_SHUTDOWN_REFUSAL
+        if self._paused:
+            task.cancel()
+            return "Error: delegation is paused; no DAG was started."
+        self._running_dags.add(run_id)
+        task.add_done_callback(lambda _task: self._running_dags.discard(run_id))
         self._track(run_id, task, session_key)
         return None
 
@@ -3043,6 +3051,23 @@ Read it against the plan this instance serves. If it reports finished work, resu
     def get_running_count(self) -> int:
         """Return the number of currently running subagents."""
         return len(self._running_tasks)
+
+    def get_running_dag_count(self) -> int:
+        return len(self._running_dags)
+
+    async def detach_remote_runs(self) -> None:
+        """Close local waiters only; a demoting host has already preserved remote agents."""
+        from raven.acp_client import remote, remote_runs
+
+        if not remote.leaving():
+            raise RuntimeError("Remote agents must be preserved before detaching their waiters")
+        runs = await asyncio.to_thread(remote_runs.pending)
+        live = {
+            run.task_id: task
+            for run in runs
+            if (task := self._running_tasks.get(run.task_id)) is not None and not task.done()
+        }
+        await self._cancel(live, "the gateway handed remote work to its successor")
 
     async def cancel_all(self, *, reason: str = "the gateway stopped or reloaded") -> int:
         """Cancel every subagent still running, across every session.

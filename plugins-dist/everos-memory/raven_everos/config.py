@@ -58,12 +58,21 @@ import shutil
 import tomllib
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import urlparse
 
 import tomli_w
 
 logger = logging.getLogger(__name__)
+
+
+def everos_mode() -> Literal["managed", "attach-only", "disabled"]:
+    """Read RAVEN_EVEROS_MODE; managed retains Raven's normal lifecycle."""
+    mode = os.environ.get("RAVEN_EVEROS_MODE", "managed")
+    if mode not in ("managed", "attach-only", "disabled"):
+        raise ValueError(f"invalid RAVEN_EVEROS_MODE={mode!r}; expected managed, attach-only, or disabled")
+    return mode
+
 
 # Where raven's EverOS home used to live: inside the root EverOS itself
 # defaults to. That squatted on a scope slot of the user's own root --
@@ -220,6 +229,8 @@ def everos_owned() -> bool:
     inferred from the path, and anything raven did not create is treated as not
     ours -- the conservative direction.
     """
+    if everos_mode() != "managed":
+        return False
     slice_ = _recorded_slice()
     if "owned" in slice_:
         return bool(slice_["owned"])

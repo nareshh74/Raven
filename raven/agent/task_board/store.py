@@ -58,6 +58,7 @@ def _clear_vectors(path: Path) -> None:
     connection = sqlite3.connect(path, timeout=5.0)
     try:
         connection.execute("PRAGMA busy_timeout=5000")
+        connection.execute("PRAGMA journal_mode=WAL")
         table = connection.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'vec'").fetchone()
         if table is not None:
             connection.execute("DELETE FROM vec")

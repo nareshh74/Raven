@@ -27,7 +27,7 @@ from raven.config.schema import (
     WebToolsConfig,
     media_section_class,
 )
-from raven.utils.atomic_io import atomic_update
+from raven.config.write_gate import atomic_update
 
 # ---------------------------------------------------------------------------
 # tools.web.search / tools.media.<tool>

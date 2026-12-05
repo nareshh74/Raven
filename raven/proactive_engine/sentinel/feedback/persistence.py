@@ -66,7 +66,9 @@ class JsonStateStore:
                 json.dumps(new_state, ensure_ascii=False, indent=2),
                 encoding="utf-8",
             )
-            os.replace(tmp, self.path)
+            from raven.agent.task_board.files import replace
+
+            replace(tmp, self.path)
             return new_state
 
     def clear(self) -> None:

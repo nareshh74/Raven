@@ -89,6 +89,9 @@ def stored_secret_param_names(playbook: str) -> frozenset[str]:
 
 
 def set_secret_param(playbook: str, name: str, value: str) -> None:
+    from raven.config.readonly import require_config_writable
+
+    require_config_writable("secrets")
     if not value:
         clear_secret_param(playbook, name)
         return
@@ -110,6 +113,9 @@ def set_secret_param(playbook: str, name: str, value: str) -> None:
 
 
 def clear_secret_param(playbook: str, name: str) -> None:
+    from raven.config.readonly import require_config_writable
+
+    require_config_writable("secrets")
     path = _params_path(playbook)
     if not path.exists():
         return

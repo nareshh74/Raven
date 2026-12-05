@@ -54,6 +54,12 @@ from oncall_flow.instrument import (
 from oncall_flow.ledger import Ledger
 from oncall_flow.policy import attempt_key, attempt_no, base_trial
 from oncall_flow.policy import from_meta as policy_from_meta
+from raven.proactive_engine.schedulers.tick_ledger import (
+    TickLedger,
+    autonomous_schedules_enabled,
+    periodic_tick,
+    utc_now_ms,
+)
 
 if TYPE_CHECKING:
     from raven.contracts.scheduling import WakeScheduler
@@ -131,7 +137,7 @@ class OpsEventWatcher:
         forever with nowhere to deliver.
         """
         if self._task is not None:
-            return
+            return  # a paused/standby host still starts the loop; _run gates each pass
         scheduler = getattr(handles, "wake_scheduler", None)
         if scheduler is None:
             logger.error(
@@ -154,9 +160,18 @@ class OpsEventWatcher:
             await task
 
     async def _run(self) -> None:
+        ledger: TickLedger | None = None
         while True:
             try:
-                await self.tick()
+                if not autonomous_schedules_enabled():  # standby/paused: idle until promoted
+                    await asyncio.sleep(self.poll_interval)
+                    continue
+                if ledger is None:  # first owned pass: touch the lane ledger only now
+                    ledger = TickLedger()
+                    ledger.recover_crashed()
+                nominal = periodic_tick(utc_now_ms(), self.poll_interval, False)
+                if nominal is not None:
+                    await ledger.run("watch_work:oncall", nominal, self.tick)
             except Exception as exc:
                 logger.warning("ops event watcher tick failed: {}: {}", type(exc).__name__, exc)
             await asyncio.sleep(self.poll_interval)

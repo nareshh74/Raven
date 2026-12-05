@@ -182,6 +182,15 @@ def inspect_install(*, now: float | None = None) -> InstallFault | None:
     well have completed before the kill. It is a reason to look, and the
     environment's own contents decide.
     """
+    if os.environ.get("RAVEN_MANAGED_BY") == "raven-ctl":
+        missing = missing_pieces()
+        if missing:
+            return InstallFault(
+                "incomplete",
+                "this installation is missing " + ", ".join(missing),
+            )
+        return None  # raven-ctl owns upgrades; never read or clear upgrade.json
+
     marker = read_marker()
     if marker is not None and marker_is_live(marker, now=now):
         target = f" to {marker.to_version}" if marker.to_version else ""

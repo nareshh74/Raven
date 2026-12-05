@@ -226,12 +226,15 @@ class ServiceState(Enum):
     NO_BINARY = "no_binary"
     BAD_IDENTITY = "bad_identity"
     FOREIGN = "foreign"
+    DISABLED = "disabled"
 
 
 # Probing cannot change these: they are facts about the install, not the
 # process. Letting a probe promote out of them would hide a missing binary
 # behind somebody else's server answering on the same port.
-_TERMINAL_STATES = frozenset({ServiceState.UNCONFIGURED, ServiceState.NO_BINARY, ServiceState.BAD_IDENTITY})
+_TERMINAL_STATES = frozenset(
+    {ServiceState.UNCONFIGURED, ServiceState.NO_BINARY, ServiceState.BAD_IDENTITY, ServiceState.DISABLED}
+)
 
 
 #: Which of our backends are using which service, and the child we started
@@ -273,7 +276,7 @@ _EMBEDDING_WIDTHS: dict[tuple[str, str], int | str | None] = {}
 # memory LLM that it dropped turns of memory it never had. BAD_IDENTITY is
 # deliberately not one of these: that service works, the config is wrong, and
 # the turns it refuses really are lost.
-_NO_MEMORY_TO_LOSE = frozenset({ServiceState.UNCONFIGURED, ServiceState.NO_BINARY})
+_NO_MEMORY_TO_LOSE = frozenset({ServiceState.UNCONFIGURED, ServiceState.NO_BINARY, ServiceState.DISABLED})
 
 
 class _HttpEverosAdapter:
@@ -572,6 +575,9 @@ class EverosBackend:
         *,
         adapter: _Adapter | None = None,
     ) -> None:
+        from raven_everos.config import everos_mode
+
+        self._mode = everos_mode()
         self._config = ctx.config
         self._services = ctx.services
         self._logger = ctx.logger
@@ -583,14 +589,15 @@ class EverosBackend:
         # Which service this backend talks to. See ``_SERVICE_USERS`` for why
         # that is worth knowing.
         self._service_key = str(self._config.get("base_url") or DEFAULT_EVEROS_BASE_URL).rstrip("/")
-        self._warn_stale_identity_keys()
+        if self._mode != "disabled":
+            self._warn_stale_identity_keys()
         # Every turn, because a flush no longer costs the turn anything: the
         # write left the turn's critical path, so the minute-scale extraction
         # it triggers runs behind the answer. Batching it instead would leave
         # a session that ends before the boundary unextracted, and the turn
         # counter is per-process, so "before the boundary" includes every
         # short run.
-        self._flush_every_turns: int = int(
+        self._flush_every_turns: int = 1 if self._mode == "disabled" else int(
             self._config.get("flush_every_turns", 1),
         )
         self._turn_counts: dict[str, int] = {}
@@ -638,8 +645,11 @@ class EverosBackend:
         # service and must not be classified as if it did.
         self._stopping = False
 
-        if adapter is not None:
-            self._adapter: _Adapter | None = adapter
+        if self._mode == "disabled":
+            self._state = ServiceState.DISABLED
+            self._adapter: _Adapter | None = _NoOpAdapter()
+        elif adapter is not None:
+            self._adapter = adapter
         else:
             self._adapter = self._make_http_adapter()
 
@@ -676,6 +686,8 @@ class EverosBackend:
         if self._state in _TERMINAL_STATES:
             return
         if result is ProbeVerdict.OK:
+            if self._state is not ServiceState.READY and isinstance(self._adapter, _HttpEverosAdapter):
+                self._adapter._caps = None
             self._state = ServiceState.READY
             return
         if result is ProbeVerdict.TIMEOUT:
@@ -693,6 +705,8 @@ class EverosBackend:
         another process holds the spawn lock and is starting one. Neither is a
         failure of ours to report, so both read as still starting.
         """
+        if self._mode == "attach-only":
+            return ServiceState.FOREIGN
         if self._proc is None or self._proc.poll() is None:
             return ServiceState.STARTING
         return ServiceState.FAILED
@@ -732,6 +746,8 @@ class EverosBackend:
             self._probe_task = None
 
     async def _probe_once(self) -> None:
+        if self._mode == "disabled":
+            return
         from raven_everos.server import ProbeVerdict, probe_health
 
         base_url = self._config.get("base_url") or DEFAULT_EVEROS_BASE_URL
@@ -771,6 +787,8 @@ class EverosBackend:
         never passes through again -- and which, until it has returned, is the
         one entitled to spawn.
         """
+        if self._mode != "managed":
+            return False
         from raven_everos.config import everos_owned
 
         if not self._started or self._stopping or not isinstance(self._adapter, _HttpEverosAdapter):
@@ -782,6 +800,8 @@ class EverosBackend:
         return everos_owned()
 
     async def _respawn(self, base_url: str) -> None:
+        if self._mode != "managed":
+            return
         from raven_everos.config import everos_root
         from raven_everos.server import ensure_everos_server, lock_holder
 
@@ -798,6 +818,8 @@ class EverosBackend:
                 "EverosBackend: could not restart the memory service (%s); state=%s", _format_exc(e), self._state.value
             )
             return
+        if isinstance(self._adapter, _HttpEverosAdapter):
+            self._adapter._caps = None
         self._state = ServiceState.READY
         self._logger.info("EverosBackend: memory service restarted at %s", base_url)
 
@@ -892,6 +914,8 @@ class EverosBackend:
         ours that found it already running only borrows it. Both are listed,
         because the server is stopped by the last of them to leave.
         """
+        if self._mode != "managed":
+            return
         _SERVICE_USERS.setdefault(self._service_key, weakref.WeakSet()).add(self)
         if self._proc is not None:
             _SERVICE_CHILD[self._service_key] = self._proc
@@ -903,6 +927,8 @@ class EverosBackend:
         our backends is still using it (a live memory-backend swap puts two
         of ours on one server), or another process started it and owns it.
         """
+        if self._mode != "managed":
+            return None
         users = _SERVICE_USERS.get(self._service_key)
         if users is None:
             # Never registered -- a backend that never started. Only the child
@@ -929,6 +955,8 @@ class EverosBackend:
         return self._proc if self._proc is not None else recorded
 
     async def _start(self) -> None:
+        if self._mode == "disabled":
+            return
         try:
             self._validate_identity()
         except ValueError as e:
@@ -946,6 +974,14 @@ class EverosBackend:
                 "Fix memory.userId / memory.agentId in your config.json, "
                 "then start a new session."
             )
+            return
+
+        if self._mode == "attach-only":
+            if isinstance(self._adapter, _HttpEverosAdapter):
+                from raven_everos.server import probe_health
+
+                self._adapter._caps = None
+                self._apply_probe(await asyncio.to_thread(probe_health, self._service_key))
             return
 
         # Deferred from construction (make_backend) so that building a
@@ -1180,6 +1216,9 @@ class EverosBackend:
         )
 
     async def stop(self) -> None:
+        if self._mode == "disabled":
+            self._stopping = True
+            return
         self._logger.info("EverosBackend.stop")
         self._stopping = True
         try:
@@ -1231,6 +1270,9 @@ class EverosBackend:
         itself is the only source for a root the user runs -- no root is
         recorded for one, and its ``everos.toml`` is not Raven's to read.
         """
+        if self._mode == "disabled":
+            return BackendHealth(ready=True, checks=[HealthCheck("mode", "ok", "disabled")])
+
         from raven_everos.config import (
             everos_owned,
             everos_role_configured,
@@ -1254,7 +1296,7 @@ class EverosBackend:
             )
 
         checks: list[HealthCheck] = []
-        owned = everos_owned()
+        owned = self._mode == "managed" and everos_owned()
         base_url = base_url_from_slice(self._config)
         if owned:
             checks.append(HealthCheck("memories", "ok", str(everos_root())))
@@ -1271,7 +1313,7 @@ class EverosBackend:
         # rather than from doctor: reading that file and knowing which root is
         # raven's are both this plugin's to answer, and the host may know it only
         # through the backend contract.
-        for note in everos_toml_role_notes():
+        for note in everos_toml_role_notes() if self._mode == "managed" else ():
             checks.append(HealthCheck("everos.toml", "ok", note))
 
         report = await asyncio.to_thread(probe_capabilities, base_url)
@@ -1314,7 +1356,10 @@ class EverosBackend:
                 ready = False
                 checks.append(
                     HealthCheck(
-                        section, "missing", f"configured, but the server could not build it. Check {server_log_path()}"
+                        section,
+                        "missing",
+                        "configured, but the server could not build it. Check "
+                        + (str(server_log_path()) if self._mode == "managed" else "the external daemon's logs"),
                     )
                 )
             elif built is False:
@@ -1322,7 +1367,8 @@ class EverosBackend:
                     HealthCheck(
                         section,
                         "degraded",
-                        f"configured, but the server could not build it; memory runs degraded. Check {server_log_path()}",
+                        "configured, but the server could not build it; memory runs degraded. Check "
+                        + (str(server_log_path()) if self._mode == "managed" else "the external daemon's logs"),
                     )
                 )
             else:
@@ -1392,6 +1438,8 @@ class EverosBackend:
         probe only permits a single canary after that delay; only a successful
         recall can close the breaker.
         """
+        if self._mode == "disabled":
+            return []
         if not query.strip():
             return []  # the server refuses an empty query; an attachment-only turn has nothing to ask
         if (user_id is None) == (agent_id is None):
@@ -1488,7 +1536,7 @@ class EverosBackend:
         user/assistant/tool. Empty-text messages and empty payloads
         skip the adapter call entirely.
         """
-        if not messages:
+        if self._mode == "disabled" or not messages:
             return True
         # Per-call owners when the caller named them: the host writes on
         # behalf of a sub-agent that ran elsewhere, and the content is that
@@ -1623,6 +1671,8 @@ class EverosBackend:
         report", not a failed run. Degrades the same way :meth:`recall` does --
         empty, with a probe kicked so the next look might answer.
         """
+        if self._mode == "disabled":
+            return []
         if (user_id is None) == (agent_id is None):
             self._logger.warning(
                 "recall_session needs exactly one of user_id / agent_id (got user_id=%r, agent_id=%r)",
@@ -1685,7 +1735,7 @@ class EverosBackend:
         format EverOS does not expose, which is how the derived-index bug
         above was written in the first place.
         """
-        if not memory_id:
+        if self._mode != "managed" or not memory_id:
             return False
         try:
             if kind == "episode":
@@ -1742,6 +1792,8 @@ class EverosBackend:
         Logged once at INFO so the pending wiring stays visible without
         flooding the per-turn after-turn pipeline.
         """
+        if self._mode == "disabled":
+            return
         if not self._feedback_noop_logged:
             self._feedback_noop_logged = True
             self._logger.info(

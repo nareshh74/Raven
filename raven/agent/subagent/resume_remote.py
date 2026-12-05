@@ -59,6 +59,17 @@ def schedule_remote_resume(manager: Any, *, delay_s: float = START_DELAY_S) -> a
     return task
 
 
+async def pause_remote_resume() -> None:
+    """Release this owner's recovery waiters before another slot may pick them up."""
+    global _SCHEDULED
+    tasks = list(_TASKS)
+    for task in tasks:
+        task.cancel()
+    if tasks:
+        await asyncio.gather(*tasks, return_exceptions=True)
+    _SCHEDULED = False
+
+
 async def resume_remote_runs(manager: Any) -> int:
     """Every run left on a machine, picked up and reported; how many were concluded here.
 

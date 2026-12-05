@@ -118,9 +118,9 @@ def _raven_state_roots() -> tuple[Path, ...]:
     that mints session nonces -- as ordinary paths a viewer will serve.
     """
     from raven.config.paths import get_data_dir
-    from raven.home import raven_home
+    from raven.home import get_lane_dir, get_slot_dir
 
-    roots = [raven_home().resolve()]
+    roots = [get_slot_dir().resolve(), get_lane_dir().resolve()]
     try:
         roots.append(get_data_dir().resolve())
     except OSError:

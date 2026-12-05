@@ -729,7 +729,15 @@ class DagRunStore:
             text (`str`):
                 The text to write.
         """
-        await self._backend.write_file(path, text.encode("utf-8"))
+        data = text.encode("utf-8")
+        for attempt in range(5):
+            try:
+                await self._backend.write_file(path, data)
+                return
+            except PermissionError:  # Windows WinError 5/32: a reader holds the file
+                if attempt == 4:
+                    raise
+                await asyncio.sleep(0.05)
 
     async def read_text(self, path: str) -> str:
         """Read UTF-8 text from ``path``.

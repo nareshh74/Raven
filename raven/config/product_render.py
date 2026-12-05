@@ -43,7 +43,8 @@ from typing import Any, Callable, Iterable, Mapping, get_args
 from raven.config.raven import MEMORY_BACKEND_DISTRIBUTIONS, SHIPPED_DEFAULT_BACKEND
 from raven.contracts.path_policy import CONFIG_FILENAME, WORKSPACE_DEFAULT_SENTINEL
 from raven.home import raven_home
-from raven.utils.atomic_io import atomic_replace, write_transaction
+from raven.config.write_gate import atomic_replace, require_config_writable
+from raven.utils.atomic_io import write_transaction
 from raven.utils.atomic_io import back_up_file as _back_up
 from raven.utils.paths import safe_path_segment
 from raven.utils.pid import pid_alive
@@ -840,6 +841,7 @@ def seed_once(target: Path, render: Callable[[], str]) -> bool:
     if target.exists():
         return False
     target.parent.mkdir(parents=True, exist_ok=True)
+    require_config_writable(str(target))
     target.write_text(render(), encoding="utf-8", newline="")
     return True
 

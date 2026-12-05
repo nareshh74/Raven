@@ -54,7 +54,7 @@ impl Ledger {
         }
         let conn = Connection::open(path)
             .with_context(|| format!("opening sqlite db {}", path.display()))?;
-        conn.busy_timeout(Duration::from_millis(50))?;
+        conn.busy_timeout(Duration::from_millis(5000))?;
         if conn.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))? == 1 {
             return Ok(Self { conn });
         }

@@ -52,6 +52,13 @@ if TYPE_CHECKING:
 from loguru import logger
 
 from raven.i18n import t
+from raven.proactive_engine.schedulers.tick_ledger import (
+    TickLedger,
+    WakeGap,
+    autonomous_schedules_enabled,
+    periodic_tick,
+    utc_now_ms,
+)
 from raven.proactive_engine.sentinel.executor.defer_manager import DeferManager
 from raven.proactive_engine.sentinel.executor.dispatcher import (
     ExecutionResult,
@@ -235,7 +242,7 @@ class SentinelRunner:
     # Lifecycle
 
     async def start(self) -> None:
-        if not self.enabled:
+        if not self.enabled or not autonomous_schedules_enabled():
             logger.info("SentinelRunner disabled — not starting")
             return
         if self._running:
@@ -297,12 +304,19 @@ class SentinelRunner:
                 logger.exception("SentinelRunner trigger drain error: {}", exc)
 
     async def _run_tick_loop(self) -> None:
+        ledger = TickLedger()
+        wake_gap = WakeGap()
+        wake_gap.sample(utc_now_ms())
+        ledger.recover_crashed()
         while self._running:
             try:
                 await asyncio.sleep(self.interval_s)
                 if not self._running:
                     break
-                await self.tick_once()
+                now = utc_now_ms()
+                nominal = periodic_tick(now, self.interval_s, wake_gap.sample(now))
+                if nominal is not None:
+                    await ledger.run("sentinel", nominal, self.tick_once)
             except asyncio.CancelledError:
                 break
             except Exception as exc:

@@ -19,6 +19,7 @@ import portalocker
 
 from raven.config.loader import get_config_path
 from raven.config.paths import get_data_dir
+from raven.home import get_lane_dir
 
 LOCK_FILENAME = "gateway.lock"
 
@@ -46,6 +47,7 @@ class LockInfo:
     control_host: str = ""
     control_port: int = 0
     control_token: str = ""
+    epoch: int = 0
 
     @property
     def control_url(self) -> str:
@@ -53,7 +55,7 @@ class LockInfo:
 
 
 def _lock_path() -> Path:
-    return get_data_dir() / LOCK_FILENAME
+    return (get_lane_dir() if os.environ.get("RAVEN_LANE_DIR", "").strip() else get_data_dir()) / LOCK_FILENAME
 
 
 def _read_payload(path: Path) -> LockInfo:
@@ -67,6 +69,7 @@ def _read_payload(path: Path) -> LockInfo:
             control_host=str(data.get("control_host") or data.get("web_host", "")),
             control_port=int(data.get("control_port") or data.get("web_port", 0)),
             control_token=str(data.get("control_token") or data.get("web_token", "")),
+            epoch=int(data.get("epoch", 0)),
         )
     except (OSError, ValueError, TypeError):
         return LockInfo(pid=-1, started_at=0.0, config_path="")
@@ -103,7 +106,7 @@ def publish_control_endpoint(host: str, port: int, token: str) -> None:
         os.close(fd)
 
 
-def acquire(now: float):
+def acquire(now: float, *, epoch: int | None = None):
     """Take the exclusive instance lock or raise :class:`GatewayAlreadyRunningError`.
 
     Returns an open file handle the caller MUST keep alive for the whole
@@ -122,20 +125,35 @@ def acquire(now: float):
         info = _read_payload(payload)
         fd.close()
         raise GatewayAlreadyRunningError(info)
-    body = json.dumps(
-        {
-            "pid": os.getpid(),
-            "started_at": now,
-            "config_path": str(get_config_path()),
-        }
-    ).encode("utf-8")
-    # This file later receives the web token, so it is born owner-only
-    # rather than trusting the umask.
-    pfd = os.open(payload, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     try:
-        os.write(pfd, body)
-    finally:
-        os.close(pfd)
+        previous = json.loads(payload.read_text(encoding="utf-8")) if payload.exists() else {}
+        last_epoch = previous.get("epoch", 0)
+        if type(last_epoch) is not int or last_epoch < 0:
+            raise ValueError("Invalid persisted gateway epoch")
+        next_epoch = last_epoch + 1
+        if epoch is not None and (type(epoch) is not int or epoch != next_epoch):
+            raise ValueError(f"Gateway epoch must advance to {next_epoch}, not {epoch!r}")
+        body = json.dumps(
+            {
+                "pid": os.getpid(),
+                "started_at": now,
+                "config_path": str(get_config_path()),
+                "epoch": next_epoch,
+            }
+        ).encode("utf-8")
+        pfd = os.open(payload, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            with suppress(OSError):
+                if hasattr(os, "fchmod"):
+                    os.fchmod(pfd, 0o600)
+                else:
+                    payload.chmod(0o600)
+            os.write(pfd, body)
+        finally:
+            os.close(pfd)
+    except BaseException:
+        fd.close()
+        raise
     return fd
 
 

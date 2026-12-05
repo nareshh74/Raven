@@ -51,7 +51,7 @@ from raven.providers.registry import (
     split_model_id,
 )
 from raven.security.tls import is_untrusted_certificate
-from raven.utils.atomic_io import atomic_update
+from raven.config.write_gate import atomic_update
 
 
 def _overlay(base: dict[str, Any], overlay: dict[str, Any]) -> dict[str, Any]:

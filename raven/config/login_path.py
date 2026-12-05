@@ -14,7 +14,7 @@ from pathlib import Path
 from loguru import logger
 
 from raven.home import raven_home
-from raven.utils.atomic_io import atomic_replace
+from raven.config.write_gate import ConfigReadOnlyError, atomic_replace
 
 
 def _record() -> Path:
@@ -27,7 +27,7 @@ def remember(path: str) -> None:
     try:
         record.parent.mkdir(parents=True, exist_ok=True)
         atomic_replace(record, json.dumps({"PATH": path}))
-    except OSError as exc:
+    except (OSError, ConfigReadOnlyError) as exc:
         logger.debug("the login shell's PATH could not be recorded at {}: {}", record, exc)
 
 

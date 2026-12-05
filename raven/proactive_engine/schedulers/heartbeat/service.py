@@ -19,6 +19,14 @@ from typing import TYPE_CHECKING, Any, Callable, Coroutine
 
 from loguru import logger
 
+from raven.proactive_engine.schedulers.tick_ledger import (
+    TickLedger,
+    WakeGap,
+    autonomous_schedules_enabled,
+    periodic_tick,
+    utc_now_ms,
+)
+
 if TYPE_CHECKING:
     from raven.contracts.llm_provider import LLMProvider
     from raven.proactive_engine.system_events import SystemEvent, SystemEventQueue
@@ -205,7 +213,7 @@ class HeartbeatService:
 
     async def start(self) -> None:
         """Start the heartbeat service."""
-        if not self.enabled:
+        if not self.enabled or not autonomous_schedules_enabled():
             logger.info("Heartbeat disabled")
             return
         if self._running:
@@ -246,6 +254,10 @@ class HeartbeatService:
 
     async def _run_loop(self) -> None:
         """Main heartbeat loop."""
+        ledger = TickLedger()
+        wake_gap = WakeGap()
+        wake_gap.sample(utc_now_ms())
+        ledger.recover_crashed()
         next_tick_at = time.monotonic() + self.interval_s
         while self._running:
             try:
@@ -253,6 +265,12 @@ class HeartbeatService:
                 reason = await self._sleep_until_wake(timeout)
                 if not self._running:
                     break
+                now = utc_now_ms()
+                woke = wake_gap.sample(now)
+                if not autonomous_schedules_enabled():
+                    next_tick_at = time.monotonic() + self.interval_s
+                    await asyncio.sleep(min(self.interval_s, 1))
+                    continue
 
                 events = self._peek_events()
                 if reason != "interval" and not events:
@@ -261,10 +279,18 @@ class HeartbeatService:
                     logger.debug("Heartbeat: spurious wake, no pending events")
                     continue
 
-                await self._tick(reason=reason, events=events)
+                if reason == "interval":
+                    nominal = periodic_tick(now, self.interval_s, woke)
+                    ran = nominal is not None and await ledger.run(
+                        "heartbeat", nominal, lambda: self._tick(reason=reason, events=events)
+                    )
+                else:
+                    await self._tick(reason=reason, events=events)
+                    ran = True
                 # Ack only after a successful tick — a failed tick leaves the
                 # events queued so the next wake or interval retries them.
-                self._ack_events(events)
+                if ran:
+                    self._ack_events(events)
                 # Any tick counts as "looked at the world": re-anchor the
                 # interval so a wake tick isn't followed by an immediate
                 # interval tick.

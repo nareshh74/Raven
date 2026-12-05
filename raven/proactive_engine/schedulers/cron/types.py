@@ -90,6 +90,7 @@ class CronJob:
     # removal). Default 12 strikes a balance: gives ~1 day of hourly fires
     # before declaring "user not engaging".
     silent_fire_limit: int | None = 12
+    catchup_window_s: int = 300
 
 
 @dataclass

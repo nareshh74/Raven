@@ -17,7 +17,7 @@ from raven.config import login_path
 from raven.config.schema import Config
 from raven.home import get_config_path, raven_home, set_config_path
 from raven.sandbox.config import RETIRED_BACKENDS, RETIRED_KEYS
-from raven.utils.atomic_io import atomic_replace, atomic_update
+from raven.config.write_gate import atomic_replace, atomic_update, config_readonly
 
 # Generation counter for the run-once config migrations below. Bump it, and add
 # the matching rule, when a migration must run exactly once per config rather
@@ -382,6 +382,8 @@ def _persist_migrations(path: Path, from_version: int = 0, *, refresh_interprete
     disagreeing with it.
     """
 
+    if config_readonly():
+        return
     rename_pending = False
     pins_waiting: int | None = None
     final = _shim_pin_final_destinations(from_version)
@@ -686,6 +688,9 @@ def save_config(config: Config, config_path: Path | None = None) -> None:
         config: Configuration to save.
         config_path: Optional path to save to. Uses default if not provided.
     """
+    from raven.config.write_gate import require_config_writable
+
+    require_config_writable("config")
     path = config_path or get_config_path()
 
     data = config.model_dump(by_alias=True, exclude_defaults=True)
@@ -2368,6 +2373,8 @@ def _refresh_bundled_shim_interpreters(data: dict[str, Any]) -> bool:
     token is carried over untouched, so a flag its owner added rides along.
     Silently, and False, when it changes nothing.
     """
+    if config_readonly():
+        return False
     from raven.config.agent_names import BUNDLED_SHIM_PRESET_NAMES
     from raven.utils.commands import command_quote, command_tokens
 

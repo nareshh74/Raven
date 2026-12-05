@@ -160,7 +160,7 @@ pub fn open_read_only(db: &Path) -> Result<Connection> {
         db,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
-    conn.busy_timeout(Duration::from_millis(50))?;
+    conn.busy_timeout(Duration::from_millis(5000))?;
     Ok(conn)
 }
 
@@ -210,7 +210,8 @@ pub fn reindex(db: &Path, roots: &[CatalogRoot]) -> Result<ReindexReport> {
 pub(crate) fn reindex_locked(db: &Path, roots: &[CatalogRoot]) -> Result<ReindexReport> {
     crate::ledger::Ledger::open(db)?;
     let mut conn = Connection::open(db)?;
-    conn.busy_timeout(Duration::from_millis(50))?;
+    conn.busy_timeout(Duration::from_millis(5000))?;
+    conn.pragma_update(None, "journal_mode", "WAL")?;
     let mut report = ReindexReport::default();
     for root in roots {
         let canonical = match fs::canonicalize(&root.path) {

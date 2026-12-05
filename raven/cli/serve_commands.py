@@ -317,9 +317,13 @@ async def _announce_updates(broadcast, stop: asyncio.Event) -> None:
     gateway hears about a build no other way -- so it runs on that channel's
     minute cadence and backs off only when the registry stops answering.
     """
+    import os
     from importlib import metadata
 
     from raven.updates.update_notice import Checked, check_now
+
+    if os.environ.get("RAVEN_MANAGED_BY") == "raven-ctl":
+        return  # raven-ctl owns upgrades; no self-upgrade banners
 
     try:
         current = metadata.version("raven")
@@ -558,6 +562,7 @@ def _refuse_incomplete_install(label: str = "raven serve") -> None:
     rest would come off disk from the new one. Refusing is the only answer that
     stays correct, and it gives a supervisor something honest to retry.
     """
+    import os
     import time
 
     from raven.updates.install_guard import inspect_install
@@ -565,6 +570,12 @@ def _refuse_incomplete_install(label: str = "raven serve") -> None:
     fault = inspect_install()
     if fault is None:
         return
+
+    if os.environ.get("RAVEN_MANAGED_BY") == "raven-ctl":
+        # raven-ctl owns install/upgrade: refuse, but never wait on a marker
+        # or point the operator at the self-install script.
+        typer.echo(f"{label}: {fault.detail}; not starting. raven-ctl manages upgrades.", err=True)
+        raise typer.Exit(INCOMPLETE_INSTALL_EXIT)
 
     if fault.reason == "upgrading":
         typer.echo(f"{label}: {fault.detail}; waiting for it to finish", err=True)

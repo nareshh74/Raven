@@ -36,6 +36,7 @@ from typing import Any
 
 from loguru import logger
 
+from raven.home import get_slot_dir
 from raven.browser.policy import NavigationRefusedError, check_navigation, navigation_refusal
 
 
@@ -116,7 +117,7 @@ def _cannot_start_at_all(text: str) -> bool:
 # than at import: a process that moves HOME after importing this module (the
 # test suite gives every test its own) must not open the profile it left.
 def _profile_dir() -> Path:
-    return Path.home() / ".raven" / "browser-profile"
+    return get_slot_dir() / "browser-profile"
 
 
 DEFAULT_VIEWPORT = (1280, 800)

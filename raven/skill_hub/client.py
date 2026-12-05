@@ -29,6 +29,8 @@ from urllib.parse import quote, quote_plus, urlencode
 
 import httpx
 
+from raven.home import get_slot_dir
+
 logger = logging.getLogger(__name__)
 
 _DEFAULT_TIMEOUT_S = 2.0
@@ -164,7 +166,7 @@ class SkillHubClient:
         self._base = endpoint.rstrip("/")
         self._api_key = api_key
         self._source = source
-        self._cache_dir = cache_dir or (Path.home() / ".raven" / "skills" / "hub")
+        self._cache_dir = cache_dir or (get_slot_dir() / "skills" / "hub")
         self._owns_client = client is None
         self._timeout = httpx.Timeout(timeout_s)
         self._client = client or httpx.AsyncClient(timeout=self._timeout)

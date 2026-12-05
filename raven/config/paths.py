@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 from raven.config.loader import get_config_path, raven_home
-from raven.home import oauth_home
+from raven.home import get_lane_dir, oauth_home
 from raven.utils.paths import ensure_dir
 
 
@@ -27,6 +28,8 @@ def get_media_dir(channel: str | None = None) -> Path:
 
 def get_cron_dir() -> Path:
     """Return the cron storage directory."""
+    if os.environ.get("RAVEN_LANE_DIR", "").strip():
+        return ensure_dir(get_lane_dir() / "cron")
     return get_runtime_subdir("cron")
 
 

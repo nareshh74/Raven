@@ -30,6 +30,7 @@ from pydantic.alias_generators import to_camel
 from raven.config.agent_names import is_builtin_agent_name
 from raven.config.loader import get_config_path, read_raw_or_raise
 from raven.config.schema import SubagentsConfig
+from raven.config.write_gate import require_config_writable
 
 # The key written. ``SubagentsConfig`` reads the two older spellings as well, so
 # a stored config keeps loading; writing only this one is what retires them.
@@ -38,6 +39,7 @@ _LEGACY_ALIASES = ("thirdParty", "third_party")
 
 
 def _write_atomic(path: Path, data: dict[str, Any]) -> None:
+    require_config_writable(str(path))
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(path.suffix + ".tmp")
     tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")

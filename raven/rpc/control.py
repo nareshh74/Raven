@@ -58,6 +58,9 @@ CHARTER: frozenset[str] = frozenset(
         "gateway.reload",
         "gateway.status",
         "gateway.shutdown",
+        "gateway.drain_status",
+        "gateway.demote",
+        "gateway.promote",
     }
 )
 
@@ -178,6 +181,35 @@ class ShutdownResult(_Strict):
     ok: bool
 
 
+class DrainStatusResult(_Strict):
+    role: str
+    epoch: int
+    active_turns: int
+    local_dags: int
+    subagents: int = 0
+    questions: int = 0
+    page_questions: int = 0
+    any_turn_in_flight: int = 0
+    watch_work: int
+    remote_runs: int
+    dag_store: int
+    drained: bool
+    holds_lock: bool
+
+
+class DemoteParams(_Strict):
+    grace: float = Field(30.0, ge=30.0, allow_inf_nan=False)
+
+
+class PromoteParams(_Strict):
+    epoch: int | None = Field(None, ge=1)
+
+
+class TransitionResult(DrainStatusResult):
+    ok: bool
+    reason: str | None = None
+
+
 class InvalidControlParamsError(RpcError):
     """Params that do not fit the method's declared model (JSON-RPC -32602)."""
 
@@ -200,6 +232,9 @@ CONTROL_METHOD_MODELS: dict[str, tuple[type[BaseModel], type[BaseModel]]] = {
     "gateway.reload": (ReloadParams, ReloadResult),
     "gateway.status": (StatusParams, StatusResult),
     "gateway.shutdown": (ShutdownParams, ShutdownResult),
+    "gateway.drain_status": (StatusParams, DrainStatusResult),
+    "gateway.demote": (DemoteParams, TransitionResult),
+    "gateway.promote": (PromoteParams, TransitionResult),
 }
 
 
@@ -231,6 +266,7 @@ def register_control_methods(
     request_swap: Callable[[bool], Awaitable[dict[str, Any]]] | None = None,
     status: Callable[[], dict[str, Any]] | None = None,
     shutdown: Callable[[], Awaitable[None]] | None = None,
+    lifecycle: Any = None,
 ) -> None:
     """Register exactly the charter on ``dispatcher``.
 
@@ -349,12 +385,39 @@ def register_control_methods(
         await shutdown()
         return {"ok": True}
 
+    async def _drain_status(params: dict) -> dict:
+        _params(StatusParams, params)
+        if lifecycle is None:
+            raise RpcError("Gateway lifecycle is unavailable", data={"reason": "unavailable"})
+        return await lifecycle.drain_status()
+
+    async def _demote(params: dict) -> dict:
+        args = _params(DemoteParams, params)
+        if lifecycle is None:
+            raise RpcError("Gateway lifecycle is unavailable", data={"reason": "unavailable"})
+        try:
+            return await lifecycle.demote(grace=args.grace)
+        except (OSError, RuntimeError, ValueError) as exc:
+            raise RpcError(str(exc), data={"reason": "demote_failed", "detail": str(exc)}) from exc
+
+    async def _promote(params: dict) -> dict:
+        args = _params(PromoteParams, params)
+        if lifecycle is None:
+            raise RpcError("Gateway lifecycle is unavailable", data={"reason": "unavailable"})
+        try:
+            return await lifecycle.promote(epoch=args.epoch)
+        except (OSError, RuntimeError, ValueError) as exc:
+            raise RpcError(str(exc), data={"reason": "promote_failed", "detail": str(exc)}) from exc
+
     dispatcher.register("gateway.channels.qr", _channels_qr)
     dispatcher.register("gateway.channels.start", _channels_start)
     dispatcher.register("gateway.channels.live", _channels_live)
     dispatcher.register("gateway.reload", _reload)
     dispatcher.register("gateway.status", _status)
     dispatcher.register("gateway.shutdown", _shutdown)
+    dispatcher.register("gateway.drain_status", _drain_status)
+    dispatcher.register("gateway.demote", _demote)
+    dispatcher.register("gateway.promote", _promote)
 
 
 class ControlPlaneServer:

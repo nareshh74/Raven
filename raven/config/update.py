@@ -23,7 +23,7 @@ from raven.config.keys import key_as_written
 from raven.config.live import project_skills_on, skill_hub_on
 from raven.config.loader import get_config_path, read_raw_or_raise
 from raven.config.schema import CronConfig
-from raven.utils.atomic_io import atomic_update
+from raven.config.write_gate import atomic_update
 
 
 def update_cron_config(

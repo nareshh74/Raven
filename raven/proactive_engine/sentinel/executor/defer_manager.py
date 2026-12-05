@@ -42,6 +42,8 @@ from typing import Any, Awaitable, Callable
 
 from loguru import logger
 
+from raven.proactive_engine.schedulers.tick_ledger import autonomous_schedules_enabled
+
 from raven.proactive_engine.sentinel.executor.dispatcher import ExecutionResult, NudgeDispatcher
 from raven.proactive_engine.sentinel.feedback.persistence import JsonStateStore
 from raven.proactive_engine.sentinel.types import PlannerDecision
@@ -325,6 +327,9 @@ class DeferManager:
         self._stopped = False
         self._wakeup = asyncio.Event()
         while not self._stopped:
+            if not autonomous_schedules_enabled():
+                await asyncio.sleep(self.default_sleep)
+                continue
             await self.tick()
             await self._sleep_until_next()
 
