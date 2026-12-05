@@ -946,15 +946,17 @@ class FrozenSkillCatalogBuilder:
                           and (not hasattr(registry, "check_available")
                                or registry.check_available(m.name, source=m.source)))
             budget = getattr(ctx, "budget", None)
-            window_tokens = getattr(budget, "context_window", None) if budget is not None else None
+            window_tokens = (
+                getattr(budget, "context_length", None) or getattr(budget, "context_window", None)
+                if budget is not None
+                else None
+            )
             if window_tokens is None:
                 window_tokens = self.context_window_tokens
             reserved_output = int(getattr(budget, "reserved_output", 0) or 0) if budget is not None else 0
+            # Phase A builds the frozen system prefix before Phase B compacts raw session_messages;
+            # counting uncompacted history here aborts long sessions before compaction can run.
             existing_tokens = int(getattr(ctx, "existing_message_tokens", 0) or 0)
-            if existing_tokens == 0 and getattr(ctx, "session_messages", None):
-                from raven.utils.tokens import estimate_message_tokens
-
-                existing_tokens = sum(estimate_message_tokens(m) for m in ctx.session_messages)
             snapshot = self.skill_engine.build_startup_catalog(
                 SimpleNamespace(
                     metas=metas,

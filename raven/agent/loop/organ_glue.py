@@ -648,7 +648,9 @@ class OrganGlueMixin:
         reserved_out = 0
         budget = getattr(self, "_last_token_budget", None)
         if budget is not None:
-            ctx_window = getattr(budget, "context_window", ctx_window)
+            budget_window = getattr(budget, "context_length", None) or getattr(budget, "context_window", None)
+            if budget_window is not None:
+                ctx_window = budget_window
             reserved_out = int(getattr(budget, "reserved_output", 0) or 0)
         plan_ctx = SimpleNamespace(
             session_key=session_key,
