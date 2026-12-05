@@ -216,6 +216,93 @@ async def test_verify_reads_capabilities_from_the_handshake() -> None:
     assert snapshot.auth_methods == ("stub-auth",)
 
 
+async def test_a_capability_probe_never_runs_the_agent_in_the_subagent_role(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A probe measures the agent's own menu. The sub-agent role narrows that menu
+    to a one-model stub, so a probe that inherits the role records the stub as a
+    measurement and the row reads "not measured yet" forever."""
+    from raven.acp_client import capabilities as caps
+    from raven.acp_client.protocol import AcpConnectionError
+
+    seen: list[dict[str, str]] = []
+
+    async def _refuse(**kwargs: Any) -> Any:
+        seen.append(kwargs["env"])
+        raise AcpConnectionError("recorded only")
+
+    monkeypatch.setattr(caps.AcpClient, "launch", _refuse)
+
+    await verify_agent(stub_config())
+    await verify_agent(stub_config(), env={"RAVEN_SUBAGENT": "1"})
+
+    assert len(seen) == 2
+    assert all(env["RAVEN_SUBAGENT"] == "0" for env in seen)
+
+
+async def test_a_capability_probe_spawns_the_agent_outside_the_subagent_role(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The child's own environment, not the dict handed to ``launch``.
+
+    ``launch`` composes the environment it spawns with -- the login shell's,
+    this host's identity, the sub-agent role, then the caller's map -- so a
+    test that stops at the ``launch`` argument cannot see that composition: it
+    passes even when the role is merged after the caller's map and overrides
+    the ``RAVEN_SUBAGENT=0`` a probe sets. The spawn is the only place the
+    composed environment is observable.
+
+    One limitation: a Raven agent on this interpreter is started by the fork
+    template instead, which resets ``os.environ`` from the request's own env in
+    another process state. That path is not covered here; the stub agent takes
+    the direct spawn both here and on a machine.
+    """
+    spawned: list[dict[str, str]] = []
+
+    async def _refuse_spawn(*argv: Any, **kwargs: Any) -> Any:
+        spawned.append(dict(kwargs.get("env") or {}))
+        raise OSError("recorded only")
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", _refuse_spawn)
+
+    await verify_agent(stub_config(), env={"RAVEN_SUBAGENT": "1"})
+
+    assert spawned, "the probe never reached a spawn"
+    assert all(env["RAVEN_SUBAGENT"] == "0" for env in spawned)
+
+
+async def test_a_capability_probe_on_a_machine_gives_the_caller_env_the_last_word(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A remote probe's environment is composed where the channel opens.
+
+    There is no local spawn to intercept -- the agent runs on the machine -- so
+    the env handed to ``open_channel`` is the one its launcher receives. The
+    role overlay is applied at that call, and the caller's ``RAVEN_SUBAGENT=0``
+    has to be merged after it, or the probe measures the sub-agent's stubbed
+    menu again.
+    """
+    from raven.acp_client import capabilities as caps
+    from raven.ops import remote_path
+
+    sent: list[dict[str, str]] = []
+
+    class _Link:
+        async def open_channel(self, machine_id: str, **kwargs: Any) -> Any:
+            sent.append(dict(kwargs.get("env") or {}))
+            raise remote_path.NodeCallError("recorded only")
+
+    async def _reach(machine_id: str, command: str, env: dict[str, str]) -> Any:
+        return caps._OnMachine(link=_Link(), target=SimpleNamespace(label="box"))
+
+    monkeypatch.setattr(caps, "_reach", _reach)
+
+    await verify_agent(stub_config(machine="box"), env={"RAVEN_SUBAGENT": "1"})
+
+    assert sent, "the probe never opened a channel"
+    assert all(env["RAVEN_SUBAGENT"] == "0" for env in sent)
+
+
 def test_the_per_session_mcp_promise_is_read_from_meta_and_survives_storage() -> None:
     """``_meta``, by presence, and through the row a snapshot is stored as.
 
@@ -2044,6 +2131,72 @@ def test_a_first_session_without_a_menu_mints_nothing(tmp_path: Path) -> None:
     store = SnapshotStore(path=tmp_path / "caps.json")
     assert relearn_session_menus(None, {"sessionId": "s1"}, store=store, agent="a", fingerprint="fp") is None
     assert not (tmp_path / "caps.json").exists()
+
+
+def test_an_unread_stub_session_mints_no_capability_record(tmp_path: Path) -> None:
+    """A dispatch to one of Raven's own rows gets the sub-agent stub: modes but a
+    model menu flagged unread. Recording that as a measurement writes
+    model_menu_measured=False, and the row then asks for a test that keeps
+    producing the same stub until the probe runs without the sub-agent role."""
+    cfg = stub_config("a")
+    store = SnapshotStore(path=tmp_path / "caps.json")
+    stub = _menu_reply(modes=[{"id": "medium"}, {"id": "high"}, {"id": "max"}], unread=True)
+
+    minted = relearn_session_menus(None, stub, store=store, agent="a", fingerprint=snapshot_fingerprint(cfg))
+
+    assert minted is None
+    assert not (tmp_path / "caps.json").exists()
+
+
+def test_an_unread_stub_with_its_current_group_still_mints_no_capability_record(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The real stub is not empty, so the unread marker must reject a menu that
+    carries choices.
+
+    Without ``include_providers`` the sub-agent's ``session/new`` still returns
+    a ``configOptions`` entry, holding the one model it is on in a ``current``
+    group, beside ``_meta.raven.modelMenuUnread``. The sibling test builds the
+    unread reply with no menu at all, so it passes for the wrong reason: a
+    branch that read the choices anyway would find none there. With the real
+    shape those choices are present, and reading them turns the stub into a
+    measured one-model record -- ``model_menu_measured=True`` for a menu the
+    agent skipped building.
+
+    The parse is spied on as well as the result asserted: an unread menu must
+    be rejected before its choices are read, so a branch that reads them is
+    caught even where the guard would discard them afterwards.
+    """
+    from raven.acp_client import capabilities as caps
+
+    parsed: list[Any] = []
+    real_reader = caps._read_session_model_choices
+
+    def _spy(result: Any) -> Any:
+        parsed.append(result)
+        return real_reader(result)
+
+    monkeypatch.setattr(caps, "_read_session_model_choices", _spy)
+
+    cfg = stub_config("a")
+    store = SnapshotStore(path=tmp_path / "caps.json")
+    stub = _menu_reply(
+        models=[
+            {
+                "group": "current",
+                "name": "Current",
+                "options": [{"value": "anthropic/opus-5", "name": "anthropic/opus-5"}],
+            }
+        ],
+        modes=[{"id": "medium"}, {"id": "high"}, {"id": "max"}],
+        unread=True,
+    )
+
+    minted = relearn_session_menus(None, stub, store=store, agent="a", fingerprint=snapshot_fingerprint(cfg))
+
+    assert minted is None
+    assert not (tmp_path / "caps.json").exists()
+    assert parsed == []
 
 
 def test_a_first_session_without_an_id_mints_nothing(tmp_path: Path) -> None:
@@ -8745,6 +8898,158 @@ async def test_an_unpinned_entry_uses_the_caller_for_both(tmp_path: Path, monkey
     assert opened == [str(caller)]
 
 
+@pytest.mark.parametrize("is_raven", [False, True])
+async def test_a_workspace_that_contains_the_data_root_opens_the_session_in_the_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, is_raven: bool
+) -> None:
+    """Only Raven sessions move off a workspace containing the data root."""
+    from raven.acp_client.acp_agent import _fallback_scope
+    from raven.acp_client.client import AcpClient
+    from raven.acp_client.pool import AcpConnectionPool
+
+    home = tmp_path / "home"
+    data_root = home / ".raven"
+    data_root.mkdir(parents=True)
+    monkeypatch.setenv("RAVEN_HOME", str(data_root))
+    monkeypatch.setattr("raven.acp_client.capabilities.default_snapshot_path", lambda: tmp_path / "caps.json")
+
+    launched: list[Any] = []
+    real_acquire = AcpConnectionPool.acquire
+
+    async def spy_acquire(self: Any, *args: Any, **kwargs: Any) -> Any:
+        launched.append(kwargs.get("cwd"))
+        connection = await real_acquire(self, *args, **kwargs)
+        if is_raven:
+            connection.initialize["agentInfo"]["name"] = "raven"
+        return connection
+
+    opened: list[Any] = []
+    real_request = AcpClient.request
+
+    async def spy_request(self: Any, method: str, params: Any = None, **kwargs: Any) -> Any:
+        if method in ("session/new", "session/load"):
+            cwd = Path(params["cwd"])
+            opened.append(str(cwd))
+            if is_raven:
+                from raven.agent.workdir import validate_override
+
+                validate_override(cwd, data_root / "subagent_sessions" / "a" / "acp")
+                (cwd / "generated.py").write_text("result = 42\n", encoding="utf-8")
+        return await real_request(self, method, params, **kwargs)
+
+    monkeypatch.setattr(AcpConnectionPool, "acquire", spy_acquire)
+    monkeypatch.setattr(AcpClient, "request", spy_request)
+
+    backend = build_third_party_backend(stub_config("a"))
+    reply = await backend.run("ping", task_id="t1", workspace=home, executor=None)
+    fallback = data_root / "tmp" / "subagents" / _fallback_scope("a", "default", "t1")
+    assert launched == [str(home)]
+    assert opened == [str(fallback if is_raven else home)]
+    if is_raven:
+        assert (fallback / "generated.py").read_text(encoding="utf-8") == "result = 42\n"
+        assert not (home / "generated.py").exists()
+        assert "scratch directory under raven's data directory" in reply
+        # The reply is read by whoever the channel talks to, so the host's own
+        # data root -- the operator's home and account -- is not spelled out.
+        assert str(data_root) not in reply
+        assert str(home) not in reply
+    else:
+        assert reply == "pong"
+
+
+@pytest.mark.asyncio
+async def test_a_dispatch_gates_on_the_home_the_row_hands_the_child(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The row's environment reaches the move decision, and only the child's
+    home decides it.
+
+    This host's engine home is the default under the data root, so its own gate
+    refuses ``$HOME`` and would move the session. The row hands the child
+    another instance, whose config puts the engine home outside ``$HOME``; that
+    child accepts the directory, so the dispatch keeps it. A gate read from this
+    host instead would move it under the child's data root.
+    """
+    from raven.acp_client.pool import AcpConnectionPool
+
+    home = tmp_path / "home"
+    data_root = home / ".raven"
+    data_root.mkdir(parents=True)
+    child_home = tmp_path / "child"
+    child_home.mkdir()
+    engine = tmp_path / "srv"
+    engine.mkdir()
+    (child_home / "config.json").write_text(
+        json.dumps({"agents": {"defaults": {"workspace": str(engine)}}}), encoding="utf-8"
+    )
+    monkeypatch.setenv("RAVEN_HOME", str(data_root))
+    monkeypatch.setattr("raven.acp_client.capabilities.default_snapshot_path", lambda: tmp_path / "caps.json")
+
+    real_acquire = AcpConnectionPool.acquire
+
+    async def spy_acquire(self: Any, *args: Any, **kwargs: Any) -> Any:
+        connection = await real_acquire(self, *args, **kwargs)
+        connection.initialize["agentInfo"]["name"] = "raven"
+        return connection
+
+    monkeypatch.setattr(AcpConnectionPool, "acquire", spy_acquire)
+
+    backend = build_third_party_backend(stub_config("a"))
+    backend.env = {**backend.env, "RAVEN_HOME": str(child_home)}
+
+    reply = await backend.run("ping", task_id="t1", workspace=home, executor=None)
+
+    assert "scratch directory" not in reply, "the child accepts $HOME, so the dispatch keeps it"
+    assert not (child_home / "tmp").exists()
+    assert not (data_root / "tmp" / "subagents").exists()
+
+
+@pytest.mark.asyncio
+async def test_the_fallback_is_announced_once_for_a_lane_of_many_turns(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The lane is a property of the dispatch, so a conversation's second turn
+    said the same thing again -- and the path in it is one a channel's reader
+    should not be handed."""
+    from raven.acp_client.pool import AcpConnectionPool
+
+    home = tmp_path / "home"
+    data_root = home / ".raven"
+    data_root.mkdir(parents=True)
+    monkeypatch.setenv("RAVEN_HOME", str(data_root))
+    monkeypatch.setattr("raven.acp_client.capabilities.default_snapshot_path", lambda: tmp_path / "caps.json")
+
+    real_acquire = AcpConnectionPool.acquire
+
+    async def spy_acquire(self: Any, *args: Any, **kwargs: Any) -> Any:
+        connection = await real_acquire(self, *args, **kwargs)
+        connection.initialize["agentInfo"]["name"] = "raven"
+        return connection
+
+    monkeypatch.setattr(AcpConnectionPool, "acquire", spy_acquire)
+
+    backend = build_third_party_backend(stub_config("a"))
+    first = await backend.run("ping", task_id="t1", workspace=home, executor=None)
+    second = await backend.run("ping", task_id="t1", workspace=home, executor=None)
+
+    assert "scratch directory" in first
+    assert "scratch directory" not in second
+    assert str(data_root) not in first + second
+
+    import shutil
+
+    from raven.acp_client.acp_agent import _fallback_scope
+
+    lane = data_root / "tmp" / "subagents" / _fallback_scope("a", "default", "t1")
+    assert lane.is_dir()
+    shutil.rmtree(lane)
+
+    third = await backend.run("ping", task_id="t1", workspace=home, executor=None)
+
+    assert "new empty directory" in third, "a remade lane must be announced again, as empty"
+    assert str(data_root) not in third
+
+
 @pytest.mark.asyncio
 async def test_close_all_abandons_a_connection_whose_close_hangs() -> None:
     """One stuck close must not hold the others, or the shutdown behind them.
@@ -9902,11 +10207,11 @@ async def test_a_session_open_timeout_with_no_turn_in_flight_drops_the_connectio
     from raven.acp_client.protocol import AcpTimeoutError
 
     cfg = stub_config("a")
-    dropped: list[str] = []
+    dropped: list[tuple[str, Any]] = []
 
     class _Pool:
-        async def drop(self, name: str) -> None:
-            dropped.append(name)
+        async def drop(self, name: str, *, client: Any) -> None:
+            dropped.append((name, client))
 
     # Handed in rather than patched over the module: the backend takes the pool
     # it serves turns from, so the drop is asserted on the one this backend was
@@ -9927,9 +10232,53 @@ async def test_a_session_open_timeout_with_no_turn_in_flight_drops_the_connectio
         async def request(self, method: str, params: dict[str, Any], *, timeout: float):
             raise AcpTimeoutError(f"acp agent 'a': {method} timed out after {timeout}s")
 
+    client = _DeafClient()
     with pytest.raises(AcpTimeoutError, match="fresh agent process"):
-        await backend._open_session(_DeafClient(), cwd=str(tmp_path), skey="s", handle="w", budget=5, mcp_servers=[])
-    assert dropped == ["a"], "the silent connection must not stay in the pool for the retry to hit"
+        await backend._open_session(client, cwd=str(tmp_path), skey="s", handle="w", budget=5, mcp_servers=[])
+    assert dropped == [("a", client)], "the silent connection must not stay in the pool for the retry to hit"
+
+
+async def test_a_session_open_timeout_keeps_the_other_binding_running(tmp_path: Path) -> None:
+    from raven.acp_client.protocol import STEER_METHOD, AcpTimeoutError
+
+    worker = tmp_path / "worker.py"
+    worker.write_text(
+        "import os, runpy\n"
+        "os.environ['ACP_STUB_MODE'] = "
+        "'steerable' if os.environ['RAVEN_PARENT_MODEL'] == 'healthy' else 'wedged'\n"
+        f"runpy.run_path({str(_STUB)!r}, run_name='__main__')\n",
+        encoding="utf-8",
+    )
+    backend = AcpAgentBackend(
+        name="a",
+        command=f"{command_quote(sys.executable)} {command_quote(str(worker))}",
+        ready_timeout_ms=1000,
+    )
+    prompting = asyncio.Event()
+
+    async def on_delta(text: str) -> None:
+        if text == "on it":
+            prompting.set()
+
+    turn = asyncio.create_task(
+        backend.run("first", task_id="one", workspace=tmp_path, executor=None, model="healthy", on_delta=on_delta)
+    )
+    try:
+        await asyncio.wait_for(prompting.wait(), timeout=10)
+        (healthy,) = backend.pool.connections("a")
+        with pytest.raises(AcpTimeoutError, match="session/new timed out"):
+            await backend.run("second", task_id="two", workspace=tmp_path, executor=None, model="silent")
+
+        assert backend.pool.connections("a") == [healthy]
+        assert healthy.alive and healthy.client.prompting
+        assert await healthy.client.request(
+            STEER_METHOD, {"sessionId": "stub-session-1", "text": "finish"}, timeout=5
+        ) == {"status": "injected"}
+        assert "steered: finish" in await asyncio.wait_for(turn, timeout=5)
+    finally:
+        if not turn.done():
+            turn.cancel()
+        await asyncio.gather(turn, return_exceptions=True)
 
 
 def test_a_reused_connection_routes_unprompted_wakes_to_the_current_generation() -> None:

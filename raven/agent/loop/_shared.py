@@ -331,9 +331,32 @@ class LoopOutcome:
     counted over the step a reader draws it in: its call and the continuations
     of a cut answer, or the wrap-up alone. A client that drew it takes back
     exactly this, and nothing it drew before. Empty when the reply showed nothing.
+
+    ``stopped_by`` is what ended the turn before the model finished on its own,
+    when a limit, the host or the runtime did it: ``iteration_cap``,
+    ``wall_clock`` or ``stalled_tool`` (each with ``status`` ``interrupted``),
+    ``report_now`` (the host asked for a final reply and got a synthesized one)
+    or ``action_blocked`` (a tool's refusal ended the turn on its continuation
+    question) -- the last two with ``status`` ``completed``. None otherwise,
+    including a turn that is ``interrupted`` because a cut answer's stream died
+    and what streamed was delivered as it stood. The same value is written to
+    the ``turn_end`` record a hook reads.
+
+    ``failure`` is set only with ``status`` ``error``: the name of what the turn
+    failed on. A model call the loop gave up on is named by its category
+    (``ErrorClassification.category``: ``first_byte_timeout``, ``rate_limit``,
+    ``server``, ...); a reply Empty-Response Recovery could not mend -- or was
+    switched off and so never tried to, the caller then failing the turn --
+    by its ``ReplyKind`` in lower case (``empty``, ``thinking_only``,
+    ``truncated``, ...). A turn that a budget or the host's report request
+    then ends is not named either: ``stopped_by`` says what ended it.
+    ``error`` stays the sentence a reader is shown; this is the word a
+    program branches on.
     """
 
     status: str = "completed"  # "completed" | "interrupted" | "error"
+    stopped_by: str | None = None
+    failure: str | None = None
     error: str | None = None
     error_full: str | None = None
     no_output: bool = False
@@ -858,11 +881,20 @@ TURN_SYNTHESIS_KEY = "turn_synthesis"
 
 @dataclass(frozen=True)
 class TurnSynthesisPolicy:
-    """Product guidance and one bounded repair for an interrupted turn's reply."""
+    """Product guidance and one bounded repair for an interrupted turn's reply.
+
+    ``reasoning_effort`` and ``max_tokens`` are the wrap-up call's own, None keeping
+    the turn's effort and the room beside the transcript. ``salvage`` is asked, with
+    the turn's messages, for a reply when the wrap-up and its repair came back empty,
+    before the static fallback.
+    """
 
     guidance: str
     repair_prompt: Callable[[str], str | None] | None = None
     format_fallback: Callable[[str], str] | None = None
+    reasoning_effort: str | None = None
+    max_tokens: int | None = None
+    salvage: Callable[[list[dict]], Awaitable[str | None]] | None = None
 
 
 def turn_synthesis(metadata: dict[str, Any] | None) -> TurnSynthesisPolicy | None:

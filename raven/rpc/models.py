@@ -2512,6 +2512,15 @@ class ModelOptionProvider(_Strict):
     #: marketing front page does not answer it.
     docs: str | None = None
     authenticated: bool
+    #: Whether a key is already stored for this provider, so the picker can say
+    #: that an empty key field means "keep the saved one" instead of refusing
+    #: the submission: a non-empty ``api_key_list`` entry, a named
+    #: ``api_key_env`` variable, or the flat ``api_key``, on a section with no
+    #: ``endpoints`` -- endpoint keys are not keepable through the flat field.
+    #: ``authenticated`` cannot answer it: a provider with a key and no address
+    #: is not authenticated, and that is exactly the section whose only repair
+    #: is the address.
+    has_key: bool = False
     is_current: bool
     auth_type: str
     key_env: str | None = None
@@ -2581,8 +2590,10 @@ class ModelSetProtocolResult(_Strict):
 
 class ModelSaveKeyParams(_Strict):
     slug: str
-    # Empty for a local deployment, which is reached by address and has no key.
-    # The handler rejects an empty one for every other credential shape.
+    # Empty keeps a key the section already holds or names (``api_key``,
+    # ``api_key_list``, ``api_key_env``) -- the address-only save -- or means
+    # no key at all for a local deployment; a submission with nothing to keep
+    # is refused on this field.
     api_key: str = ""
     api_base: str | None = None
     session_id: str | None = None
@@ -7571,6 +7582,22 @@ class TrajectoryTurn(_Strict):
     start: str
     input_preview: str
     in_progress: bool
+    stopped_by: str | None = Field(
+        None,
+        description=(
+            "What ended the turn before the model finished on its own: iteration_cap, wall_clock, "
+            "stalled_tool, report_now or action_blocked. Absent when nothing did, while the turn is still "
+            "running, and when it left the loop by an exception."
+        ),
+    )
+    failure: str | None = Field(
+        None,
+        description=(
+            "What an error turn failed on: a model call's error category, or the kind of reply recovery "
+            "could not mend or was switched off for. Absent when the turn did not fail, and when it left "
+            "the loop by an exception."
+        ),
+    )
 
 
 class TrajectoryTurnsResult(_Strict):

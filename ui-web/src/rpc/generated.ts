@@ -1107,6 +1107,10 @@ export interface ModelOptionProvider {
    */
   docs?: string;
   authenticated: boolean;
+  /**
+   * Whether a key is already stored for this provider, so the picker can submit an empty key field and have the save keep it: a non-empty `apiKeyList` entry, a named `apiKeyEnv` variable, or the flat `apiKey`, on a section with no `endpoints` -- endpoint keys live in that list and are not keepable through the flat field. The picker asks it before refusing an empty key field: an address can be corrected without retyping a key that is saved, and `authenticated` cannot answer it -- a provider with a key and no address is not authenticated, and that is the section whose only repair is the address.
+   */
+  has_key?: boolean;
   is_current: boolean;
   auth_type: string;
   key_env?: string;
@@ -3051,6 +3055,14 @@ export interface TrajectoryTurn {
    * The latest turn, still running; it cannot be selected.
    */
   in_progress: boolean;
+  /**
+   * What ended the turn before the model finished on its own: iteration_cap, wall_clock, stalled_tool, report_now or action_blocked. Absent when nothing did, while the turn is still running, and when it left the loop by an exception.
+   */
+  stopped_by?: string;
+  /**
+   * What an error turn failed on: a model call's error category, or the kind of reply recovery could not mend or was switched off for. Absent when the turn did not fail, and when it left the loop by an exception.
+   */
+  failure?: string;
 }
 export interface BugReportProblem {
   description: string;

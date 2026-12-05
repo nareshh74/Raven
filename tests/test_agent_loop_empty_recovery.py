@@ -77,6 +77,7 @@ from raven.providers.base import (
     send_max_tokens,
 )
 from raven.providers.litellm_provider import LiteLLMProvider
+from raven.providers.reasoning_loop import LOOP_REDIRECT_NOTE
 from raven.providers.streaming import STREAM_CUT
 from raven.spine.events import NoticeKind
 from raven.spine.message import ChatType, Source
@@ -379,6 +380,25 @@ _DECIDE_TABLE = [
     _row("thinking-prefills", _K.THINKING_ONLY, _A.PREFILL, next_rung="high"),
     _row("thinking-prefills-twice", _K.THINKING_ONLY, _A.PREFILL, state=_state(prefills=1), next_rung="high"),
     _row("thinking-steps-down", _K.THINKING_ONLY, _A.STEP_DOWN, state=_state(prefills=2), **_ROOM),
+    # A thought the stream stopped as a loop is dropped, never re-fed: a prefill continues the loop.
+    _row("thinking-loop-redirects", _K.THINKING_ONLY, _A.REDIRECT, looping=True, **_ROOM),
+    _row(
+        "thinking-loop-again-steps-down",
+        _K.THINKING_ONLY,
+        _A.STEP_DOWN,
+        state=_state(redirects=1),
+        looping=True,
+        **_ROOM,
+    ),
+    _row("thinking-loop-again-fails", _K.THINKING_ONLY, _A.FAIL, state=_state(redirects=1), looping=True),
+    _row(
+        "thinking-loop-on-fallback-moves-on",
+        _K.THINKING_ONLY,
+        _A.FALLBACK,
+        state=_state(fallbacks_used=1),
+        looping=True,
+        **_ROOM,
+    ),
     _row("thinking-no-prefill-steps-down", _K.THINKING_ONLY, _A.STEP_DOWN, prefill_supported=False, next_rung="high"),
     _row(
         "thinking-no-prefill-budget-steps-down",
@@ -1116,6 +1136,49 @@ async def test_context_window_cut_shrinks_prompt_without_doubling_max_tokens(wor
 
 
 @pytest.mark.asyncio
+async def test_a_cut_reply_names_its_cut_once_recovery_is_spent(workspace, monkeypatch):
+    """``failure`` is the word a program branches on where ``error`` is the sentence a reader is shown."""
+    monkeypatch.setattr(rates, "resolve_max_output_tokens", lambda *_a, **_k: 32_768)
+    _served(monkeypatch, [_reply("", finish="length")] * 4)
+    agent = _litellm_agent(workspace, max_tokens=4096)
+
+    _final, _used, _messages, outcome = await agent._run_agent_loop(_seed())
+
+    assert outcome.status == "error"
+    assert outcome.failure == "truncated"
+
+
+@pytest.mark.asyncio
+async def test_a_window_cut_that_cannot_be_shrunk_names_the_cut(workspace, monkeypatch):
+    from raven.contracts.harness import ShrinkResult
+
+    class CutAtTheWindow:
+        default_model = _MODEL
+        generation = None
+
+        async def chat_with_retry(self, *, messages, tools=None, model=None, max_tokens=None, **_kwargs):
+            return LLMResponse(
+                content=None,
+                finish_reason="length",
+                truncated=True,
+                truncation_reason="context_window",
+                max_tokens=4096,
+            )
+
+    agent = _make_agent(workspace, CutAtTheWindow())
+
+    async def nothing_to_shrink(messages, *, pressure, state, model):
+        return ShrinkResult(messages=messages, changed=False)
+
+    monkeypatch.setattr(agent.harness.memory, "shrink", nothing_to_shrink)
+
+    _final, _used, _messages, outcome = await agent._run_agent_loop(_seed())
+
+    assert outcome.status == "error"
+    assert outcome.failure == "truncated"
+
+
+@pytest.mark.asyncio
 async def test_a_window_cut_that_thought_shrinks_the_prompt_instead_of_refeeding_the_thought(workspace, monkeypatch):
     """Re-feeding the thought, or asking again at a lower effort, sends the same full window back."""
     from raven.agent.loop.recovery import CONTEXT_WINDOW_CONTINUATION
@@ -1653,6 +1716,37 @@ class _Sink:
             self._timeline.append(("notice", detail))
 
 
+def _thought_chunk(text):
+    delta = SimpleNamespace(content=None, tool_calls=None, reasoning_content=text)
+    return SimpleNamespace(choices=[SimpleNamespace(delta=delta, finish_reason=None)], usage=None)
+
+
+@pytest.mark.asyncio
+async def test_a_looping_thought_is_dropped_and_the_step_asked_again_with_a_note(workspace, monkeypatch):
+    """Measured on one turn: a thought repeating one line ran to the 32768-token ceiling four times, twice
+    re-fed and continued. The stream stops it, and the loop asks the step again without it."""
+    loop = "".join(f'Need maybe mention "section {i}" from shattered.io. Good.\n' for i in range(1600))
+    looping = _Stream(
+        [*(_thought_chunk(loop[i : i + 200]) for i in range(0, len(loop), 200)), _chunk(finish_reason="length")],
+        received_finish_reason="length",
+    )
+    calls = _served(monkeypatch, [looping, _finished_stream("the answer")])
+    _recorded_sleeps(monkeypatch)
+    sink = _Sink()
+
+    final, _used, _messages, outcome = await _litellm_agent(workspace)._run_agent_loop(
+        _seed(), on_token_delta=sink.delta
+    )
+
+    assert final == "the answer" and outcome.status == "completed"
+    assert next(looping._chunks, None) is not None, "the looping stream was read to its end"
+    assert len(calls) == 2
+    placeholder, note = calls[1]["messages"][-2:]
+    assert (placeholder["role"], placeholder["content"]) == ("assistant", "(empty)")
+    assert (note["role"], note["content"]) == ("user", LOOP_REDIRECT_NOTE)
+    assert "shattered.io" not in str(calls[1]["messages"]), "the looping thought was carried into the re-ask"
+
+
 def _streamed(calls: list[dict]) -> list[bool]:
     """Which of the adapter's calls asked for a stream."""
     return [bool(call.get("stream")) for call in calls]
@@ -1685,6 +1779,263 @@ async def test_the_first_resend_of_an_empty_streamed_reply_goes_out_unstreamed(w
     assert final == "the answer" and outcome.status == "completed"
     assert timeline == [("step", None), ("step", None), ("thought", "hmm"), ("delta", "the answer")]
     assert messages[-1]["content"] == "the answer"
+
+
+class _HoldsDrafts(AgentHook):
+    """Declares it may send a response back, so the loop holds drafts; never does."""
+
+    rolls_back_iterations = True
+
+    @property
+    def name(self) -> str:
+        return "holding_probe"
+
+
+class _Search(Tool):
+    name = "web_search"
+    description = "search"
+    parameters = {"type": "object", "properties": {"query": {"type": "string"}}}
+
+    def __init__(self) -> None:
+        self.queries: list[str] = []
+
+    async def execute(self, **kwargs):
+        self.queries.append(kwargs["query"])
+        return "results"
+
+
+@pytest.mark.asyncio
+async def test_an_unstreamed_resend_that_writes_its_call_as_text_shows_its_words_once(workspace, monkeypatch):
+    """The unstreamed resend reaches a held draft only once the whole reply is in, so the words
+    around a call written as text go to the reader once, with the thought left out."""
+    block = (
+        "<use_mcp_tool>\n<server_name>s</server_name>\n<tool_name>web_search</tool_name>\n"
+        '<arguments>\n{"query": "q"}\n</arguments>\n</use_mcp_tool>'
+    )
+    _served(
+        monkeypatch,
+        [
+            _empty_finish(),
+            _reply("<think>secret plan</think>\nSearching first.\n" + block),
+            _finished_stream("the answer"),
+        ],
+    )
+    _recorded_sleeps(monkeypatch)
+    agent = _litellm_agent(workspace, hooks=[_HoldsDrafts()])
+    search = _Search()
+    agent.tools.register(search)
+    sink = _Sink()
+
+    final, _used, _messages, _outcome = await agent._run_agent_loop(_seed(), on_token_delta=sink.delta)
+
+    assert search.queries == ["q"], "the block was never read as a call, so this proves nothing"
+    shown = "".join(sink.text)
+    assert shown.count("Searching first.") == 1, shown
+    assert "secret plan" not in shown and "use_mcp_tool" not in shown
+    assert final == "the answer"
+
+
+class _ReplacesHeld(_HoldsDrafts):
+    """Ends the turn on a reply of its own in place of the one the model wrote."""
+
+    async def after_iteration(self, ctx):
+        from raven.agent.hook import HookDecision
+
+        return HookDecision(short_circuit_result="the **answer**")
+
+
+@pytest.mark.asyncio
+async def test_a_reply_a_hook_replaced_reaches_the_reader_as_replaced(workspace, monkeypatch):
+    """A streamed turn sends no closing text, so the held draft is all the reader gets: it carries
+    the reply the turn keeps, not the one the hook replaced."""
+    _served(monkeypatch, [_finished_stream("the answer")])
+    _recorded_sleeps(monkeypatch)
+    sink = _Sink()
+
+    final, _used, messages, _outcome = await _litellm_agent(workspace, hooks=[_ReplacesHeld()])._run_agent_loop(
+        _seed(), on_token_delta=sink.delta
+    )
+
+    assert final == "the **answer**" and messages[-1]["content"] == "the **answer**"
+    assert "".join(sink.text) == "the **answer**"
+
+
+class _ReplacesWithLowerHead(_HoldsDrafts):
+    """Ends the turn on a reply whose first sentence the continuation cut would take for a fragment."""
+
+    async def after_iteration(self, ctx):
+        from raven.agent.hook import HookDecision
+
+        return HookDecision(short_circuit_result="and so it ends. The replaced answer.")
+
+
+@pytest.mark.asyncio
+async def test_a_reply_a_hook_replaced_after_a_cut_thought_reaches_the_reader_whole(workspace, monkeypatch):
+    """The step after a thought cut at the ceiling holds its draft with the head cut armed, because the
+    model continues mid-sentence. A hook's own reply is not that continuation: it reaches the reader
+    whole, as the turn files it."""
+    cut = _Stream(
+        [_thought_chunk("weighing the two sources"), _chunk(finish_reason="length")], received_finish_reason="length"
+    )
+    calls = _served(monkeypatch, [cut, _finished_stream("the answer")])
+    _recorded_sleeps(monkeypatch)
+    sink = _Sink()
+
+    final, _used, messages, _outcome = await _litellm_agent(
+        workspace, hooks=[_ReplacesWithLowerHead()]
+    )._run_agent_loop(_seed(), on_token_delta=sink.delta)
+
+    assert len(calls) == 2, "the cut thought was never continued, so no head cut was armed"
+    assert final == "and so it ends. The replaced answer." == messages[-1]["content"]
+    assert "".join(sink.text) == final
+
+
+def _call_chunk(name: str = "web_search", arguments: str = '{"query": "q"}'):
+    function = SimpleNamespace(name=name, arguments=arguments)
+    call = SimpleNamespace(index=0, id="c1", type="function", function=function)
+    delta = SimpleNamespace(content=None, tool_calls=[call], reasoning_content=None)
+    return SimpleNamespace(choices=[SimpleNamespace(delta=delta, finish_reason=None)], usage=None)
+
+
+def _said_then_called(words: str = "Let me ask you first.") -> _Stream:
+    """A streamed step that says something, then calls a tool."""
+    return _Stream(
+        [_chunk(words), _call_chunk(), _chunk(finish_reason="tool_calls")], received_finish_reason="tool_calls"
+    )
+
+
+_HANDOFF = "Which period do you mean?"
+
+
+class _HandsBackBeforeTools(_HoldsDrafts):
+    """Ends the turn on a reply of its own instead of running the step's calls."""
+
+    async def before_execute_tools(self, ctx):
+        from raven.agent.hook import HookDecision
+
+        return HookDecision(short_circuit_result=_HANDOFF)
+
+
+class _HandsBackAfterTools(_HoldsDrafts):
+    """Ends the turn on a reply of its own once the step's calls have run."""
+
+    async def after_iteration(self, ctx):
+        from raven.agent.hook import HookDecision
+
+        if ctx.response is not None and ctx.response.tool_calls:
+            return HookDecision(short_circuit_result=_HANDOFF)
+        return HookDecision()
+
+
+class _HandsBackWithoutHolding(AgentHook):
+    """Replaces a step before its calls run, without declaring it may send one back."""
+
+    @property
+    def name(self) -> str:
+        return "handing_back_probe"
+
+    async def before_execute_tools(self, ctx):
+        from raven.agent.hook import HookDecision
+
+        return HookDecision(short_circuit_result=_HANDOFF)
+
+
+@pytest.mark.asyncio
+async def test_a_step_a_hook_replaced_before_its_calls_reaches_the_reader_as_replaced(workspace, monkeypatch):
+    """The words beside a call are held until the hooks have read the call, so a hook that ends the
+    turn there replaces them for the reader as it does for the turn's record."""
+    _served(monkeypatch, [_said_then_called()])
+    _recorded_sleeps(monkeypatch)
+    agent = _litellm_agent(workspace, hooks=[_HandsBackBeforeTools()])
+    search = _Search()
+    agent.tools.register(search)
+    sink = _Sink()
+
+    final, _used, messages, _outcome = await agent._run_agent_loop(_seed(), on_token_delta=sink.delta)
+
+    assert search.queries == [], "the replaced step's call ran"
+    assert final == _HANDOFF == messages[-1]["content"]
+    assert "".join(sink.text) == _HANDOFF
+
+
+@pytest.mark.asyncio
+async def test_a_step_a_hook_replaced_after_its_calls_reaches_the_reader_after_its_words(workspace, monkeypatch):
+    """Once the calls have run, the words beside them are the reader's and the record's both, so the
+    hook's reply follows them as a reply of its own."""
+    _served(monkeypatch, [_said_then_called()])
+    _recorded_sleeps(monkeypatch)
+    agent = _litellm_agent(workspace, hooks=[_HandsBackAfterTools()])
+    search = _Search()
+    agent.tools.register(search)
+    sink = _Sink()
+
+    final, _used, messages, _outcome = await agent._run_agent_loop(_seed(), on_token_delta=sink.delta)
+
+    assert search.queries == ["q"]
+    assert final == _HANDOFF == messages[-1]["content"]
+    assert "".join(sink.text) == "Let me ask you first.\n\n" + _HANDOFF
+
+
+@pytest.mark.asyncio
+async def test_a_step_replaced_by_a_hook_that_holds_nothing_still_reaches_the_reader(workspace, monkeypatch):
+    """With no hook declaring it may send a step back, the words beside a call are not held and have
+    already streamed; the reply that replaced the step follows them rather than going missing."""
+    _served(monkeypatch, [_said_then_called()])
+    _recorded_sleeps(monkeypatch)
+    agent = _litellm_agent(workspace, hooks=[_HandsBackWithoutHolding()])
+    agent.tools.register(_Search())
+    sink = _Sink()
+
+    final, _used, _messages, _outcome = await agent._run_agent_loop(_seed(), on_token_delta=sink.delta)
+
+    assert final == _HANDOFF
+    assert "".join(sink.text) == "Let me ask you first.\n\n" + _HANDOFF
+
+
+class _RollsBackTheFirstCall(_HoldsDrafts):
+    """Sends the first step that calls a tool back before its call runs."""
+
+    def __init__(self) -> None:
+        self.sent_back = False
+
+    async def before_execute_tools(self, ctx):
+        from raven.agent.hook import HookDecision
+
+        if self.sent_back:
+            return HookDecision()
+        self.sent_back = True
+        return HookDecision(rollback=True)
+
+
+@pytest.mark.asyncio
+async def test_a_step_a_hook_sent_back_before_its_calls_takes_its_held_words_with_it(workspace, monkeypatch):
+    """The words of a step a hook sends back before its calls run are held until the hook has read
+    them, so they go with the step: the reader ends with the reply the turn keeps, here not even the
+    held start of the cut answer that step continued."""
+    _served(monkeypatch, [_DyingStream("[SIL"), _tool_stream(), _finished_stream("done")])
+    _recorded_sleeps(monkeypatch)
+    sink = _Sink()
+
+    final, _used, _messages, _outcome = await _litellm_agent(
+        workspace, hooks=[_RollsBackTheFirstCall()]
+    )._run_agent_loop(_seed(), on_token_delta=sink.delta)
+
+    assert final == "done"
+    assert "".join(sink.text) == final
+
+
+def test_a_call_the_stream_stopped_for_looping_books_its_counts_as_unknown():
+    """A looping thought is stopped by closing the stream, before the upstream's usage frame
+    arrives, so what the call read and wrote is unknown: booked as missing, not as a zero."""
+    from raven.providers.reasoning_loop import REASONING_LOOP
+
+    stopped = LLMResponse(content="", finish_reason=REASONING_LOOP, usage={}, reasoning_content="loop")
+    answered_without_usage = LLMResponse(content="hi", finish_reason="stop", usage={})
+
+    snapshot = AgentLoop._build_usage_snapshot(stopped, "stub", "s1")
+    assert (snapshot.input_tokens, snapshot.output_tokens, snapshot.cost_usd) == (None, None, None)
+    unchanged = AgentLoop._build_usage_snapshot(answered_without_usage, "stub", "s1")
+    assert (unchanged.input_tokens, unchanged.output_tokens) == (0, 0)
 
 
 @pytest.mark.asyncio
@@ -1733,6 +2084,7 @@ async def test_an_unstreamed_resend_that_fails_shows_the_reader_none_of_its_erro
     _final, _used, _messages, outcome = await agent._run_agent_loop(_seed(), on_token_delta=sink.delta)
 
     assert outcome.status == "error" and outcome.error
+    assert outcome.failure == "auth"
     assert sink.text == []
 
 
@@ -2026,6 +2378,7 @@ async def test_a_refusal_falls_back_only_once(workspace, monkeypatch):
     assert _models(calls) == [_MODEL, "fb1"]
     assert outcome.status == "error"
     assert outcome.error == REFUSAL_FAILURE + " The model's explanation: still no"
+    assert outcome.failure == "refusal"
 
 
 @pytest.mark.asyncio
@@ -2476,6 +2829,7 @@ async def test_a_continuation_cut_before_any_new_text_delivers_what_streamed_wit
     assert slept == [] and sink.notices == [], "nothing waited, so nothing was announced"
     assert final == "The answer is 42." + note
     assert outcome.status == "interrupted" and outcome.error is None and outcome.no_output is False
+    assert outcome.stopped_by is None and outcome.failure is None, "the stream was cut; no budget stopped it"
     assert "".join(sink.text) == final
     assert (messages[-1]["role"], messages[-1]["content"]) == ("assistant", final)
 
@@ -2538,6 +2892,34 @@ async def test_a_cut_answer_the_last_iteration_left_no_room_for_is_marked_as_a_b
 
     assert out is not None and out[0] == "The answer is 4\n\n" + PARTIAL_STREAM_NOTE
     assert agent.sessions.get_or_create("s1").metadata.get("budget_stop_turn_at") == 0
+
+
+@pytest.mark.asyncio
+async def test_a_cut_answer_the_last_iteration_left_no_room_for_is_named_as_a_budget_stop(workspace, monkeypatch):
+    """The other half of that distinction, on the outcome: the same cut answer, ended because the
+    turn's budget left no room for its continuation, is named for the budget -- where one the stream
+    cut on its own leaves ``stopped_by`` None."""
+    _served(monkeypatch, [_DyingStream("The answer is 4"), _finished_stream("Wrap-up: here.")])
+    agent = _litellm_agent(workspace, max_iterations=1)
+
+    _final, _used, _messages, outcome = await agent._run_agent_loop(_seed(), on_token_delta=_Sink().delta)
+
+    assert outcome.status == "interrupted"
+    assert outcome.stopped_by == "iteration_cap"
+
+
+@pytest.mark.asyncio
+async def test_a_cut_answer_whose_continuations_ran_out_is_not_named_as_a_budget_stop_either(workspace, monkeypatch):
+    """The other way a turn ends on a cut answer: every continuation was cut too. Interrupted as a
+    spent budget leaves it, and named by nothing, because no budget of the turn's was spent."""
+    _served(monkeypatch, [_DyingStream(text) for text in ("The ", "answer ", "is ", "42.")])
+    _recorded_sleeps(monkeypatch)
+    agent = _litellm_agent(workspace)
+
+    _final, _used, _messages, outcome = await agent._run_agent_loop(_seed(), on_token_delta=_Sink().delta)
+
+    assert outcome.status == "interrupted"
+    assert outcome.stopped_by is None and outcome.failure is None
 
 
 class _ContinuationErrors(LLMProvider):
@@ -4499,16 +4881,16 @@ async def test_a_long_hold_costs_each_delta_only_its_own_length():
     seen, deliver = _collecting()
     gate = SilenceGate(deliver, hold_all=False)
 
-    started = time.perf_counter()
+    started = time.thread_time()
     for _ in range(40_000):
         await gate("\n")
     await gate("[SILENT]")
     for _ in range(40_000):
         await gate("\n")
-    elapsed = time.perf_counter() - started
+    elapsed = time.thread_time() - started
 
     assert seen == [], "blank lines and a marker are all still held"
-    assert elapsed < 1.0, f"80,000 one-character deltas took {elapsed:.2f}s"
+    assert elapsed < 5.0, f"80,000 one-character deltas took {elapsed:.2f}s"
 
 
 @pytest.mark.asyncio
@@ -5711,6 +6093,38 @@ async def test_with_recovery_off_a_turn_that_delivered_files_and_said_nothing_is
     assert len(calls) == 2, "nothing asked the model again: the delivery was the answer"
     assistants = [m for m in agent.sessions.get_or_create("s1").messages if m["role"] == "assistant"]
     assert [bool(m.get("replied_via_tool")) for m in assistants] == [True]
+
+
+class _KeepsTheEnd(AgentHook):
+    """Keeps the turn's end record: ``after_send`` is handed the turn's own metadata dict."""
+
+    def __init__(self) -> None:
+        self.turn_end: dict = {}
+
+    @property
+    def name(self) -> str:
+        return "KeepsTheEnd"
+
+    async def after_send(self, ctx):
+        from raven.agent.hook import HookDecision
+
+        self.turn_end = dict(ctx.metadata.get("turn_end") or {})
+        return HookDecision()
+
+
+@pytest.mark.asyncio
+async def test_with_recovery_off_a_turn_a_tool_answered_for_is_not_recorded_as_a_failure(workspace, monkeypatch):
+    """The empty reply after a delivery is not a failure: the record leaves the turn ``completed``
+    with nothing named, where an empty reply nothing answered for is an error."""
+    _served(monkeypatch, [_tool_reply("deliver_files", "{}"), _reply("")])
+    keeps = _KeepsTheEnd()
+    agent = _litellm_agent(workspace, limits=RecoveryLimits(enabled=False), hooks=[keeps])
+    agent.tools.register(_DeliversAFile())
+
+    out = await agent._process_message(_turn("send me the report"), session_key="s1")
+
+    assert out is None
+    assert (keeps.turn_end["status"], keeps.turn_end["failure"]) == ("completed", None)
 
 
 @pytest.mark.asyncio

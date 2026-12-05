@@ -891,7 +891,8 @@ only the user can resolve included -- even while a run it started still works),
 `running` (a run it started is still working), `idle` (nothing in flight, nothing asked) and
 `completed` (finished or dropped; nothing further moves it). Chinese surfaces -- the zh
 prompt pack, the conversation -- call it 任务.
-_Avoid_: "task" for this in English -- a Task is one delegated unit, and hangs under a step;
+_Avoid_: "task" for this in English -- a Task is one delegated unit, and hangs under the step
+of each Task Group it advances (a run may advance several);
 where a Task Group is 任务, a delegated unit is a 子智能体 or a DAG run.
 
 **Board category** (`raven/agent/task_board/overview.py` `category_of`, `tasks.boards`;
@@ -909,7 +910,8 @@ its groups are left off the page altogether.
 **Progress Step**:
 one turn's advance on one Task Group: a title the page shows (at most 20 words) and a
 summary of any length that recall reads back, keyed by the timestamp of the message that
-opened the turn, with the Tasks that turn dispatched for it. A turn that
+opened the turn, with the Tasks that turn placed on it -- a Task a run advanced for several
+groups hangs under each of their steps. A turn that
 advanced three groups writes three steps. The step that leaves its group `needs_you` opens its
 summary with what the user is asked and lists each question about the matter; while the group
 waits, the page shows that summary under the step and frames each question in a box of its own
@@ -928,8 +930,8 @@ record's steps are another thing).
 
 **Candidate Group** (`raven/agent/task_board/matters.py` `candidates`):
 a Task Group a turn's post-turn update has to answer for, whether or not the turn moved it: first
-the turn's owners -- the group that placed the run whose result opened the turn, or the one a Move
-on or an Answer picked -- then every other group the turn's own words name by its id, by the id
+the turn's owners -- every group whose step placed the run whose result opened the turn, or the
+one a Move on or an Answer picked -- then every other group the turn's own words name by its id, by the id
 of a Task its steps link, or by a title anchor (an issue or PR reference, a code span, a path or
 file name, a version, a number of three or more digits). The turn's own words are the user's
 message, each message the user sent while it ran, and the reply; a delegated result's body is
@@ -1410,6 +1412,38 @@ Both use the base exception's instance storage so a foreign property cannot subs
 or disrupt failure reporting. The turn path and runner reuse the same scrubbed account.
 _Avoid_: conflating AnswerlessTurnError with `TurnFailed`, the lifecycle event the Spine worker
 emits for any exception a runner lets out, this one included.
+
+**Turn End Record** (`agent/loop/turn_path.py`, `agent/loop/_shared.py:LoopOutcome`):
+Why a Turn ended the way it did, in names a program can branch on: `status`
+(`completed` / `interrupted` / `error`), `stopped_by` and `failure`. `stopped_by` is what
+ended the turn before the model finished on its own, when a limit, the host or the runtime
+did it: `iteration_cap`, `wall_clock` or `stalled_tool` (each `interrupted`), `report_now`
+(the host asked for a final reply and got a synthesized one) or `action_blocked` (a tool's
+refusal ended the turn on its continuation question) -- the last two `completed`. An
+`interrupted` turn with no `stopped_by` is one whose cut answer's stream died and whose
+partial was delivered as it stood. `failure` is set only with `error`: the name of what the
+turn failed on -- a model call the loop gave up on, by its category
+(`ErrorClassification.category`: `first_byte_timeout`, `rate_limit`, `server`, ...), or a
+reply Empty-Response Recovery could not mend, or was switched off and so never tried to
+mend, by its `ReplyKind` in lower case (`empty`, `thinking_only`, `truncated`, ...). With
+recovery off the loop takes an empty reply at its word, the caller fails the turn on it, and
+the record still says `error`. A budget or the host's report request that ends the turn
+instead is what gets recorded, by `stopped_by` alone. The same values reach the `LoopOutcome`
+its caller reads, the `turn_end` record a terminal hook reads, and -- written once, from the
+turn's last attempt -- the `session.turn` span (`turn.stopped_by`, `turn.failure`), so the
+Trajectory Entry of that turn carries them in its `meta` and a Main-line Turn's
+`trajectory.turns` row carries each one when the turn had it, which is what the export page's
+picker says on the row. The span carries the loop's own account. A turn whose loop was
+cancelled before it returned, or raised, has none of it: the path it leaves by files the
+`turn_ended` marker that alone says how it ended. A turn the loop failed goes the same way
+and carries both -- the marker keeps the failure in text, the record in names -- unless a
+terminal hook salvaged an answer: that turn is delivered with `failure` still named and no
+marker, so the export page says `Failed` beside the reply the hook wrote. A turn cancelled
+after its loop returned, as its reply was sent, keeps what the loop recorded and files no
+marker.
+_Avoid_: reading it as the Stop Reason, which is what Raven reports over ACP for a turn, or
+as the `turn_ended` marker, which is filed only when the turn raises before its reply is
+saved, and says how it ended in text rather than in names.
 
 **OriginPools**:
 Per-origin concurrency gates: a `USER` pool, a `system` pool for proactive origins
@@ -3377,6 +3411,9 @@ A `subagent.run` entry's `meta` names the run: `label` and `task_id`, and `agent
 `instance`, `handle`, `dispatch`, `outcome`, `dag_run_id`, `node_id` and `attempt` each only
 when recorded with a value; these keys feed the trajectory view's agent rows alongside
 the Sub-agent Scope fields -- the waterfall's one row per agent, keyed by scope.
+Every entry of a turn's own span (`user.input`, `turn.marker`, `turn.end`; the marker
+stands in when the span has no input record) carries the Turn End Record's
+`stopped_by` and `failure` in its `meta`, each only when the turn had one.
 _Avoid_: calling a Conversation Record an entry — that is the CLI's text
 projection, without identity, structured status or timing.
 
