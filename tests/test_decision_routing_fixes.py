@@ -229,14 +229,14 @@ async def test_dag_auto_routing_nodes(monkeypatch):
         calls.append(task)
         return "writer"
 
-    monkeypatch.setattr(dag_mod, "select_specialist_with_decision_model", pick)
+    monkeypatch.setattr("raven.agent.subagent.assignment.select_specialist_with_decision_model", pick)
     resolve = SubAgentDagTool._resolve_auto_subagents
     nodes = [{"id": "a", "prompt_template": "p"}, {"id": "b", "subagent": "auto", "prompt_template": "p"},
              {"id": "c", "subagent": "coder", "prompt_template": "p"},
              {"id": "d", "instance": "h1", "prompt_template": "p"}]
     out = await resolve(_dag(True, pinned="coder"), nodes)
-    assert [n["subagent"] for n in out] == ["writer", "writer", "coder", "coder"]
-    assert len(calls) == 2  # pinned + explicit nodes never hit the decision model
+    assert [n["subagent"] for n in out] == ["writer", "writer", "writer", "coder"]
+    assert len(calls) == 3  # only instance-pinned nodes skip the decision model
     assert await resolve(_dag(False), nodes) == nodes
 
 

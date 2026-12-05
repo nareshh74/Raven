@@ -129,10 +129,10 @@ def _scrub(text) -> str:
 async def _decide(
     binding: ModelBinding, query: str, candidates: Sequence[tuple[str, str]],
     use_case: Literal["skills", "specialists"], max_choices: int, timeout: float,
-    live_config: LiveConfig | None,
+    live_config: LiveConfig | None, info: dict | None = None,
 ) -> list[str] | None:
     """Run one decision and record it as a ``decision.route`` span."""
-    info: dict = {}
+    info = {} if info is None else info
     with trace.span("decision.route", kind="decision", use_case=use_case) as span:
         result = await _decide_core(binding, query, candidates, use_case, max_choices, timeout, live_config, info)
         span.set({f"decision.{k}": v for k, v in info.items() if v is not None})
@@ -226,7 +226,7 @@ async def _decide_core(
     circuit.opened_at = None
     elapsed = round((time.monotonic() - started) * 1000, 2)
     confidence = max(result.probabilities.values(), default=None)
-    info.update(outcome="routed", latency_ms=elapsed, http_status=result.http_status)
+    info.update(outcome="routed", latency_ms=elapsed, http_status=result.http_status, confidence=confidence)
     log.bind(event="decision_model.routed", latency_ms=elapsed, selected=selected, confidence=confidence).info(
         "decision_model.routed provider={} model={} protocol={} use_case={} latency_ms={} selected={} confidence={}",
         provider, binding.model, protocol, use_case, elapsed, selected, confidence,
@@ -246,7 +246,7 @@ async def select_skills_with_decision_model(
 
 async def select_specialist_with_decision_model(
     binding: ModelBinding, task: str, roster_text: str, valid_names: Iterable[str], *,
-    timeout: float = 4.0, live_config: LiveConfig | None = None,
+    timeout: float = 4.0, live_config: LiveConfig | None = None, info: dict | None = None,
 ) -> str | None:
     names = list(dict.fromkeys(n for n in valid_names if isinstance(n, str) and n))
     if not names:
@@ -254,6 +254,6 @@ async def select_specialist_with_decision_model(
     # The roster stays untrusted query context; only allowlisted indices can be returned.
     selected = await _decide(
         binding, task + "\nSpecialist roster:\n" + roster_text,
-        [(name, name) for name in names], "specialists", 1, timeout, live_config,
+        [(name, name) for name in names], "specialists", 1, timeout, live_config, info,
     )
     return selected[0] if selected else None

@@ -10,9 +10,8 @@ from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
 from raven.agent import workdir
-from raven.agent.decision_model import select_specialist_with_decision_model
+from raven.agent.subagent.assignment import assign_specialist, record_pinned
 from raven.agent.subagent.builtin_agents import GENERIC_AGENT
-from raven.agent.subagent.coding_scoreboard import CODING_AGENTS, classify_coding_task, select_coding_agent
 from raven.agent.subagent.dag_graph import check_node_refs
 from raven.agent.subagent.dag_store import (
     claim_node,
@@ -390,29 +389,23 @@ class SpawnTool(Tool):
         binding: "ModelBinding",
         task_text: str,
         agents: "list[AgentMeta]",
+        requested: str | None = None,
+        call_id: str = "",
     ) -> tuple[str | None, str | None]:
         enabled_names = [a.name for a in agents if a.name]
         if not enabled_names:
             return None, None
         from raven.agent.subagent.backends import format_agent_listing
 
-        roster_text = format_agent_listing(agents)
-        chosen = await select_specialist_with_decision_model(
-            binding,
-            task_text,
-            roster_text,
-            enabled_names,
+        named = requested
+        if requested not in enabled_names:
+            requested = None
+        final = await assign_specialist(
+            binding, kind="spawn", call_id=call_id, requested=requested, task_text=task_text,
+            roster_text=format_agent_listing(agents), names=enabled_names, named=named,
         )
-        if chosen is not None and chosen in enabled_names:
-            if chosen not in CODING_AGENTS or classify_coding_task(task_text) is None:
-                return chosen, None
-            try:
-                routed = await asyncio.to_thread(select_coding_agent, task_text, enabled_names)
-            except (OSError, ValueError, TypeError, AttributeError):
-                routed = None
-            return routed or chosen, None
-        if GENERIC_AGENT in enabled_names:
-            return GENERIC_AGENT, None
+        if final is not None:
+            return final, None
         return None, (
             f"Error: could not auto-select a subagent. Pass `subagent` explicitly from: {sorted(enabled_names)}."
         )
@@ -573,18 +566,21 @@ class SpawnTool(Tool):
         template = prompt_template or kwargs.pop("task", None)
         if not template:
             return "Error: `prompt_template` is required -- it is the task the subagent runs."
-        if subagent is None or subagent == "auto":
-            binding = self._active_decision_binding()
-            if binding is not None:
-                pinned = self._pinned_instance_agent(org.session_key, instance)
-                if pinned is not None:
-                    subagent = pinned
-                else:
-                    task_text = f"{task_summary}\n\n{template}" if task_summary else template
-                    picked, err = await self._auto_select_subagent(binding, task_text, self._agents())
-                    if err is not None:
-                        return err
-                    subagent = picked
+        call_id = str(node_id or kwargs.get("call_id") or "")
+        binding = self._active_decision_binding()
+        if binding is not None:
+            pinned = self._pinned_instance_agent(org.session_key, instance)
+            if pinned is not None:
+                record_pinned(kind="spawn", call_id=call_id, agent=pinned, requested=subagent)
+                subagent = pinned
+            else:
+                task_text = f"{task_summary}\n\n{template}" if task_summary else template
+                picked, err = await self._auto_select_subagent(
+                    binding, task_text, self._agents(), subagent, call_id,
+                )
+                if err is not None:
+                    return err
+                subagent = picked
         # A label is this turn's name for a worker; everything below dispatches
         # on the roster agent behind it. Resolved before the roster check so a
         # label is never reported back as an unknown agent.
