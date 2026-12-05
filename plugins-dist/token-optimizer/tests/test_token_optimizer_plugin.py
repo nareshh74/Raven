@@ -944,3 +944,132 @@ def test_daily_aggregates_rebuilt_after_sync(tmp_path: Path) -> None:
     conn = sqlite3.connect(str(trends))
     assert conn.execute("SELECT COUNT(*) FROM daily_stats").fetchone()[0] == 1
     conn.close()
+
+# ---------------------------------------------------------------------------
+# Second review round
+# ---------------------------------------------------------------------------
+
+
+def test_mcp_server_name_never_grants_read_only() -> None:
+    from raven_token_optimizer.gate import _is_readonly_mcp_tool as ro
+
+    assert not ro("mcp_search_frobnicate")
+    assert not ro("mcp__search__frobnicate")
+    assert ro("mcp__search__get_item")
+    assert ro("mcp_repowise_search_code")
+    assert not ro("mcp_search_delete_item")
+
+
+def test_days_is_calendar_window(tmp_path: Path) -> None:
+    from datetime import datetime, timedelta, timezone
+
+    today = datetime.now(timezone.utc).date()
+    old = (today - timedelta(days=10)).isoformat()
+    new = today.isoformat()
+    tel = tmp_path / "tel"
+    _write_usage(tel, old, _usage_row("tui:old", f"{old}T10:00:00Z"))
+    _write_usage(tel, new, _usage_row("tui:new", f"{new}T10:00:00Z"))
+    res = _sync(tmp_path, days=2)
+    assert res["sessions_scanned"] == 1
+    # file-count slicing would have picked up 2 files for days=2
+    res = _sync(tmp_path, trends=tmp_path / "t3.db", days=30)
+    assert res["sessions_scanned"] == 2
+
+
+def test_stale_snapshot_does_not_touch_ledger(tmp_path: Path) -> None:
+    tel = tmp_path / "tel"
+    _write_usage(tel, "2026-12-02", _usage_row("tui:a", "2026-12-02T10:00:00Z"), _usage_row("tui:a", "2026-12-02T11:00:00Z"))
+    _sync(tmp_path)
+    _write_usage(tel, "2026-12-02", _usage_row("tui:a", "2026-12-02T10:00:00Z"))
+    _sync(tmp_path)
+    lc = sqlite3.connect(str(tmp_path / "ledger.sqlite3"))
+    assert lc.execute("SELECT api_calls FROM synced_sessions").fetchone()[0] == 2
+    lc.close()
+
+
+def test_disabling_include_topic_clears_topic(tmp_path: Path) -> None:
+    _write_usage(tmp_path / "tel", "2026-12-02", _usage_row("tui:t", "2026-12-02T10:00:00Z"))
+    sdir = tmp_path / "sess" / "tui"
+    sdir.mkdir(parents=True)
+    (sdir / "t.jsonl").write_text(
+        json.dumps({"_type": "metadata", "key": "tui:t", "metadata": {}}) + "\n"
+        + json.dumps({"role": "user", "content": "secret topic"}) + "\n",
+        encoding="utf-8",
+    )
+    _sync(tmp_path, include_topic=True)
+    conn = sqlite3.connect(str(tmp_path / "trends.db"))
+    assert conn.execute("SELECT topic FROM session_log").fetchone()[0] == "secret topic"
+    conn.close()
+    _sync(tmp_path, include_topic=False)
+    conn = sqlite3.connect(str(tmp_path / "trends.db"))
+    assert conn.execute("SELECT topic FROM session_log").fetchone()[0] is None
+    conn.close()
+
+
+def test_observe_read_does_no_hashing_on_loop(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import raven_token_optimizer.gate as g
+
+    f = tmp_path / "a.py"
+    f.write_text("x = 1\n" * 500, encoding="utf-8")
+    tracker = SessionOptimizationTracker(min_dedup_bytes=10, ledger_db_path=tmp_path / "l.db")
+    monkeypatch.setattr(g, "_file_fingerprint", lambda *_: (_ for _ in ()).throw(AssertionError("hashed")))
+    monkeypatch.setattr(g, "_build_structure_summary", lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("parsed")))
+    tracker.observe_tool_call("read_file", {"path": str(f)}, session_key="s", session_workdir=tmp_path)
+    monkeypatch.undo()
+    out = tracker.check_read_file({"path": str(f)}, session_key="s", session_workdir=tmp_path)
+    assert out is not None and "ReadCache" in out
+
+
+def test_flush_savings_retries_failures(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import raven_token_optimizer.gate as g
+
+    tracker = SessionOptimizationTracker(ledger_db_path=tmp_path / "l.db", trends_db_path=tmp_path / "t.db")
+    tracker._log_savings(session_key="s", event_type="read_cache_dedup", tokens_saved=5, detail="d")
+    real = g.record_savings_event
+    monkeypatch.setattr(g, "record_savings_event", lambda **_: False)
+    assert tracker.flush_savings() == 0
+    monkeypatch.setattr(g, "record_savings_event", real)
+    assert tracker.flush_savings() == 1
+
+
+def test_replay_creates_unique_index_on_legacy_schema(tmp_path: Path) -> None:
+    t = tmp_path / "legacy.db"
+    c = sqlite3.connect(str(t))
+    c.executescript(
+        "CREATE TABLE session_log (id INTEGER PRIMARY KEY, jsonl_path TEXT UNIQUE, date TEXT);"
+        "CREATE TABLE savings_events (id INTEGER PRIMARY KEY, timestamp TEXT, event_type TEXT,"
+        " tokens_saved INTEGER, cost_saved_usd REAL, session_id TEXT, session_uuid TEXT,"
+        " detail TEXT, model TEXT, unjoinable INTEGER, origin TEXT, backfill_key TEXT);"
+    )
+    c.commit()
+    c.close()
+    ledger = tmp_path / "l.db"
+    record_savings_event(backfill_key="k", event_type="e", tokens_saved=9, session_id="s", detail="d", ledger_db_path=ledger, trends_db_path=t)
+    for _ in range(2):
+        sync_raven_to_trends(telemetry_dir=tmp_path / "x", sessions_dir=tmp_path / "y", trends_db_path=t, ledger_db_path=ledger)
+    c = sqlite3.connect(str(t))
+    assert c.execute("SELECT COUNT(*) FROM savings_events").fetchone()[0] == 1
+    c.close()
+
+
+def test_two_day_session_splits_per_day(tmp_path: Path) -> None:
+    trends = tmp_path / "trends.db"
+    c = sqlite3.connect(str(trends))
+    c.executescript(
+        """
+        CREATE TABLE daily_stats (date TEXT PRIMARY KEY, session_count INTEGER, total_input INTEGER,
+            total_output INTEGER, total_duration REAL, avg_cache_hit REAL, avg_quality_score REAL, worst_grade TEXT);
+        CREATE TABLE model_daily (date TEXT, model TEXT, total_tokens INTEGER, PRIMARY KEY(date, model));
+        """
+    )
+    c.commit()
+    c.close()
+    _write_usage(tmp_path / "tel", "2026-12-01", _usage_row("tui:a", "2026-12-01T10:00:00Z", 100))
+    _write_usage(tmp_path / "tel", "2026-12-02", _usage_row("tui:a", "2026-12-02T10:00:00Z", 300))
+    _sync(tmp_path)
+    c = sqlite3.connect(str(trends))
+    rows = dict(c.execute("SELECT date, total_input FROM daily_stats").fetchall())
+    assert rows == {"2026-12-01": 100, "2026-12-02": 300}
+    models = dict(c.execute("SELECT date, total_tokens FROM model_daily").fetchall())
+    assert models == {"2026-12-01": 110, "2026-12-02": 310}
+    c.close()

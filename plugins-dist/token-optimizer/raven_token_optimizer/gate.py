@@ -98,6 +98,17 @@ def _path_key(path: Path) -> str:
     return s.lower() if os.name == "nt" else s
 
 
+def _stat_fingerprint(path: Path) -> tuple[int, int] | None:
+    """O(1) metadata only; safe on the event loop."""
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    if not (st.st_mode & 0o170000 == 0o100000):
+        return None
+    return (st.st_mtime_ns, st.st_size)
+
+
 def _file_fingerprint(path: Path) -> tuple[int, int, str] | None:
     try:
         st = path.stat()
@@ -206,7 +217,20 @@ def _is_readonly_mcp_tool(tool_name: str, read_only_hint: bool | None = None) ->
     if not _is_mcp_tool(tool_name):
         return False
     lower = tool_name.lower()
-    tokens = [tok for tok in re.split(r"[_\-\.]+", lower) if tok and tok != "mcp"]
+    if lower.startswith("mcp__"):
+        # mcp__<server>__<tool>: inspect only <tool>
+        leaf = lower.split("__", 2)[2] if lower.count("__") >= 2 else ""
+        tokens = [tok for tok in re.split(r"[_\-\.]+", leaf) if tok]
+    else:
+        # mcp_<server>_<tool>: server boundary is ambiguous, so only the final
+        # token (the verb-first/last convention) may grant read-only status.
+        parts = [tok for tok in re.split(r"[_\-\.]+", lower[4:]) if tok]
+        tokens = parts[-2:] if len(parts) > 2 else parts[1:]
+        if any(p in _MUTATING_MCP_VERBS for p in parts[1:]):
+            return False
+        if read_only_hint is True:
+            return True
+        return bool(tokens) and any(tok in _READONLY_MCP_VERBS for tok in tokens)
     if any(tok in _MUTATING_MCP_VERBS for tok in tokens):
         return False
     if read_only_hint is True:
@@ -360,10 +384,10 @@ class SessionOptimizationTracker:
         norm = _normalize_path(raw_path, wd)
         if norm is None:
             return None
-        fp = _file_fingerprint(norm)
+        fp = _stat_fingerprint(norm)
         if fp is None:
             return None
-        mtime_ns, size, sha16 = fp
+        mtime_ns, size = fp
         if size < self._min_dedup_bytes:
             return None
 
@@ -373,13 +397,22 @@ class SessionOptimizationTracker:
             entry = self._files.get(skey, {}).get(pkey)
             if entry is None:
                 return None
-            if entry.epoch != epoch or entry.sha16 != sha16 or entry.size != size:
+            if entry.epoch != epoch or entry.mtime_ns != mtime_ns or entry.size != size:
                 # File changed on disk or epoch rotated -> invalidate and allow full read
                 self._files.get(skey, {}).pop(pkey, None)
                 return None
             entry.read_count += 1
             outline = entry.outline
+            sha16 = entry.sha16
             read_count = entry.read_count
+
+        if not sha16:  # hashing happens here, off the event loop
+            full = _file_fingerprint(norm)
+            sha16 = full[2] if full else "unknown"
+            with self._lock:
+                cur = self._files.get(skey, {}).get(pkey)
+                if cur is not None:
+                    cur.sha16 = sha16
 
         if not outline:
             outline = _build_structure_summary(norm)
@@ -470,13 +503,14 @@ class SessionOptimizationTracker:
                 norm = _normalize_path(raw_path, wd)
                 if norm is None:
                     return
-                fp = _file_fingerprint(norm)
+                fp = _stat_fingerprint(norm)
                 if fp is None:
                     return
-                mtime_ns, size, sha16 = fp
+                mtime_ns, size = fp
                 if size < self._min_dedup_bytes:
                     return
-                outline = _build_structure_summary(norm)
+                sha16 = ""  # computed lazily off-loop in check_read_file
+                outline = ""
                 pkey = _path_key(norm)
                 with self._lock:
                     bucket = self._files.setdefault(skey, {})
@@ -551,16 +585,23 @@ class SessionOptimizationTracker:
         with self._lock:
             batch, self._pending_savings = self._pending_savings, []
         written = 0
+        failed: list[dict[str, Any]] = []
         for ev in batch:
             try:
-                record_savings_event(
+                ok = record_savings_event(
                     **ev,
                     ledger_db_path=self._ledger_db_path,
                     trends_db_path=self._trends_db_path,
                 )
-                written += 1
             except Exception:
-                continue
+                ok = False
+            if ok:
+                written += 1
+            else:
+                failed.append(ev)
+        if failed:
+            with self._lock:
+                self._pending_savings = failed + self._pending_savings
         return written
 
 

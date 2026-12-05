@@ -8,7 +8,7 @@ import os
 import sqlite3
 import uuid
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -446,7 +446,10 @@ def collect_raven_sessions(
         usage_files = sorted(tel_dir.glob("usage-*.jsonl"))
         only_keys: set[str] | None = None
         if days is not None and days > 0:
-            only_keys = _session_keys_in_files(usage_files[-int(days) :])
+            cutoff = (datetime.now(timezone.utc) - timedelta(days=int(days) - 1)).strftime("%Y-%m-%d")
+            only_keys = _session_keys_in_files(
+                [f for f in usage_files if f.stem.removeprefix("usage-") >= cutoff]
+            )
         for uf in usage_files:
             fallback_day = uf.stem.removeprefix("usage-")
             if len(fallback_day) != 10:
@@ -650,6 +653,10 @@ def _upsert_savings_event_trends(
         )
     if "origin" not in cols:
         conn.execute("ALTER TABLE savings_events ADD COLUMN origin TEXT")
+    conn.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_savings_events_backfill_key "
+        "ON savings_events (backfill_key) WHERE backfill_key IS NOT NULL"
+    )
     cur = conn.execute(
         """
         INSERT OR IGNORE INTO savings_events
@@ -783,9 +790,11 @@ def _upsert_session_row(conn: sqlite3.Connection, payload: dict[str, Any]) -> st
         return "skipped"
 
     row = conn.execute(
-        "SELECT id, api_calls, last_activity_day FROM session_log WHERE jsonl_path = ?"
-        if "last_activity_day" in existing_cols
-        else "SELECT id, api_calls, date FROM session_log WHERE jsonl_path = ?",
+        "SELECT id, api_calls, "
+        + ("last_activity_day" if "last_activity_day" in existing_cols else "date")
+        + ", "
+        + ("transcript_mtime" if "transcript_mtime" in existing_cols else "NULL")
+        + " FROM session_log WHERE jsonl_path = ?",
         (filtered["jsonl_path"],),
     ).fetchone()
     if row is not None:
@@ -795,6 +804,16 @@ def _upsert_session_row(conn: sqlite3.Connection, payload: dict[str, Any]) -> st
         new_calls = int(filtered.get("api_calls") or 0)
         new_day = str(filtered.get("last_activity_day") or filtered.get("date") or "")
         if new_calls < old_calls or new_day < old_day:
+            return "stale"
+        old_mt = row[3]
+        new_mt = filtered.get("transcript_mtime")
+        if (
+            new_calls == old_calls
+            and new_day == old_day
+            and isinstance(old_mt, (int, float))
+            and isinstance(new_mt, (int, float))
+            and new_mt < old_mt
+        ):
             return "stale"
     if row is None:
         cols = list(filtered.keys())
@@ -816,54 +835,85 @@ def _upsert_session_row(conn: sqlite3.Connection, payload: dict[str, Any]) -> st
 
 
 def _rebuild_daily_aggregates(conn: sqlite3.Connection, days: set[str]) -> None:
-    """Recompute daily_stats/model_daily/skill_daily/subagent_daily for ``days``.
+    """Recompute daily aggregate tables for ``days``, splitting multi-day sessions per day.
 
-    Mirrors alexgreensh ``_rebuild_aggregate_tables`` but scoped to the touched
-    dates and driven by ``session_log.date`` (same table the physical aggregates
-    were built from). No-op when the aggregate tables don't exist (minimal DB).
+    Per-day tokens come from ``daily_usage_json`` (the source of the
+    ``session_activity`` view); sessions without it count wholly on ``date``.
+    skill/subagent counts have no per-day breakdown and stay on ``date``.
     """
     tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     if not days or "daily_stats" not in tables:
         return
+
+    def _load(raw: Any) -> dict:
+        try:
+            v = json.loads(raw) if raw else {}
+        except ValueError:
+            return {}
+        return v if isinstance(v, dict) else {}
+
+    def _num(v: Any) -> int:
+        return int(v) if isinstance(v, (int, float)) else 0
+
     for d in sorted(days):
-        conn.execute("DELETE FROM daily_stats WHERE date = ?", (d,))
-        conn.execute(
-            """INSERT INTO daily_stats
-                   (date, session_count, total_input, total_output,
-                    total_duration, avg_cache_hit, avg_quality_score, worst_grade)
-               SELECT date, COUNT(*), COALESCE(SUM(input_tokens),0),
-                      COALESCE(SUM(output_tokens),0), COALESCE(SUM(duration_minutes),0),
-                      COALESCE(AVG(cache_hit_rate),0), COALESCE(AVG(quality_score),0),
-                      SUBSTR('FDCBAS', MIN(NULLIF(INSTR('FDCBAS', quality_grade),0)),1)
-               FROM session_log WHERE date = ? GROUP BY date""",
-            (d,),
-        )
-        for table in ("model_daily", "skill_daily", "subagent_daily"):
+        for table in ("daily_stats", "model_daily", "skill_daily", "subagent_daily"):
             if table in tables:
                 conn.execute(f"DELETE FROM {table} WHERE date = ?", (d,))
+        rows = conn.execute(
+            """SELECT date, input_tokens, output_tokens, duration_minutes, cache_hit_rate,
+                      quality_score, quality_grade, model_usage_json, skills_json,
+                      subagents_json, daily_usage_json
+               FROM session_log
+               WHERE date = ? OR daily_usage_json LIKE ?""",
+            (d, f'%"{d}"%'),
+        ).fetchall()
+        n = tin = tout = 0
+        dur = chit = qual = 0.0
+        grades: list[str] = []
         model: dict[str, int] = {}
-        skill: dict[str, tuple[int, int]] = {}
+        skill: dict[str, list[int]] = {}
         agent: dict[str, int] = {}
-        for mj, sj, aj in conn.execute(
-            "SELECT model_usage_json, skills_json, subagents_json FROM session_log WHERE date = ?",
-            (d,),
-        ):
-            for raw, sink in ((mj, "m"), (sj, "s"), (aj, "a")):
-                try:
-                    data = json.loads(raw) if raw else {}
-                except ValueError:
-                    continue
-                if not isinstance(data, dict):
-                    continue
-                for k, v in data.items():
-                    n = int(v) if isinstance(v, (int, float)) else 0
-                    if sink == "m":
-                        model[k] = model.get(k, 0) + n
-                    elif sink == "s":
-                        c, i = skill.get(k, (0, 0))
-                        skill[k] = (c + 1, i + n)
-                    else:
-                        agent[k] = agent.get(k, 0) + n
+        for date, i_tok, o_tok, dm, ch, qs, qg, mj, sj, aj, dj in rows:
+            per_day = _load(dj).get(d)
+            if isinstance(per_day, dict) and per_day:
+                di = do = 0
+                for m, b in per_day.items():
+                    if not isinstance(b, dict):
+                        continue
+                    di += _num(b.get("fresh_input")) + _num(b.get("cache_read")) + _num(b.get("cache_create"))
+                    do += _num(b.get("output"))
+                    model[m] = model.get(m, 0) + _num(b.get("fresh_input")) + _num(b.get("cache_create")) + _num(b.get("output"))
+            elif date == d:
+                di, do = _num(i_tok), _num(o_tok)
+                for m, v in _load(mj).items():
+                    model[m] = model.get(m, 0) + _num(v)
+            else:
+                continue
+            n += 1
+            tin += di
+            tout += do
+            chit += float(ch or 0)
+            qual += float(qs or 0)
+            if qg and qg in "FDCBAS":
+                grades.append(qg)
+            if date == d:
+                dur += float(dm or 0)
+                for k, v in _load(sj).items():
+                    s = skill.setdefault(k, [0, 0])
+                    s[0] += 1
+                    s[1] += _num(v)
+                for k, v in _load(aj).items():
+                    agent[k] = agent.get(k, 0) + _num(v)
+        if n == 0:
+            continue
+        worst = min(grades, key=lambda g: "FDCBAS".index(g)) if grades else None
+        conn.execute(
+            """INSERT INTO daily_stats
+                   (date, session_count, total_input, total_output, total_duration,
+                    avg_cache_hit, avg_quality_score, worst_grade)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+            (d, n, tin, tout, dur, chit / n, qual / n, worst),
+        )
         if "model_daily" in tables:
             conn.executemany(
                 "INSERT INTO model_daily (date, model, total_tokens) VALUES (?, ?, ?)",
@@ -915,6 +965,8 @@ def sync_raven_to_trends(
     lconn = _open_sqlite(ledger_path)
     try:
         lconn.executescript(_LEDGER_SCHEMA)
+        lconn.isolation_level = None
+        lconn.execute("BEGIN IMMEDIATE")
         existing_fp = {
             r[0]: r[1]
             for r in lconn.execute("SELECT session_key, fingerprint FROM synced_sessions").fetchall()
@@ -925,6 +977,9 @@ def sync_raven_to_trends(
         if can_write_trends:
             tconn = _open_sqlite(trends_path)
             _ensure_trends_tables(tconn)
+            tconn.commit()
+            tconn.isolation_level = None
+            tconn.execute("BEGIN IMMEDIATE")
 
         try:
             now_iso = datetime.now(timezone.utc).replace(tzinfo=None).isoformat()
@@ -942,6 +997,8 @@ def sync_raven_to_trends(
                         "api_calls": payload["api_calls"],
                         "message_count": payload["message_count"],
                         "cost_usd": payload["cost_usd"],
+                        "topic": payload["topic"],
+                        "include_topic": bool(include_topic),
                     },
                     sort_keys=True,
                 )
@@ -959,6 +1016,8 @@ def sync_raven_to_trends(
 
                 if tconn is not None:
                     action = _upsert_session_row(tconn, payload)
+                    if action == "stale":
+                        continue  # newer data already stored; keep ledger untouched too
                     if action != "stale":
                         touched_days.update(
                             json.loads(payload["daily_usage_json"] or "{}").keys()
@@ -986,6 +1045,7 @@ def sync_raven_to_trends(
                         cost_usd=excluded.cost_usd,
                         fingerprint=excluded.fingerprint,
                         updated_at=excluded.updated_at
+                    WHERE excluded.api_calls >= synced_sessions.api_calls
                     """,
                     (
                         skey,
@@ -1034,10 +1094,14 @@ def sync_raven_to_trends(
                         "UPDATE pending_savings_events SET synced_to_trends = 1 WHERE id = ?",
                         [(i,) for i in synced_ids],
                     )
-                tconn.commit()
                 _rebuild_daily_aggregates(tconn, touched_days)
-                tconn.commit()
-            lconn.commit()
+                tconn.execute("COMMIT")
+            lconn.execute("COMMIT")
+        except BaseException:
+            for c in (tconn, lconn):
+                if c is not None and c.in_transaction:
+                    c.execute("ROLLBACK")
+            raise
         finally:
             if tconn is not None:
                 tconn.close()
