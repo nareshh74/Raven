@@ -15,6 +15,7 @@ members = [
     "everos-memory",
     "ppt-engine",
     "raven",
+    "raven-token-optimizer",
 ]
 constraints = [
     { name = "aiohttp", specifier = ">=3.13.4" },
@@ -4466,6 +4467,7 @@ dev = [
     { name = "ppt-engine" },
     { name = "pytest" },
     { name = "pytest-asyncio" },
+    { name = "raven-token-optimizer" },
     { name = "ruff" },
 ]
 eval = [
@@ -4584,6 +4586,7 @@ requires-dist = [
     { name = "raven", extras = ["channel-wecom"], marker = "extra == 'channels'" },
     { name = "raven", extras = ["channel-weixin"], marker = "extra == 'channels'" },
     { name = "raven", extras = ["channel-whatsapp"], marker = "extra == 'channels'" },
+    { name = "raven-token-optimizer", marker = "extra == 'dev'", editable = "plugins-dist/token-optimizer" },
     { name = "readability-lxml", marker = "extra == 'tools'", specifier = ">=0.8.4,<1.0.0" },
     { name = "rich", specifier = ">=14.0.0,<15.0.0" },
     { name = "ripgrep-bin", specifier = ">=15.2.0,<16.0.0" },
@@ -4635,6 +4638,17 @@ docs = [
     { name = "mkdocs-material", specifier = ">=9.5" },
     { name = "mkdocs-static-i18n", specifier = ">=1.0" },
 ]
+
+[[package]]
+name = "raven-token-optimizer"
+version = "0.2.0"
+source = { editable = "plugins-dist/token-optimizer" }
+dependencies = [
+    { name = "raven" },
+]
+
+[package.metadata]
+requires-dist = [{ name = "raven", editable = "." }]
 
 [[package]]
 name = "readability-lxml"

@@ -89,6 +89,7 @@ jobs:
           # Raven-Design and Raven-PPT disabled when they are not installed.
           uv build --wheel plugins-dist/design-engine -o dist
           uv build --wheel plugins-dist/ppt-engine -o dist
+          uv build --wheel plugins-dist/token-optimizer -o dist
 
       # 4) Sanity gate: the wheel MUST contain the bundle and MUST NOT carry
       #    node_modules or ui-tui sources (keeps the wheel lean and the smoke honest).

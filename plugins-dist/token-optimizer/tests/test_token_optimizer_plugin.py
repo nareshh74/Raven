@@ -820,7 +820,9 @@ def _sync(tmp_path: Path, **kw: object) -> dict:
 def test_mcp_native_naming_allowlist() -> None:
     from raven_token_optimizer.gate import _is_readonly_mcp_tool as ro
 
-    assert ro("mcp_repowise_search_code")
+    srv = frozenset({"repowise"})
+    assert ro("mcp_repowise_search_code", servers=srv)
+    assert not ro("mcp_repowise_search_code")  # unknown server: ambiguous
     assert ro("mcp__repowise__get_symbol")
     assert not ro("mcp_wiki_create_note")
     assert not ro("mcp_wiki_frobnicate")  # unknown verb never suppressed
@@ -832,6 +834,7 @@ def test_mcp_native_naming_allowlist() -> None:
 @pytest.mark.asyncio
 async def test_native_mcp_names_guarded_unknown_not(tmp_path: Path) -> None:
     tracker = SessionOptimizationTracker(ledger_db_path=tmp_path / "l.db", trends_db_path=tmp_path / "t.db")
+    tracker.set_mcp_servers(["repowise"])
     registry = ToolRegistry(tool_gates=[TokenOptimizerToolGate(tracker)])
     ro = _FakeMcpTool("mcp_repowise_search_code")
     unk = _FakeMcpTool("mcp_repowise_frobnicate")
@@ -956,8 +959,12 @@ def test_mcp_server_name_never_grants_read_only() -> None:
     assert not ro("mcp_search_frobnicate")
     assert not ro("mcp__search__frobnicate")
     assert ro("mcp__search__get_item")
-    assert ro("mcp_repowise_search_code")
+    assert ro("mcp_repowise_search_code", servers=frozenset({"repowise"}))
     assert not ro("mcp_search_delete_item")
+    assert not ro("mcp_my_search_frobnicate")
+    assert not ro("mcp_my_search_frobnicate", servers=frozenset({"my_search"}))
+    assert ro("mcp_demo_get_item", servers=frozenset({"demo"}))
+    assert ro("mcp_demo_get")  # exact mcp_<server>_<read verb>
 
 
 def test_days_is_calendar_window(tmp_path: Path) -> None:
@@ -1072,4 +1079,115 @@ def test_two_day_session_splits_per_day(tmp_path: Path) -> None:
     assert rows == {"2026-12-01": 100, "2026-12-02": 300}
     models = dict(c.execute("SELECT date, total_tokens FROM model_daily").fetchall())
     assert models == {"2026-12-01": 110, "2026-12-02": 310}
+    c.close()
+
+
+# ---------------------------------------------------------------------------
+# Third review round
+# ---------------------------------------------------------------------------
+
+
+def test_local_date_days_cutoff(tmp_path: Path) -> None:
+    from datetime import datetime, timedelta
+
+    today = datetime.now().astimezone().date()
+    day = (today - timedelta(days=1)).isoformat()
+    _write_usage(tmp_path / "tel", day, _usage_row("tui:y", f"{day}T10:00:00Z"))
+    assert _sync(tmp_path, days=1)["sessions_scanned"] == 0
+    assert _sync(tmp_path, trends=tmp_path / "t2.db", days=2)["sessions_scanned"] == 1
+
+
+def test_ledger_itself_rejects_stale_snapshot_with_fresh_trends_db(tmp_path: Path) -> None:
+    tel = tmp_path / "tel"
+    _write_usage(tel, "2026-12-02", _usage_row("tui:a", "2026-12-02T10:00:00Z"), _usage_row("tui:a", "2026-12-02T11:00:00Z"))
+    _sync(tmp_path)
+    _write_usage(tel, "2026-12-02", _usage_row("tui:a", "2026-12-02T10:00:00Z"))
+    _sync(tmp_path, trends=tmp_path / "rebuilt.db")  # trends.db missing/rebuilt
+    lc = sqlite3.connect(str(tmp_path / "ledger.sqlite3"))
+    assert lc.execute("SELECT api_calls FROM synced_sessions").fetchone()[0] == 2
+    lc.close()
+
+
+def test_topic_cleared_for_all_raven_rows_regardless_of_days(tmp_path: Path) -> None:
+    _write_usage(tmp_path / "tel", "2026-01-02", _usage_row("tui:old", "2026-01-02T10:00:00Z"))
+    sdir = tmp_path / "sess" / "tui"
+    sdir.mkdir(parents=True)
+    (sdir / "old.jsonl").write_text(
+        json.dumps({"_type": "metadata", "key": "tui:old", "metadata": {}}) + "\n"
+        + json.dumps({"role": "user", "content": "leaky"}) + "\n",
+        encoding="utf-8",
+    )
+    _sync(tmp_path, include_topic=True)
+    _sync(tmp_path, days=1)  # old session is outside the window
+    conn = sqlite3.connect(str(tmp_path / "trends.db"))
+    assert conn.execute("SELECT topic FROM session_log").fetchone()[0] is None
+    conn.close()
+
+
+def test_duplicate_backfill_keys_deduped_before_unique_index(tmp_path: Path) -> None:
+    t = tmp_path / "dirty.db"
+    c = sqlite3.connect(str(t))
+    c.executescript(
+        "CREATE TABLE session_log (id INTEGER PRIMARY KEY, jsonl_path TEXT UNIQUE, date TEXT);"
+        "CREATE TABLE savings_events (id INTEGER PRIMARY KEY, timestamp TEXT, event_type TEXT,"
+        " tokens_saved INTEGER, cost_saved_usd REAL, session_id TEXT, session_uuid TEXT,"
+        " detail TEXT, model TEXT, unjoinable INTEGER, origin TEXT, backfill_key TEXT);"
+        "INSERT INTO savings_events (timestamp,event_type,backfill_key) VALUES ('t','e','dup'),('t','e','dup'),('t','e',NULL),('t','e',NULL);"
+    )
+    c.commit()
+    c.close()
+    ledger = tmp_path / "l.db"
+    record_savings_event(backfill_key="n", event_type="e", tokens_saved=3, session_id="s", detail="d", ledger_db_path=ledger, trends_db_path=t)
+    c = sqlite3.connect(str(t))
+    assert c.execute("SELECT COUNT(*) FROM savings_events WHERE backfill_key='dup'").fetchone()[0] == 1
+    assert c.execute("SELECT COUNT(*) FROM savings_events WHERE backfill_key IS NULL").fetchone()[0] == 2
+    c.close()
+
+
+def test_aggregates_keep_non_raven_rows_accurate(tmp_path: Path) -> None:
+    trends = tmp_path / "trends.db"
+    c = sqlite3.connect(str(trends))
+    c.executescript(
+        """
+        CREATE TABLE daily_stats (date TEXT PRIMARY KEY, session_count INTEGER, total_input INTEGER,
+            total_output INTEGER, total_duration REAL, avg_cache_hit REAL, avg_quality_score REAL, worst_grade TEXT);
+        CREATE TABLE model_daily (date TEXT, model TEXT, total_tokens INTEGER, PRIMARY KEY(date, model));
+        CREATE TABLE skill_daily (date TEXT, skill TEXT, session_count INTEGER, invocations INTEGER, PRIMARY KEY(date, skill));
+        CREATE TABLE subagent_daily (date TEXT, agent_type TEXT, spawn_count INTEGER, PRIMARY KEY(date, agent_type));
+        """
+    )
+    c.commit()
+    c.close()
+    _write_usage(tmp_path / "tel", "2026-12-02", _usage_row("tui:a", "2026-12-02T10:00:00Z", 100))
+    _sync(tmp_path)  # creates the full session_log schema
+    c = sqlite3.connect(str(trends))
+    cols = {r[1] for r in c.execute("PRAGMA table_info(session_log)")}
+    assert {"parent_daily_usage_json", "daily_metrics_json"} <= cols
+    usage = {
+        "2026-12-02": {"claude-x": {"fresh_input": 40, "cache_read": 60, "cache_create": 0, "output": 7}},
+        "2026-12-03": {"claude-x": {"fresh_input": 10, "cache_read": 0, "cache_create": 0, "output": 3}},
+    }
+    metrics = {"2026-12-03": {"skills": {"sk": 2}, "subagents": {"ag": 1}}}
+    c.execute(
+        "INSERT INTO session_log (jsonl_path, date, input_tokens, output_tokens, cache_hit_rate, duration_minutes,"
+        " quality_score, quality_grade, skills_json, subagents_json, model_usage_json, platform,"
+        " parent_daily_usage_json, daily_metrics_json)"
+        " VALUES ('claude:1','2026-12-02',100,10,0.6,5,80,'B','{\"sk\":1}','{}','{}','claude',?,?)",
+        (json.dumps(usage), json.dumps(metrics)),
+    )
+    c.commit()
+    c.close()
+    _write_usage(tmp_path / "tel", "2026-12-02", _usage_row("tui:a", "2026-12-02T10:00:00Z", 100), _usage_row("tui:a", "2026-12-02T11:00:00Z", 100))
+    _sync(tmp_path)  # touches 2026-12-02 -> rebuild
+    c = sqlite3.connect(str(trends))
+    assert c.execute("SELECT session_count, total_input, total_output FROM daily_stats WHERE date='2026-12-02'").fetchone() == (2, 300, 27)
+    assert c.execute("SELECT total_tokens FROM model_daily WHERE date='2026-12-02' AND model='claude-x'").fetchone()[0] == 47
+    assert c.execute("SELECT invocations FROM skill_daily WHERE date='2026-12-02' AND skill='sk'").fetchone()[0] == 1
+    c.close()
+    _write_usage(tmp_path / "tel", "2026-12-03", _usage_row("tui:b", "2026-12-03T10:00:00Z", 5))
+    _sync(tmp_path)  # touches 2026-12-03: the claude row's per-day metrics must survive
+    c = sqlite3.connect(str(trends))
+    assert c.execute("SELECT session_count, total_input FROM daily_stats WHERE date='2026-12-03'").fetchone() == (2, 15)
+    assert c.execute("SELECT invocations FROM skill_daily WHERE date='2026-12-03' AND skill='sk'").fetchone()[0] == 2
+    assert c.execute("SELECT spawn_count FROM subagent_daily WHERE date='2026-12-03' AND agent_type='ag'").fetchone()[0] == 1
     c.close()

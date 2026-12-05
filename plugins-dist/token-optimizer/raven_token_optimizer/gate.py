@@ -208,34 +208,52 @@ def _is_mcp_tool(tool_name: str) -> bool:
     return tool_name.startswith("mcp_")
 
 
-def _is_readonly_mcp_tool(tool_name: str, read_only_hint: bool | None = None) -> bool:
-    """True only with positive evidence: readOnlyHint, or a read verb and no mutating verb.
+def _split_mcp_name(tool_name: str, servers: frozenset[str]) -> tuple[str | None, list[str]]:
+    """Split a registered MCP name into (server, tool tokens).
 
-    Raven registers MCP tools as ``mcp_<server>_<tool>``; ``mcp__`` is a subset. Unknown
-    verbs are never treated as read-only.
+    ``mcp__<server>__<tool>`` splits on ``__``. ``mcp_<server>_<tool>`` only splits
+    when the server is positively known; otherwise server is None and tokens are
+    every token after ``mcp_`` (ambiguous).
+    """
+    lower = tool_name.lower()
+    tok = lambda s: [t for t in re.split(r"[_\-\.]+", s) if t]  # noqa: E731
+    if lower.startswith("mcp__"):
+        parts = lower[5:].split("__", 1)
+        if len(parts) == 2:
+            return parts[0], tok(parts[1])
+        return None, tok(lower[5:])
+    rest = lower[4:]
+    for srv in sorted((s.lower() for s in servers), key=len, reverse=True):
+        clean = re.sub(r"[^a-z0-9_-]", "_", srv)
+        if rest.startswith(clean + "_") and len(rest) > len(clean) + 1:
+            return srv, tok(rest[len(clean) + 1 :])
+    return None, tok(rest)
+
+
+def _is_readonly_mcp_tool(
+    tool_name: str,
+    read_only_hint: bool | None = None,
+    servers: frozenset[str] = frozenset(),
+) -> bool:
+    """True only with positive evidence; unknown/ambiguous names pass through.
+
+    Known server (or ``__`` form): the tool tokens need a read verb and no mutating
+    verb. Unknown server on ``mcp_<a>_<b>``: server/tool boundary is ambiguous, so
+    only a two-token ``mcp_<server>_<verb>`` with a read verb qualifies.
     """
     if not _is_mcp_tool(tool_name):
         return False
-    lower = tool_name.lower()
-    if lower.startswith("mcp__"):
-        # mcp__<server>__<tool>: inspect only <tool>
-        leaf = lower.split("__", 2)[2] if lower.count("__") >= 2 else ""
-        tokens = [tok for tok in re.split(r"[_\-\.]+", leaf) if tok]
-    else:
-        # mcp_<server>_<tool>: server boundary is ambiguous, so only the final
-        # token (the verb-first/last convention) may grant read-only status.
-        parts = [tok for tok in re.split(r"[_\-\.]+", lower[4:]) if tok]
-        tokens = parts[-2:] if len(parts) > 2 else parts[1:]
-        if any(p in _MUTATING_MCP_VERBS for p in parts[1:]):
+    server, tokens = _split_mcp_name(tool_name, servers)
+    if server is None:
+        if len(tokens) != 2:
             return False
-        if read_only_hint is True:
-            return True
-        return bool(tokens) and any(tok in _READONLY_MCP_VERBS for tok in tokens)
-    if any(tok in _MUTATING_MCP_VERBS for tok in tokens):
+        tokens = tokens[1:]
+    if any(t in _MUTATING_MCP_VERBS for t in tokens):
         return False
     if read_only_hint is True:
         return True
-    return any(tok in _READONLY_MCP_VERBS for tok in tokens)
+    return any(t in _READONLY_MCP_VERBS for t in tokens)
+
 
 def _canonical_mcp_key(tool_name: str, params: Mapping[str, Any]) -> str:
     try:
@@ -290,9 +308,14 @@ class SessionOptimizationTracker:
         self._enable_read_dedup = bool(enable_read_dedup)
         self._enable_mcp_refetch_guard = bool(enable_mcp_refetch_guard)
         self._savings_seq = 0
+        self._mcp_servers: frozenset[str] = frozenset()
         self._pending_savings: list[dict[str, Any]] = []
         self.total_tokens_saved = 0
         self.total_dedup_hits = 0
+
+    def set_mcp_servers(self, servers: Any) -> None:
+        """Known configured MCP server names (authoritative server/tool split)."""
+        self._mcp_servers = frozenset(str(s) for s in (servers or ()) if str(s).strip())
 
     def resolve_session_key(self, session_key: str | None = None) -> str:
         if isinstance(session_key, str) and session_key.strip():
@@ -446,7 +469,7 @@ class SessionOptimizationTracker:
         session_key: str | None = None,
     ) -> str | None:
         """Guard against identical repeated read-only MCP calls within the same epoch."""
-        if not self._enable_mcp_refetch_guard or not _is_readonly_mcp_tool(tool_name):
+        if not self._enable_mcp_refetch_guard or not _is_readonly_mcp_tool(tool_name, servers=self._mcp_servers):
             return None
         skey = self.resolve_session_key(session_key)
         mkey = _canonical_mcp_key(tool_name, params)
@@ -539,7 +562,7 @@ class SessionOptimizationTracker:
                 self.bump_epoch(skey, clear_files=True)
                 return
 
-            if _is_readonly_mcp_tool(tool_name):
+            if _is_readonly_mcp_tool(tool_name, servers=self._mcp_servers):
                 mkey = _canonical_mcp_key(tool_name, params)
                 with self._lock:
                     bucket = self._mcp_calls.setdefault(skey, {})

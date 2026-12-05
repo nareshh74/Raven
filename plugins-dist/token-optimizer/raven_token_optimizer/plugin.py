@@ -504,7 +504,7 @@ def _tracker_from_ctx(ctx: Any) -> SessionOptimizationTracker:
     trends_db = cfg.get("trends_db_path")
     ledger_db = cfg.get("ledger_db_path")
     min_bytes = int(cfg.get("read_dedup_min_bytes", 1024))
-    return get_shared_tracker(
+    tracker = get_shared_tracker(
         scope_key=scope,
         min_dedup_bytes=min_bytes,
         trends_db_path=Path(trends_db).expanduser() if trends_db else None,
@@ -512,6 +512,8 @@ def _tracker_from_ctx(ctx: Any) -> SessionOptimizationTracker:
         enable_read_dedup=bool(cfg.get("read_dedup_enabled", True)),
         enable_mcp_refetch_guard=bool(cfg.get("mcp_refetch_guard_enabled", True)),
     )
+    tracker.set_mcp_servers(cfg.get("mcp_servers"))
+    return tracker
 
 
 def make_tool(ctx: Any) -> Tool | None:
