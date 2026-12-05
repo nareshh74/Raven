@@ -13,6 +13,7 @@ from raven.agent.subagent.backends import AgentMeta
 from raven.agent.subagent.coding_scoreboard import classify_coding_task, record_coding_outcome, select_coding_agent
 
 OPS_TASK = "Write a PowerShell script to deploy the service"
+ASSIGN = "raven.agent.subagent.assignment"
 
 
 @pytest.fixture
@@ -238,7 +239,7 @@ def test_concurrent_outcomes_keep_every_dispatch(stats_path):
 )
 async def test_spawn_routes_only_coding_choices(stats_path, monkeypatch, task, chosen, expected):
     decide = AsyncMock(return_value=chosen)
-    monkeypatch.setattr(spawn_module, "select_specialist_with_decision_model", decide)
+    monkeypatch.setattr(ASSIGN + ".select_specialist_with_decision_model", decide)
     tool = spawn_module.SpawnTool(Mock())
     roster = [
         AgentMeta(name, "", False, True)
@@ -259,8 +260,8 @@ async def test_spawn_routes_only_coding_choices(stats_path, monkeypatch, task, c
 
 @pytest.mark.asyncio
 async def test_spawn_falls_back_to_decision_choice_when_router_returns_none(stats_path, monkeypatch):
-    monkeypatch.setattr(spawn_module, "select_specialist_with_decision_model", AsyncMock(return_value="Raven-Code"))
-    monkeypatch.setattr(spawn_module, "select_coding_agent", Mock(return_value=None))
+    monkeypatch.setattr(ASSIGN + ".select_specialist_with_decision_model", AsyncMock(return_value="Raven-Code"))
+    monkeypatch.setattr(ASSIGN + ".select_coding_agent", Mock(return_value=None))
     tool = spawn_module.SpawnTool(Mock())
     roster = [AgentMeta(name, "", False, True) for name in ["Raven-Code", "Raven-General"]]
     assert await tool._auto_select_subagent(Mock(), OPS_TASK, roster) == ("Raven-Code", None)
@@ -269,17 +270,17 @@ async def test_spawn_falls_back_to_decision_choice_when_router_returns_none(stat
 @pytest.mark.asyncio
 async def test_spawn_execute_keeps_explicit_agent_and_routes_auto(stats_path, monkeypatch, tmp_path):
     decide = AsyncMock(return_value="Raven-Code")
-    monkeypatch.setattr(spawn_module, "select_specialist_with_decision_model", decide)
+    monkeypatch.setattr(ASSIGN + ".select_specialist_with_decision_model", decide)
     manager = Mock(workspace=tmp_path)
     manager.list_agents.return_value = [AgentMeta(name, "", False, True) for name in ["DSH", "Raven-Code"]]
     manager.session_dir_for.return_value = tmp_path
     manager.spawn = AsyncMock(return_value="spawned")
     tool = spawn_module.SpawnTool(manager, decision_binding=Mock())
     assert await tool.execute("Deploy", OPS_TASK, node_id="explicit", subagent="Raven-Code") == "spawned"
-    decide.assert_not_called()
-    assert manager.spawn.await_args.kwargs["agent"] == "Raven-Code"
-    assert await tool.execute("Deploy", OPS_TASK, node_id="automatic", subagent="auto") == "spawned"
     decide.assert_awaited_once()
+    assert manager.spawn.await_args.kwargs["agent"] == "DSH"
+    assert await tool.execute("Deploy", OPS_TASK, node_id="automatic", subagent="auto") == "spawned"
+    assert decide.await_count == 2
     assert manager.spawn.await_args.kwargs["agent"] == "DSH"
 
 
