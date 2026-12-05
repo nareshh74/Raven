@@ -44,7 +44,7 @@ from typing import TYPE_CHECKING, Any, Protocol
 from loguru import logger
 
 from raven.agent import workdir
-from raven.agent.subagent.assignment import assign_specialist
+from raven.agent.subagent.assignment import assign_specialist, record_pinned
 from raven.agent.subagent.backends.base import IN_SUBAGENT_RUN, filter_run_kwargs, optional_keyword
 from raven.agent.subagent.dag_adjudication import (
     ABANDON,
@@ -1583,6 +1583,7 @@ class SubAgentDagTool(Tool):
             pinned = self._pinned_node_agent(conversation, raw.get("instance"))
             node_id = str(raw.get("id") or "")
             if pinned is not None:
+                record_pinned(kind="dag_node", call_id=node_id, agent=pinned, requested=requested)
                 resolved[idx] = {**raw, "subagent": pinned}
                 continue
             summary = str(raw.get("node_summary") or raw.get("nodeSummary") or "").strip()

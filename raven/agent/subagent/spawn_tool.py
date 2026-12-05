@@ -10,7 +10,7 @@ from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
 from raven.agent import workdir
-from raven.agent.subagent.assignment import assign_specialist
+from raven.agent.subagent.assignment import assign_specialist, record_pinned
 from raven.agent.subagent.builtin_agents import GENERIC_AGENT
 from raven.agent.subagent.dag_graph import check_node_refs
 from raven.agent.subagent.dag_store import (
@@ -397,11 +397,12 @@ class SpawnTool(Tool):
             return None, None
         from raven.agent.subagent.backends import format_agent_listing
 
+        named = requested
         if requested not in enabled_names:
             requested = None
         final = await assign_specialist(
             binding, kind="spawn", call_id=call_id, requested=requested, task_text=task_text,
-            roster_text=format_agent_listing(agents), names=enabled_names,
+            roster_text=format_agent_listing(agents), names=enabled_names, named=named,
         )
         if final is not None:
             return final, None
@@ -570,6 +571,7 @@ class SpawnTool(Tool):
         if binding is not None:
             pinned = self._pinned_instance_agent(org.session_key, instance)
             if pinned is not None:
+                record_pinned(kind="spawn", call_id=call_id, agent=pinned, requested=subagent)
                 subagent = pinned
             else:
                 task_text = f"{task_summary}\n\n{template}" if task_summary else template
