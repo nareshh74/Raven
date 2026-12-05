@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import ast
 import hashlib
 import json
@@ -186,17 +187,31 @@ def _build_structure_summary(path: Path, max_chars: int = _DEFAULT_MAX_OUTLINE_C
     return summary
 
 
-def _is_readonly_mcp_tool(tool_name: str) -> bool:
-    if not tool_name.startswith("mcp__"):
+_READONLY_MCP_VERBS = frozenset({
+    "read", "get", "list", "search", "find", "fetch", "query", "inspect", "status",
+    "health", "view", "show", "cat", "describe", "count", "check",
+})
+
+
+def _is_mcp_tool(tool_name: str) -> bool:
+    return tool_name.startswith("mcp_")
+
+
+def _is_readonly_mcp_tool(tool_name: str, read_only_hint: bool | None = None) -> bool:
+    """True only with positive evidence: readOnlyHint, or a read verb and no mutating verb.
+
+    Raven registers MCP tools as ``mcp_<server>_<tool>``; ``mcp__`` is a subset. Unknown
+    verbs are never treated as read-only.
+    """
+    if not _is_mcp_tool(tool_name):
         return False
     lower = tool_name.lower()
-    # Extract leaf action name after last "__"
-    leaf = lower.rsplit("__", 1)[-1]
-    tokens = [tok for tok in re.split(r"[_\-\.]+", leaf) if tok]
+    tokens = [tok for tok in re.split(r"[_\-\.]+", lower) if tok and tok != "mcp"]
     if any(tok in _MUTATING_MCP_VERBS for tok in tokens):
         return False
-    return True
-
+    if read_only_hint is True:
+        return True
+    return any(tok in _READONLY_MCP_VERBS for tok in tokens)
 
 def _canonical_mcp_key(tool_name: str, params: Mapping[str, Any]) -> str:
     try:
@@ -251,6 +266,7 @@ class SessionOptimizationTracker:
         self._enable_read_dedup = bool(enable_read_dedup)
         self._enable_mcp_refetch_guard = bool(enable_mcp_refetch_guard)
         self._savings_seq = 0
+        self._pending_savings: list[dict[str, Any]] = []
         self.total_tokens_saved = 0
         self.total_dedup_hits = 0
 
@@ -519,18 +535,33 @@ class SessionOptimizationTracker:
             self.total_dedup_hits += 1
         key_raw = f"{session_key}:{event_type}:{seq}:{int(time.time() * 1000)}"
         bkey = f"raven:{hashlib.sha256(key_raw.encode('utf-8')).hexdigest()[:20]}"
-        try:
-            record_savings_event(
-                backfill_key=bkey,
-                event_type=event_type,
-                tokens_saved=int(tokens_saved),
-                session_id=session_key,
-                detail=detail,
-                ledger_db_path=self._ledger_db_path,
-                trends_db_path=self._trends_db_path,
+        with self._lock:
+            self._pending_savings.append(
+                dict(
+                    backfill_key=bkey,
+                    event_type=event_type,
+                    tokens_saved=int(tokens_saved),
+                    session_id=session_key,
+                    detail=detail,
+                )
             )
-        except Exception:
-            return
+
+    def flush_savings(self) -> int:
+        """Write queued savings events (blocking SQLite). Call off the event loop."""
+        with self._lock:
+            batch, self._pending_savings = self._pending_savings, []
+        written = 0
+        for ev in batch:
+            try:
+                record_savings_event(
+                    **ev,
+                    ledger_db_path=self._ledger_db_path,
+                    trends_db_path=self._trends_db_path,
+                )
+                written += 1
+            except Exception:
+                continue
+        return written
 
 
 class TokenOptimizerToolGate:
@@ -550,8 +581,10 @@ class TokenOptimizerToolGate:
     ) -> str | None:
         try:
             if name == "read_file":
-                return self.tracker.check_read_file(params, session_workdir=session_workdir)
-            if name.startswith("mcp__"):
+                return await asyncio.to_thread(
+                    self.tracker.check_read_file, params, session_workdir=session_workdir
+                )
+            if _is_mcp_tool(name):
                 return self.tracker.check_mcp_call(name, params)
             return None
         except Exception:

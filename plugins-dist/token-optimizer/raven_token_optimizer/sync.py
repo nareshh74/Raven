@@ -337,7 +337,9 @@ class _SessionRollup:
         dt[name] = dt.get(name, 0) + 1
 
 
-def _scan_session_metadata(sessions_dir: Path) -> dict[str, dict[str, Any]]:
+def _scan_session_metadata(
+    sessions_dir: Path, *, include_topic: bool = False
+) -> dict[str, dict[str, Any]]:
     """Collect lightweight metadata (message count, mtime, project, topic) from Raven session JSONLs."""
     meta: dict[str, dict[str, Any]] = {}
     if not sessions_dir.is_dir():
@@ -374,13 +376,17 @@ def _scan_session_metadata(sessions_dir: Path) -> dict[str, dict[str, Any]]:
                             key = obj["key"].strip()
                         md = obj.get("metadata")
                         if isinstance(md, dict):
-                            if isinstance(md.get("title"), str) and md["title"].strip():
+                            if (
+                                include_topic
+                                and isinstance(md.get("title"), str)
+                                and md["title"].strip()
+                            ):
                                 topic = md["title"].strip()[:160]
                             if isinstance(md.get("workdir"), str) and md["workdir"].strip():
                                 project = Path(md["workdir"]).name or project
                     elif obj.get("role") in ("user", "assistant"):
                         msg_count += 1
-                        if topic is None and obj.get("role") == "user":
+                        if include_topic and topic is None and obj.get("role") == "user":
                             content = obj.get("content")
                             if isinstance(content, str) and content.strip():
                                 topic = content.strip().splitlines()[0][:160]
@@ -396,21 +402,51 @@ def _scan_session_metadata(sessions_dir: Path) -> dict[str, dict[str, Any]]:
     return meta
 
 
+def _session_keys_in_files(files: list[Path]) -> set[str]:
+    keys: set[str] = set()
+    for uf in files:
+        fallback_day = uf.stem.removeprefix("usage-")
+        try:
+            with uf.open("r", encoding="utf-8", errors="replace") as handle:
+                for line in handle:
+                    try:
+                        row = json.loads(line)
+                    except ValueError:
+                        continue
+                    if not isinstance(row, dict):
+                        continue
+                    skey = str(
+                        row.get("session_key")
+                        or row.get("root_session_key")
+                        or f"raven:{fallback_day}"
+                    ).strip()
+                    keys.add(skey or f"raven:{fallback_day}")
+        except OSError:
+            continue
+    return keys
+
+
 def collect_raven_sessions(
     *,
     telemetry_dir: Path | None = None,
     sessions_dir: Path | None = None,
     days: int | None = None,
+    include_topic: bool = False,
 ) -> dict[str, _SessionRollup]:
-    """Parse Raven usage-*.jsonl telemetry and enrich with session JSONL metadata."""
+    """Parse Raven usage-*.jsonl telemetry and enrich with session JSONL metadata.
+
+    With ``days``, sessions active in the window are selected, but their usage is
+    aggregated across ALL telemetry files so lifetime totals stay complete.
+    """
     tel_dir = telemetry_dir or resolve_telemetry_dir()
     sess_dir = sessions_dir or resolve_sessions_dir()
     rollups: dict[str, _SessionRollup] = {}
 
     if tel_dir.is_dir():
         usage_files = sorted(tel_dir.glob("usage-*.jsonl"))
+        only_keys: set[str] | None = None
         if days is not None and days > 0:
-            usage_files = usage_files[-int(days) :]
+            only_keys = _session_keys_in_files(usage_files[-int(days) :])
         for uf in usage_files:
             fallback_day = uf.stem.removeprefix("usage-")
             if len(fallback_day) != 10:
@@ -434,6 +470,8 @@ def collect_raven_sessions(
                         ).strip()
                         if not skey:
                             skey = f"raven:{fallback_day}"
+                        if only_keys is not None and skey not in only_keys:
+                            continue
                         rollup = rollups.get(skey)
                         if rollup is None:
                             rollup = _SessionRollup(
@@ -475,7 +513,7 @@ def collect_raven_sessions(
             except OSError:
                 continue
 
-    session_meta = _scan_session_metadata(sess_dir)
+    session_meta = _scan_session_metadata(sess_dir, include_topic=include_topic)
     for skey, meta in session_meta.items():
         rollup = rollups.get(skey)
         if rollup is None:
@@ -745,9 +783,19 @@ def _upsert_session_row(conn: sqlite3.Connection, payload: dict[str, Any]) -> st
         return "skipped"
 
     row = conn.execute(
-        "SELECT id FROM session_log WHERE jsonl_path = ?",
+        "SELECT id, api_calls, last_activity_day FROM session_log WHERE jsonl_path = ?"
+        if "last_activity_day" in existing_cols
+        else "SELECT id, api_calls, date FROM session_log WHERE jsonl_path = ?",
         (filtered["jsonl_path"],),
     ).fetchone()
+    if row is not None:
+        # Stale-snapshot guard: never replace a newer/larger row with an older one.
+        old_calls = int(row[1] or 0)
+        old_day = str(row[2] or "")
+        new_calls = int(filtered.get("api_calls") or 0)
+        new_day = str(filtered.get("last_activity_day") or filtered.get("date") or "")
+        if new_calls < old_calls or new_day < old_day:
+            return "stale"
     if row is None:
         cols = list(filtered.keys())
         placeholders = ", ".join("?" for _ in cols)
@@ -767,6 +815,72 @@ def _upsert_session_row(conn: sqlite3.Connection, payload: dict[str, Any]) -> st
     return "updated"
 
 
+def _rebuild_daily_aggregates(conn: sqlite3.Connection, days: set[str]) -> None:
+    """Recompute daily_stats/model_daily/skill_daily/subagent_daily for ``days``.
+
+    Mirrors alexgreensh ``_rebuild_aggregate_tables`` but scoped to the touched
+    dates and driven by ``session_log.date`` (same table the physical aggregates
+    were built from). No-op when the aggregate tables don't exist (minimal DB).
+    """
+    tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    if not days or "daily_stats" not in tables:
+        return
+    for d in sorted(days):
+        conn.execute("DELETE FROM daily_stats WHERE date = ?", (d,))
+        conn.execute(
+            """INSERT INTO daily_stats
+                   (date, session_count, total_input, total_output,
+                    total_duration, avg_cache_hit, avg_quality_score, worst_grade)
+               SELECT date, COUNT(*), COALESCE(SUM(input_tokens),0),
+                      COALESCE(SUM(output_tokens),0), COALESCE(SUM(duration_minutes),0),
+                      COALESCE(AVG(cache_hit_rate),0), COALESCE(AVG(quality_score),0),
+                      SUBSTR('FDCBAS', MIN(NULLIF(INSTR('FDCBAS', quality_grade),0)),1)
+               FROM session_log WHERE date = ? GROUP BY date""",
+            (d,),
+        )
+        for table in ("model_daily", "skill_daily", "subagent_daily"):
+            if table in tables:
+                conn.execute(f"DELETE FROM {table} WHERE date = ?", (d,))
+        model: dict[str, int] = {}
+        skill: dict[str, tuple[int, int]] = {}
+        agent: dict[str, int] = {}
+        for mj, sj, aj in conn.execute(
+            "SELECT model_usage_json, skills_json, subagents_json FROM session_log WHERE date = ?",
+            (d,),
+        ):
+            for raw, sink in ((mj, "m"), (sj, "s"), (aj, "a")):
+                try:
+                    data = json.loads(raw) if raw else {}
+                except ValueError:
+                    continue
+                if not isinstance(data, dict):
+                    continue
+                for k, v in data.items():
+                    n = int(v) if isinstance(v, (int, float)) else 0
+                    if sink == "m":
+                        model[k] = model.get(k, 0) + n
+                    elif sink == "s":
+                        c, i = skill.get(k, (0, 0))
+                        skill[k] = (c + 1, i + n)
+                    else:
+                        agent[k] = agent.get(k, 0) + n
+        if "model_daily" in tables:
+            conn.executemany(
+                "INSERT INTO model_daily (date, model, total_tokens) VALUES (?, ?, ?)",
+                [(d, k, v) for k, v in model.items()],
+            )
+        if "skill_daily" in tables:
+            conn.executemany(
+                "INSERT INTO skill_daily (date, skill, session_count, invocations) VALUES (?, ?, ?, ?)",
+                [(d, k, c, i) for k, (c, i) in skill.items()],
+            )
+        if "subagent_daily" in tables:
+            conn.executemany(
+                "INSERT INTO subagent_daily (date, agent_type, spawn_count) VALUES (?, ?, ?)",
+                [(d, k, v) for k, v in agent.items()],
+            )
+
+
 def sync_raven_to_trends(
     *,
     telemetry_dir: Path | None = None,
@@ -775,6 +889,7 @@ def sync_raven_to_trends(
     ledger_db_path: Path | None = None,
     days: int | None = None,
     create_trends_if_missing: bool = True,
+    include_topic: bool = False,
 ) -> dict[str, Any]:
     """Roll up Raven telemetry into canonical ledger and sync into alexgreensh trends.db."""
     tel_dir = telemetry_dir or resolve_telemetry_dir()
@@ -786,6 +901,7 @@ def sync_raven_to_trends(
         telemetry_dir=tel_dir,
         sessions_dir=sess_dir,
         days=days,
+        include_topic=include_topic,
     )
 
     inserted = 0
@@ -812,6 +928,7 @@ def sync_raven_to_trends(
 
         try:
             now_iso = datetime.now(timezone.utc).replace(tzinfo=None).isoformat()
+            touched_days: set[str] = set()
             for skey, rollup in sorted(rollups.items()):
                 payload = _session_payload(rollup)
                 total_input_tokens += int(payload["input_tokens"])
@@ -842,6 +959,11 @@ def sync_raven_to_trends(
 
                 if tconn is not None:
                     action = _upsert_session_row(tconn, payload)
+                    if action != "stale":
+                        touched_days.update(
+                            json.loads(payload["daily_usage_json"] or "{}").keys()
+                        )
+                        touched_days.add(payload["date"])
                     if action == "inserted":
                         inserted += 1
                     elif action == "updated":
@@ -887,7 +1009,7 @@ def sync_raven_to_trends(
                     SELECT id, backfill_key, timestamp, event_type, tokens_saved,
                            cost_saved_usd, session_id, session_uuid, detail, model
                     FROM pending_savings_events
-                    WHERE synced_to_trends = 0
+                    WHERE 1 = 1
                     """
                 ).fetchall()
                 synced_ids: list[int] = []
@@ -912,6 +1034,8 @@ def sync_raven_to_trends(
                         "UPDATE pending_savings_events SET synced_to_trends = 1 WHERE id = ?",
                         [(i,) for i in synced_ids],
                     )
+                tconn.commit()
+                _rebuild_daily_aggregates(tconn, touched_days)
                 tconn.commit()
             lconn.commit()
         finally:

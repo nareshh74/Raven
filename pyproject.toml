@@ -563,7 +563,7 @@ max-complexity = 40
 "benchmarks/proactivity_eval/runners/synthesizers/keyword.py" = ["E741"]
 
 [tool.pytest.ini_options]
-testpaths = ["tests"]
+testpaths = ["tests", "plugins-dist/token-optimizer/tests"]
 # The evolver is a repo-level tool package, not installed with raven; the
 # tests import it from the checkout.
 pythonpath = [".", "plugins-dist/raven-skill-kernel"]

@@ -31,4 +31,5 @@ read_dedup_enabled = { type = "boolean" }
 mcp_refetch_guard_enabled = { type = "boolean" }
 read_dedup_min_bytes = { type = "integer" }
 sync_on_send = { type = "boolean" }
+include_topic = { type = "boolean" }
 sync_interval_seconds = { type = "number" }

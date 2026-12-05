@@ -223,7 +223,7 @@ def test_factories_respect_enabled_flags(tmp_path: Path, monkeypatch: pytest.Mon
     monkeypatch.setattr("raven_token_optimizer.plugin.DEFAULT_CLAUDE_CACHE_ROOT", tmp_path / "none")
     monkeypatch.delenv("TOKEN_OPTIMIZER_MEASURE_SCRIPT", raising=False)
     missing_ctx = SimpleNamespace(config={"enabled": True, "measure_script": str(tmp_path / "missing.py")})
-    assert make_tool(missing_ctx) is None
+    assert isinstance(make_tool(missing_ctx), TokenOptimizerTool)
 
 
 # ---------------------------------------------------------------------------
@@ -359,6 +359,8 @@ async def test_tool_gate_read_dedup_ranged_passthrough_and_edit_invalidation(tmp
         assert len(read_tool.calls) == 4
         assert "def beta" in r5
 
+    # Savings are queued off-loop; flush like the hook does
+    tracker.flush_savings()
     # Verify realized savings event was logged idempotently in trends.db
     conn = sqlite3.connect(str(trends_db))
     rows = conn.execute(
@@ -778,3 +780,167 @@ async def test_execute_live_measure_script_if_present(tmp_path: Path) -> None:
     scan_data = json.loads(scan_res.model_text)
     assert "context_window" in scan_data
     assert "overhead_tokens" in scan_data
+
+
+# ---------------------------------------------------------------------------
+# Review-fix regressions
+# ---------------------------------------------------------------------------
+
+
+def _usage_row(skey: str, ts: str, calls_in: int = 100) -> str:
+    return json.dumps(
+        {
+            "session_key": skey,
+            "ts": ts,
+            "model": "m1",
+            "input_tokens": calls_in,
+            "output_tokens": 10,
+            "cache_read_tokens": 0,
+            "cache_write_tokens": 0,
+            "cost_usd": 0.01,
+        }
+    )
+
+
+def _write_usage(tel: Path, day: str, *rows: str) -> None:
+    tel.mkdir(parents=True, exist_ok=True)
+    (tel / f"usage-{day}.jsonl").write_text("\n".join(rows) + "\n", encoding="utf-8")
+
+
+def _sync(tmp_path: Path, **kw: object) -> dict:
+    return sync_raven_to_trends(
+        telemetry_dir=tmp_path / "tel",
+        sessions_dir=tmp_path / "sess",
+        trends_db_path=kw.pop("trends", tmp_path / "trends.db"),
+        ledger_db_path=tmp_path / "ledger.sqlite3",
+        **kw,
+    )
+
+
+def test_mcp_native_naming_allowlist() -> None:
+    from raven_token_optimizer.gate import _is_readonly_mcp_tool as ro
+
+    assert ro("mcp_repowise_search_code")
+    assert ro("mcp__repowise__get_symbol")
+    assert not ro("mcp_wiki_create_note")
+    assert not ro("mcp_wiki_frobnicate")  # unknown verb never suppressed
+    assert not ro("read_file")
+    assert ro("mcp_x_frobnicate", read_only_hint=True)
+    assert not ro("mcp_x_delete_thing", read_only_hint=True)
+
+
+@pytest.mark.asyncio
+async def test_native_mcp_names_guarded_unknown_not(tmp_path: Path) -> None:
+    tracker = SessionOptimizationTracker(ledger_db_path=tmp_path / "l.db", trends_db_path=tmp_path / "t.db")
+    registry = ToolRegistry(tool_gates=[TokenOptimizerToolGate(tracker)])
+    ro = _FakeMcpTool("mcp_repowise_search_code")
+    unk = _FakeMcpTool("mcp_repowise_frobnicate")
+    registry.register(ro)
+    registry.register(unk)
+    with usage_context.bind("tui:native"):
+        await registry.execute("mcp_repowise_search_code", {"query": "a"})
+        out = await registry.execute("mcp_repowise_search_code", {"query": "a"})
+        assert "RefetchGuard" in out and ro.calls == 1
+        await registry.execute("mcp_repowise_frobnicate", {"query": "a"})
+        await registry.execute("mcp_repowise_frobnicate", {"query": "a"})
+        assert unk.calls == 2
+
+
+def test_savings_queued_not_written_until_flush(tmp_path: Path) -> None:
+    ledger = tmp_path / "l.db"
+    tracker = SessionOptimizationTracker(ledger_db_path=ledger, trends_db_path=tmp_path / "t.db")
+    tracker._log_savings(session_key="s", event_type="read_cache_dedup", tokens_saved=5, detail="d")
+    assert not ledger.exists()
+    assert tracker.flush_savings() == 1
+    assert ledger.exists()
+    assert tracker.flush_savings() == 0
+
+
+def test_days_window_keeps_lifetime_totals_and_stale_guard(tmp_path: Path) -> None:
+    tel = tmp_path / "tel"
+    _write_usage(tel, "2026-12-01", _usage_row("tui:a", "2026-12-01T10:00:00Z"))
+    _write_usage(tel, "2026-12-02", _usage_row("tui:a", "2026-12-02T10:00:00Z"), _usage_row("tui:b", "2026-12-02T11:00:00Z"))
+    _sync(tmp_path)
+    _sync(tmp_path, days=1)  # window only contains day 2, session a spans both days
+    conn = sqlite3.connect(str(tmp_path / "trends.db"))
+    calls = conn.execute("SELECT api_calls FROM session_log WHERE jsonl_path='raven:tui:a'").fetchone()[0]
+    assert calls == 2
+    # Stale snapshot (fewer calls) must not overwrite newer totals
+    from raven_token_optimizer.sync import _upsert_session_row
+
+    stale = {"jsonl_path": "raven:tui:a", "date": "2026-12-02", "last_activity_day": "2026-12-02", "api_calls": 1}
+    assert _upsert_session_row(conn, stale) == "stale"
+    assert conn.execute("SELECT api_calls FROM session_log WHERE jsonl_path='raven:tui:a'").fetchone()[0] == 2
+    conn.close()
+
+
+def test_topic_redacted_by_default_and_opt_in(tmp_path: Path) -> None:
+    _write_usage(tmp_path / "tel", "2026-12-02", _usage_row("tui:t", "2026-12-02T10:00:00Z"))
+    sdir = tmp_path / "sess" / "tui"
+    sdir.mkdir(parents=True)
+    (sdir / "t.jsonl").write_text(
+        json.dumps({"_type": "metadata", "key": "tui:t", "metadata": {}}) + "\n"
+        + json.dumps({"role": "user", "content": "my secret password is hunter2"}) + "\n",
+        encoding="utf-8",
+    )
+    _sync(tmp_path)
+    conn = sqlite3.connect(str(tmp_path / "trends.db"))
+    assert conn.execute("SELECT topic FROM session_log").fetchone()[0] is None
+    conn.close()
+    _sync(tmp_path, trends=tmp_path / "t2.db", include_topic=True)
+    conn = sqlite3.connect(str(tmp_path / "t2.db"))
+    assert "hunter2" in conn.execute("SELECT topic FROM session_log").fetchone()[0]
+    conn.close()
+
+
+def test_savings_replayed_into_fresh_trends_db(tmp_path: Path) -> None:
+    ledger = tmp_path / "ledger.sqlite3"
+    t1 = tmp_path / "t1.db"
+    sync_raven_to_trends(telemetry_dir=tmp_path / "x", sessions_dir=tmp_path / "y", trends_db_path=t1, ledger_db_path=ledger)
+    record_savings_event(backfill_key="k1", event_type="read_cache_dedup", tokens_saved=50, session_id="s", detail="d", ledger_db_path=ledger, trends_db_path=t1)
+    t2 = tmp_path / "t2.db"  # brand-new target
+    res = sync_raven_to_trends(telemetry_dir=tmp_path / "x", sessions_dir=tmp_path / "y", trends_db_path=t2, ledger_db_path=ledger)
+    assert res["savings_events_synced"] == 1
+    conn = sqlite3.connect(str(t2))
+    assert conn.execute("SELECT COUNT(*) FROM savings_events WHERE backfill_key='raven:k1'").fetchone()[0] == 1
+    conn.close()
+
+
+def test_make_tool_registers_without_measure_script(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("raven_token_optimizer.plugin.DEFAULT_MEASURE_CANDIDATES", ())
+    monkeypatch.setattr("raven_token_optimizer.plugin.DEFAULT_CLAUDE_CACHE_ROOT", tmp_path / "none")
+    monkeypatch.delenv("TOKEN_OPTIMIZER_MEASURE_SCRIPT", raising=False)
+    tool = make_tool(SimpleNamespace(config={"telemetry_dir": str(tmp_path / "tel"), "sessions_dir": str(tmp_path / "s"), "trends_db_path": str(tmp_path / "t.db"), "ledger_db_path": str(tmp_path / "l.db")}))
+    assert isinstance(tool, TokenOptimizerTool)
+    import asyncio
+
+    out = asyncio.run(tool.execute(action="report"))
+    assert not out.ok and "measure.py" in out.model_text
+    assert asyncio.run(tool.execute(action="session-cost")).ok
+
+
+def test_daily_aggregates_rebuilt_after_sync(tmp_path: Path) -> None:
+    trends = tmp_path / "trends.db"
+    conn = sqlite3.connect(str(trends))
+    conn.executescript(
+        """
+        CREATE TABLE daily_stats (date TEXT PRIMARY KEY, session_count INTEGER, total_input INTEGER,
+            total_output INTEGER, total_duration REAL, avg_cache_hit REAL, avg_quality_score REAL, worst_grade TEXT);
+        CREATE TABLE model_daily (date TEXT, model TEXT, total_tokens INTEGER, PRIMARY KEY(date, model));
+        CREATE TABLE skill_daily (date TEXT, skill TEXT, session_count INTEGER, invocations INTEGER, PRIMARY KEY(date, skill));
+        CREATE TABLE subagent_daily (date TEXT, agent_type TEXT, spawn_count INTEGER, PRIMARY KEY(date, agent_type));
+        """
+    )
+    conn.commit()
+    conn.close()
+    _write_usage(tmp_path / "tel", "2026-12-02", _usage_row("tui:a", "2026-12-02T10:00:00Z", 500))
+    _sync(tmp_path)
+    conn = sqlite3.connect(str(trends))
+    row = conn.execute("SELECT session_count, total_input FROM daily_stats WHERE date='2026-12-02'").fetchone()
+    assert row == (1, 500)
+    assert conn.execute("SELECT total_tokens FROM model_daily WHERE date='2026-12-02' AND model='m1'").fetchone()[0] == 510
+    conn.close()
+    _sync(tmp_path)  # idempotent
+    conn = sqlite3.connect(str(trends))
+    assert conn.execute("SELECT COUNT(*) FROM daily_stats").fetchone()[0] == 1
+    conn.close()

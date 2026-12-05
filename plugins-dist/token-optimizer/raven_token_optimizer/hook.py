@@ -32,7 +32,9 @@ class TokenOptimizerHook(AgentHook):
         sessions_dir: Path | None = None,
         sync_on_send: bool = True,
         sync_interval_seconds: float = 30.0,
+        include_topic: bool = False,
     ) -> None:
+        self._include_topic = bool(include_topic)
         self._tracker = tracker
         self._trends_db_path = trends_db_path
         self._ledger_db_path = ledger_db_path
@@ -82,6 +84,7 @@ class TokenOptimizerHook(AgentHook):
             if isinstance(ctx.messages, list):
                 self._scan_recent_mutations(ctx.session_key, ctx.messages)
                 self._last_msg_count[ctx.session_key] = len(ctx.messages)
+            await asyncio.to_thread(self._tracker.flush_savings)
         except Exception:
             pass
         return HookDecision()
@@ -89,6 +92,7 @@ class TokenOptimizerHook(AgentHook):
     async def after_send(self, ctx: AgentHookContext) -> HookDecision:
         try:
             self._tracker.set_active_session(ctx.session_key)
+            await asyncio.to_thread(self._tracker.flush_savings)
             if self._sync_on_send:
                 now = time.monotonic()
                 if (now - self._last_sync_ts) >= self._sync_interval_seconds:
@@ -142,4 +146,5 @@ class TokenOptimizerHook(AgentHook):
             trends_db_path=self._trends_db_path or resolve_trends_db_path(),
             ledger_db_path=self._ledger_db_path or resolve_ledger_db_path(),
             create_trends_if_missing=True,
+            include_topic=self._include_topic,
         )

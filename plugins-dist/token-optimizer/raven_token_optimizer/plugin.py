@@ -299,7 +299,9 @@ class TokenOptimizerTool(Tool):
         telemetry_dir: str | Path | None = None,
         sessions_dir: str | Path | None = None,
         dashboard_url: str | None = None,
+        include_topic: bool = False,
     ) -> None:
+        self._include_topic = bool(include_topic)
         self._configured_script = measure_script
         self._default_runtime = default_runtime
         self._trends_db_path = Path(trends_db_path).expanduser() if trends_db_path else None
@@ -396,6 +398,7 @@ class TokenOptimizerTool(Tool):
                     ledger_db_path=self._ledger_db_path or resolve_ledger_db_path(),
                     days=days,
                     create_trends_if_missing=True,
+                    include_topic=self._include_topic,
                 )
             except Exception as exc:
                 return ToolResult(model_text=f"Error syncing Raven telemetry: {exc}", ok=False)
@@ -518,9 +521,10 @@ def make_tool(ctx: Any) -> Tool | None:
         return None
     measure_script = cfg.get("measure_script")
     default_runtime = cfg.get("default_runtime")
-    if resolve_measure_script(measure_script) is None:
-        return None
+    # Always register: sync-raven/session-cost/dashboard need no measure.py; the
+    # measure.py-backed actions return a clear error at call time when it is absent.
     return TokenOptimizerTool(
+        include_topic=bool(cfg.get("include_topic", False)),
         measure_script=measure_script,
         default_runtime=default_runtime,
         trends_db_path=cfg.get("trends_db_path"),
@@ -557,6 +561,7 @@ def make_hook(ctx: Any) -> TokenOptimizerHook | None:
         telemetry_dir=Path(telemetry_dir).expanduser() if telemetry_dir else None,
         sessions_dir=Path(sessions_dir).expanduser() if sessions_dir else None,
         sync_on_send=bool(cfg.get("sync_on_send", True)),
+        include_topic=bool(cfg.get("include_topic", False)),
         sync_interval_seconds=float(cfg.get("sync_interval_seconds", 30.0)),
     )
 
