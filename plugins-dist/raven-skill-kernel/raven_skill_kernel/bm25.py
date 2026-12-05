@@ -117,6 +117,9 @@ def fingerprint(skills: Iterable[Any]) -> str:
             _attr(s, "canonical_id", "id"), _attr(s, "content_digest"), _attr(s, "name"), _attr(s, "description"),
             tuple(_attr(s, "triggers", default=())), tuple(_attr(s, "keywords", default=())),
             tuple(_attr(s, "paths", default=())), tuple(_attr(s, "headings", default=())),
+            _attr(s, "body", "content"), _attr(s, "priority", default=0),
+            _attr(s, "disable_model_invocation", default=False),
+            tuple(_attr(s, "requires_toolsets", default=())),
         )).encode())
     return h.hexdigest()
 
@@ -132,8 +135,10 @@ class Doc:
     disable_model_invocation: bool
     triggers: tuple[str, ...]
     norm_triggers: tuple[str, ...]
+    norm_name: str
     globs: tuple[re.Pattern[str], ...]
     has_paths: bool
+    requires_toolsets: tuple[str, ...]
     tf: dict[str, dict[str, int]]
     lens: dict[str, int]
 
@@ -174,13 +179,15 @@ class Index:
                 body_tokens=max(1, (len(body) + 3) // 4) if body else 0,
                 digest=str(_attr(s, "content_digest")), priority=int(_attr(s, "priority", default=0) or 0),
                 disable_model_invocation=bool(_attr(s, "disable_model_invocation", default=False)),
-                triggers=trig, norm_triggers=tuple(p for p in map(norm_phrase, trig) if p),
+                triggers=trig, norm_triggers=tuple(map(norm_phrase, trig)), norm_name=norm_phrase(name),
                 globs=tuple(glob_regex(p) for p in paths), has_paths=bool(paths),
+                requires_toolsets=tuple(_attr(s, "requires_toolsets", default=())),
                 tf=tf, lens={f: len(t) for f, t in fields.items()},
             ))
         n = max(1, len(self.docs))
         self.avg = {f: (t / n) if t else 1.0 for f, t in totals.items()}
         self.idf = {t: math.log(1.0 + (n - d + 0.5) / (d + 0.5)) for t, d in df.items()}
+        self.path_docs = tuple(d for d in self.docs if d.globs)
         self.by_name: dict[str, list[Doc]] = {}
         for d in self.docs:
             self.by_name.setdefault(d.name.lower(), []).append(d)
@@ -217,3 +224,22 @@ def get_index(fp: str, skills: Sequence[Any]) -> Index:
         while len(_CACHE) > _CACHE_MAX:
             _CACHE.pop(next(iter(_CACHE)))
         return idx
+
+
+_SNAPSHOT_CACHE: dict[int, tuple[Any, str, Index]] = {}
+
+
+def get_snapshot_index(snapshot: Any) -> Index:
+    key = id(snapshot)
+    fp = fingerprint(snapshot.skills)
+    with _CACHE_LOCK:
+        cached = _SNAPSHOT_CACHE.pop(key, None)
+        if cached is not None and cached[0] is snapshot and cached[1] == fp:
+            _SNAPSHOT_CACHE[key] = cached
+            return cached[2]
+    built = Index(snapshot.skills)
+    with _CACHE_LOCK:
+        _SNAPSHOT_CACHE[key] = (snapshot, fp, built)
+        while len(_SNAPSHOT_CACHE) > _CACHE_MAX:
+            _SNAPSHOT_CACHE.pop(next(iter(_SNAPSHOT_CACHE)))
+        return built

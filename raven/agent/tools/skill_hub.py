@@ -38,21 +38,23 @@ from __future__ import annotations
 
 import difflib
 import logging
+import os
+import stat
 from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from raven.contracts.tool import Tool
+from raven.contracts.tool import Tool, ToolResult
 from raven.skill_hub.audit import record_install, write_install_meta
 from raven.skill_hub.policy import SkillPolicy, is_blocked, lint_external_paths, refuses_low_safety
+from raven.tracing.trace import current_span
 
 __all__ = ["FindSkillTool", "ReadSkillTool", "UseSkillTool", "registry_source", "router_held_hit"]
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
-    from pathlib import Path
-
     from raven.memory_engine import ProjectSkills, SkillRegistry
-    from raven.providers.binding import ModelBinding
     from raven.skill_hub import SkillHubClient
 
 logger = logging.getLogger(__name__)
@@ -171,6 +173,74 @@ def _local_miss_hint(registry: "SkillRegistry | None", native: str, blocked: fro
     return " ".join(sentences)
 
 
+def _unlinked_stat(path: Path) -> os.stat_result:
+    info = os.lstat(path)
+    if os.path.islink(path) or stat.S_ISLNK(info.st_mode) or (
+        getattr(info, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
+    ):
+        raise OSError("Skill supporting paths cannot cross a link or reparse point")
+    return info
+
+
+def _supporting_files(skill_path: Path, limit: int) -> tuple[str | None, list[str], int]:
+    skill_path = skill_path.absolute()
+    if ".." in skill_path.parts:
+        return None, [], 0
+    base_dir = skill_path.parent
+    try:
+        if not stat.S_ISDIR(_unlinked_stat(base_dir).st_mode):
+            return None, [], 0
+        if not stat.S_ISREG(_unlinked_stat(skill_path).st_mode):
+            return None, [], 0
+        root = base_dir.resolve(strict=True)
+        if not skill_path.resolve(strict=True).is_relative_to(root):
+            return None, [], 0
+    except (OSError, RuntimeError, ValueError):
+        return None, [], 0
+
+    supporting: list[str] = []
+    total = 0
+    directories = [base_dir]
+    while directories:
+        directory = directories.pop()
+        try:
+            if not stat.S_ISDIR(_unlinked_stat(directory).st_mode):
+                continue
+            if not directory.resolve(strict=True).is_relative_to(root):
+                continue
+            entries = sorted(directory.iterdir(), key=lambda entry: (entry.name.casefold(), entry.name))
+        except (OSError, RuntimeError, ValueError):
+            continue
+        for entry in entries:
+            if not entry.name.isprintable() or entry.name.startswith(".") or entry.name.casefold() in {
+                "skill.md", "__pycache__",
+            }:
+                continue
+            try:
+                relative = entry.relative_to(base_dir)
+                if ".." in relative.parts:
+                    continue
+                mode = _unlinked_stat(entry).st_mode
+                if not entry.resolve(strict=True).is_relative_to(root):
+                    continue
+            except (OSError, RuntimeError, ValueError):
+                continue
+            if stat.S_ISDIR(mode):
+                directories.append(entry)
+            elif stat.S_ISREG(mode):
+                total += 1
+                if len(supporting) < limit:
+                    supporting.append(relative.as_posix())
+    return str(root), supporting, total
+
+
+def _code_span(path: str) -> str:
+    fence = "`"
+    while fence in path:
+        fence += "`"
+    return f"{fence} {path} {fence}" if len(fence) > 1 else f"`{path}`"
+
+
 class ReadSkillTool(Tool):
     """Fetch a candidate skill's full SKILL.md body for fine-selection.
 
@@ -194,12 +264,16 @@ class ReadSkillTool(Tool):
         allow: "Iterable[str] | None" = None,
         held_hit: "Callable[[str], Any] | None" = None,
         project: "ProjectSkills | None" = None,
+        skill_forge_cfg: Any = None,
+        skill_read_tracker: Any = None,
     ) -> None:
         self._client = client
         self._registry = registry
         self._enabled_reader = enabled_reader
         self._held_hit = held_hit
         self._project = project
+        self._skill_forge_cfg = skill_forge_cfg
+        self._skill_read_tracker = skill_read_tracker
         self._policy = SkillPolicy.create(min_safety=min_safety, blocklist=blocklist, blocklist_reader=blocklist_reader)
         # A sub-agent's effective skill list: None reads every skill, an empty
         # list none, a list only the names on it -- the same narrowing its menu
@@ -251,20 +325,74 @@ class ReadSkillTool(Tool):
             "required": ["skill_id"],
         }
 
-    async def execute(self, skill_id: Any = None, section: Any = None, **_: Any) -> str:
-        full = await self._read_full(skill_id)
-        if not section or not isinstance(section, str) or not section.strip() or full.startswith("Error:"):
+    async def execute(self, skill_id: Any = None, section: Any = None, **_: Any) -> str | ToolResult:
+        result = await self._read_full(skill_id)
+        full, path = result if isinstance(result, tuple) else (result, None)
+        if full.startswith("Error:"):
             return full
-        from raven.agent.skills.sections import extract_section, outline
+        section = section.strip() if isinstance(section, str) else ""
+        body = full
+        if section:
+            from raven.agent.skills.sections import extract_section, outline
 
-        found = extract_section(full, section)
-        if found is not None:
-            return found
-        names = outline(full)[:40]
-        listing = "\n".join(f"- {n}" for n in names) or "(no '## ' sections)"
-        return f"Error: no section {section.strip()!r} in {skill_id}. Available '##' sections:\n{listing}"
+            found = extract_section(full, section)
+            if found is None:
+                listing = "\n".join(f"- {name}" for name in outline(full)[:40]) or "(no '## ' sections)"
+                return f"Error: no section {section!r} in {skill_id}. Available '##' sections:\n{listing}"
+            body = found
 
-    async def _read_full(self, skill_id: Any) -> str:
+        loaded_sections: str | tuple[str, ...] = (section,) if section else "FULL"
+        source, native = split_qualified_id(skill_id)
+        if self._skill_read_tracker is not None and native:
+            mark_read = getattr(self._skill_read_tracker, "mark_read", None)
+            if callable(mark_read):
+                from raven.memory_engine.skill_local.registry import compute_skill_digest
+
+                meta = lookup_on_disk(self._registry, source, native) if source != "hub" else None
+                digest = str(getattr(meta, "content_digest", "") or "") or compute_skill_digest(full)
+                mark_read(
+                    native,
+                    canonical_id=skill_id,
+                    content_digest=digest,
+                    section=section or None,
+                )
+
+        span = current_span()
+        if span is not None and span.name in ("tool.call", "skill.read"):
+            span.set({
+                "skill.name": native or None,
+                "skill.path": str(path) if path is not None else None,
+                "skill.injection_source": "read_skill_tool",
+                "injection_source": "read_skill_tool",
+            })
+        if self._skill_forge_cfg is None or getattr(self._skill_forge_cfg, "engine", "v2") != "v2":
+            return body
+
+        base_dir, supporting, total = None, [], 0
+        if path is not None:
+            budgets = getattr(self._skill_forge_cfg, "budgets", None)
+            raw_limit = getattr(
+                self._skill_forge_cfg,
+                "supporting_files_sample_limit",
+                getattr(budgets, "supporting_files_sample_limit", 10),
+            )
+            limit = max(0, int(raw_limit))
+            base_dir, supporting, total = _supporting_files(path, limit)
+        if base_dir is not None:
+            files = ", ".join(map(_code_span, supporting)) or "(none)"
+            body += (
+                f"\n\n---\n**Skill base directory:** {_code_span(base_dir)}"
+                f"\n**Supporting files ({len(supporting)}/{total}):** {files}"
+            )
+        return ToolResult(model_text=body, metadata={
+            "base_dir": base_dir,
+            "supporting_files": supporting,
+            "supporting_files_total": total,
+            "loaded_sections": loaded_sections,
+            "injection_source": "read_skill_tool",
+        })
+
+    async def _read_full(self, skill_id: Any) -> str | tuple[str, Path | None]:
         if not skill_id or not isinstance(skill_id, str):
             return "Error: 'skill_id' is required — a skill's qualified id like 'local/<name>' or 'hub/<slug>'."
         source, native = split_qualified_id(skill_id)
@@ -295,7 +423,9 @@ class ReadSkillTool(Tool):
             # checkout's copy.
             from raven.memory_engine import render_skill_body
 
-            return render_skill_body(meta)
+            raw_path = getattr(meta, "path", None)
+            skill_path = Path(raw_path) if raw_path else None
+            return render_skill_body(meta), skill_path
 
         if self._client is None:
             # A bare id (no '<source>/') lands here, so name the local form:
@@ -329,7 +459,7 @@ class ReadSkillTool(Tool):
             head += "\n" + _external_paths_note(flagged)
         return f"{head}\n\n{body}" if body else f"{head}\n[no body returned]"
 
-    async def _read_project(self, native: str) -> str:
+    async def _read_project(self, native: str) -> str | tuple[str, Path | None]:
         """Resolve a ``project/<name>`` id against the turn's project index.
 
         The router is shared by every session of a gateway, so a held project
@@ -351,13 +481,18 @@ class ReadSkillTool(Tool):
             return f"Error: no project skill {native!r} found. Project ids cover only the skills under {searched}."
         if is_blocked(self._policy.blocked_now(), meta.name):
             return f"Error: skill {meta.name!r} is on the operator blocklist (skillForge.blocklist) and cannot be read."
-        from raven.memory_engine import render_skill_body
+        raw_path = getattr(meta, "path", None)
+        skill_path = Path(raw_path) if raw_path else None
+        if skill_path is not None:
+            from raven.memory_engine import render_skill_body
 
-        rendered = render_skill_body(meta)
+            rendered = render_skill_body(meta)
+        else:
+            rendered = f"### Skill: {meta.name}\n\n{meta.content}"
         flagged = lint_external_paths(meta.content)
         if not flagged:
-            return rendered
-        return f"{_external_paths_note(flagged)}\n\n{rendered}"
+            return rendered, skill_path
+        return f"{_external_paths_note(flagged)}\n\n{rendered}", skill_path
 
     def _read_held(self, skill_id: str, source: str, native: str) -> str:
         hit = self._held_hit(skill_id) if self._held_hit is not None else None
@@ -592,13 +727,11 @@ class FindSkillTool(Tool):
         min_safety: float = 0.7,
         blocklist: "Iterable[str] | None" = None,
         blocklist_reader: "Callable[[], frozenset[str]] | None" = None,
-        decision_binding: "Callable[[], ModelBinding | None] | None" = None,
     ) -> None:
         self._get_router = get_router
         self._hub_wired = hub_wired
         self._enabled_reader = enabled_reader
         self._policy = SkillPolicy.create(min_safety=min_safety, blocklist=blocklist, blocklist_reader=blocklist_reader)
-        self._decision_binding = decision_binding
 
     @property
     def name(self) -> str:

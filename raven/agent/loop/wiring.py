@@ -1761,9 +1761,8 @@ class WiringMixin:
             None,
         )
         if skill_registry is not None or self._skill_hub_client is not None:
-            from raven.agent.decision_model import resolve_decision_binding
             from raven.agent.tools.skill_hub import FindSkillTool, ReadSkillTool, UseSkillTool, router_held_hit
-            from raven.config.live import decision_for_skills, project_skills_enabled, skill_hub_enabled
+            from raven.config.live import project_skills_enabled, skill_hub_enabled
             from raven.memory_engine import ProjectSkills
 
             def skills_router():
@@ -1793,6 +1792,8 @@ class WiringMixin:
                     enabled_reader=lambda: skill_hub_enabled(self._live_config),
                     held_hit=router_held_hit(skills_router),
                     project=project_skills,
+                    skill_forge_cfg=getattr(self, "_skill_forge_config", None),
+                    skill_read_tracker=getattr(self, "_skill_read_tracker", None),
                 ),
             )
             # Discovery on the model's own terms, through the same router the
@@ -1805,11 +1806,6 @@ class WiringMixin:
                     min_safety=self._skill_min_safety,
                     blocklist=self._skill_blocklist,
                     blocklist_reader=self._skill_blocklist_reader,
-                    decision_binding=lambda: (
-                        resolve_decision_binding(self._live_config, self._provider_pool)
-                        if decision_for_skills(self._live_config)
-                        else None
-                    ),
                 ),
             )
             self.tools.register(

@@ -902,6 +902,94 @@ def identity_text(
 {_reply_style(board_shown)}Reply directly with text for conversations. Only use the 'message' tool to send to a specific chat channel."""
 
 
+class FrozenSkillCatalogBuilder:
+    """Freeze V2 startup bodies and discovery metadata for each session log."""
+
+    name = "active_skills"
+    order = 3
+    needs_prefix = False
+    stable = True
+    required = True
+
+    def __init__(self, skill_engine: Any, catalog: Any, *, context_window_tokens: int | None = None,
+                 specialist_id: str | None = None) -> None:
+        self.skill_engine = skill_engine
+        self.catalog = catalog
+        self.context_window_tokens = context_window_tokens
+        self.specialist_id = specialist_id
+        self.tracker: Any = None
+        self._session_cache: dict[str, tuple[Any, Any]] = {}
+        self._seeded: dict[str, Any] = {}
+
+    def invalidate_session(self, session_key: str | None = None) -> None:
+        if session_key is None:
+            self._session_cache.clear()
+            self._seeded.clear()
+        else:
+            self._session_cache.pop(session_key, None)
+            self._seeded.pop(session_key, None)
+
+    async def build(self, ctx: Any) -> Any:
+        from types import SimpleNamespace
+        from raven.contracts.context import Segment
+
+        key = ctx.session_key
+        log_id = getattr(getattr(ctx, "session_revision", None), "log_id", None)
+        cached = self._session_cache.get(key)
+        if cached is None or cached[0] != log_id:
+            registry = getattr(self.catalog, "registry", None)
+            metas = tuple(registry.list_all()) if registry is not None else ()
+            blocked = {n.lower() for n in (getattr(self.catalog, "blocklist", ()) or ())}
+            metas = tuple(m for m in metas if m.name.lower() not in blocked
+                          and (not getattr(m, "specialists", ()) or self.specialist_id is None
+                               or self.specialist_id.lower() in {s.lower() for s in m.specialists})
+                          and (not hasattr(registry, "check_available")
+                               or registry.check_available(m.name, source=m.source)))
+            budget = getattr(ctx, "budget", None)
+            window_tokens = getattr(budget, "context_window", None) if budget is not None else None
+            if window_tokens is None:
+                window_tokens = self.context_window_tokens
+            reserved_output = int(getattr(budget, "reserved_output", 0) or 0) if budget is not None else 0
+            existing_tokens = int(getattr(ctx, "existing_message_tokens", 0) or 0)
+            if existing_tokens == 0 and getattr(ctx, "session_messages", None):
+                from raven.utils.tokens import estimate_message_tokens
+
+                existing_tokens = sum(estimate_message_tokens(m) for m in ctx.session_messages)
+            snapshot = self.skill_engine.build_startup_catalog(
+                SimpleNamespace(
+                    metas=metas,
+                    context_window_tokens=window_tokens,
+                    reserved_output_tokens=reserved_output,
+                    existing_message_tokens=existing_tokens,
+                ),
+                read_only=True,
+            )
+            cached = (log_id, snapshot)
+            if not getattr(ctx, "read_only", False):
+                self._session_cache[key] = cached
+        snapshot = cached[1]
+        if self.tracker is not None and not getattr(ctx, "read_only", False) and (
+            key not in self._seeded or self._seeded[key] != log_id
+        ):
+            mandatory_names = [
+                e.skill_id.rsplit("/", 1)[-1]
+                for e in getattr(snapshot, "entries", ())
+                if getattr(e, "always_enabled", False)
+            ]
+            full_names = [cid.rsplit("/", 1)[-1] for cid in snapshot.full_ids]
+            all_start_names = list(dict.fromkeys([*mandatory_names, *full_names]))
+            if all_start_names and hasattr(self.tracker, "register_session_start_skills"):
+                self.tracker.register_session_start_skills(all_start_names, session_key=key)
+            for delta in snapshot.deltas:
+                self.tracker.mark_read(
+                    delta.skill_id.rsplit("/", 1)[-1], session_key=key,
+                    canonical_id=delta.skill_id, content_digest=delta.content_hash,
+                    resident_in_context=True, delivered_in_session=True,
+                )
+            self._seeded[key] = log_id
+        return Segment(text=snapshot.text, meta={"active_full_skill_ids": list(snapshot.full_ids)})
+
+
 def load_bootstrap_files(workspace: Path, bootstrap_files: list[str] | None = None) -> str:
     """Segment 2 — concatenate the bootstrap files that exist."""
     parts: list[str] = []

@@ -223,13 +223,23 @@ def test_zero_side_effects(monkeypatch, tmp_path):
 
 def test_semantic_skipped_in_shadow_makes_no_llm_call():
     import asyncio
+    from types import SimpleNamespace
 
     eng = _engine()
-    ctx = _ctx("anything")
-    base = eng.plan_turn_fast(eng.resolve_input("anything", "tui", ctx), ctx, read_only=True)
-    out = asyncio.run(eng.plan_turn_semantic(base, eng.resolve_input("anything", "tui", ctx), ctx, read_only=True))
+    fat_msg = "Design a complete release workflow and deployment checklist across multiple services."
+    ctx = _ctx(fat_msg)
+    eligible_ctx = SimpleNamespace(**vars(ctx), use_for_skills=True)
+    res = eng.resolve_input(fat_msg, "tui", eligible_ctx)
+    base = eng.plan_turn_fast(res, eligible_ctx, read_only=True)
+    out = asyncio.run(eng.plan_turn_semantic(base, res, eligible_ctx, read_only=True))
     assert "INTENDED_DECISION_RERANK_SKIPPED_IN_SHADOW" in out.warnings
     assert out.auto_ids == base.auto_ids
+
+    short_ctx = _ctx("hi")
+    short_res = eng.resolve_input("hi", "tui", short_ctx)
+    short_base = eng.plan_turn_fast(short_res, short_ctx, read_only=True)
+    short_out = asyncio.run(eng.plan_turn_semantic(short_base, short_res, short_ctx, read_only=True))
+    assert "INTENDED_DECISION_RERANK_SKIPPED_IN_SHADOW" not in short_out.warnings
 
 
 def test_spawn_plan_is_inert():

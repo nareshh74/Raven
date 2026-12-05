@@ -113,15 +113,18 @@ class SkillResidencyRecord:
     delivered_in_session: bool = True
     resident_in_context: bool = True
     last_used_seq: int = 0
+    loaded_sections: str | tuple[str, ...] = "FULL"
 
 
 class SkillReadTracker:
     """Thread-safe, session-scoped tracker of skills read and resident in context."""
 
-    def __init__(self, *, session_key_provider: Callable[[], str | None] | None = None) -> None:
+    def __init__(self, *, session_key_provider: Callable[[], str | None] | None = None, track_sections: bool = False) -> None:
+        self._track_sections = track_sections
         self._lock = threading.Lock()
         self._read_by_session: dict[str, set[str]] = {}
         self._records_by_session: dict[str, dict[str, SkillResidencyRecord]] = {}
+        self._session_start_by_session: dict[str, set[str]] = {}
         self._pending_batch_reads: dict[str, set[str]] = {}
         self._touched_by_session: dict[str, dict[str, None]] = {}
         self._seq: int = 0
@@ -136,6 +139,25 @@ class SkillReadTracker:
                 return current
         return DEFAULT_SESSION_KEY
 
+    def register_session_start_skills(
+        self,
+        names: Iterable[str],
+        *,
+        session_key: str | None = None,
+    ) -> frozenset[str]:
+        normalized = {normalize_skill_name(n) for n in names if n}
+        normalized.discard("")
+        key = self._resolve_session_key(session_key)
+        with self._lock:
+            registered = self._session_start_by_session.setdefault(key, set())
+            registered.update(normalized)
+            return frozenset(registered)
+
+    def session_start_skill_names(self, *, session_key: str | None = None) -> frozenset[str]:
+        key = self._resolve_session_key(session_key)
+        with self._lock:
+            return frozenset(self._session_start_by_session.get(key, ()))
+
     def mark_read(
         self,
         skill_name: str,
@@ -145,28 +167,47 @@ class SkillReadTracker:
         content_digest: str = "",
         resident_in_context: bool = True,
         delivered_in_session: bool = True,
+        loaded_sections: str | tuple[str, ...] = "FULL",
+        section: str | None = None,
     ) -> None:
         normalized = normalize_skill_name(skill_name)
         if not normalized:
             return
+        if section is not None:
+            cleaned = section.strip()
+            if cleaned:
+                loaded_sections = (cleaned,)
         key = self._resolve_session_key(session_key)
         with self._lock:
             self._seq += 1
-            if resident_in_context:
+            records = self._records_by_session.setdefault(key, {})
+            existing = records.get(normalized)
+            was_full_resident = bool(
+                existing is not None and existing.resident_in_context and existing.loaded_sections == "FULL"
+            ) or (normalized in self._read_by_session.get(key, ()))
+            cid = canonical_id or (existing.canonical_id if existing else f"local/{normalized}")
+            digest = content_digest or (existing.content_digest if existing else "")
+            same = existing and existing.canonical_id == cid and existing.content_digest == digest
+            if loaded_sections != "FULL":
+                if existing is not None and existing.resident_in_context and existing.loaded_sections == "FULL":
+                    loaded_sections = "FULL"
+                elif same and existing.resident_in_context and existing.loaded_sections != "FULL":
+                    loaded_sections = tuple(dict.fromkeys((*existing.loaded_sections, *loaded_sections)))
+            full_resident = resident_in_context and loaded_sections == "FULL"
+            if full_resident:
+                if key in self._pending_batch_reads and not was_full_resident:
+                    self._pending_batch_reads[key].add(normalized)
                 self._read_by_session.setdefault(key, set()).add(normalized)
             else:
                 self._read_by_session.setdefault(key, set()).discard(normalized)
-            records = self._records_by_session.setdefault(key, {})
-            existing = records.get(normalized)
-            cid = canonical_id or (existing.canonical_id if existing else f"local/{normalized}")
-            digest = content_digest or (existing.content_digest if existing else "")
             records[normalized] = SkillResidencyRecord(
                 canonical_id=cid,
                 skill_name=normalized,
                 content_digest=digest,
-                delivered_in_session=delivered_in_session or (existing.delivered_in_session if existing else False),
+                delivered_in_session=delivered_in_session or (existing.delivered_in_session if same else False),
                 resident_in_context=resident_in_context,
                 last_used_seq=self._seq,
+                loaded_sections=loaded_sections,
             )
 
     def has_read(self, skill_name: str, *, session_key: str | None = None) -> bool:
@@ -195,7 +236,7 @@ class SkillReadTracker:
             if normalized in self._pending_batch_reads.get(key, ()):
                 return False
             rec = self._records_by_session.get(key, {}).get(normalized)
-            if rec is None or not rec.resident_in_context:
+            if rec is None or not rec.resident_in_context or rec.loaded_sections != "FULL":
                 return False
             if content_digest and rec.content_digest and rec.content_digest != content_digest:
                 return False
@@ -218,8 +259,11 @@ class SkillReadTracker:
             return frozenset(
                 (r.canonical_id, r.content_digest)
                 for r in records.values()
-                if r.resident_in_context
+                if r.resident_in_context and r.loaded_sections == "FULL"
             )
+
+    def records(self, *, session_key: str | None = None) -> list[SkillResidencyRecord]:
+        return self.most_recent_records(session_key=session_key, resident_only=False)
 
     def most_recent_records(
         self,
@@ -247,19 +291,25 @@ class SkillReadTracker:
         restored_names: Iterable[str],
         *,
         session_key: str | None = None,
+        pinned_skill_ids: Iterable[str] = (),
+        always_enabled: Iterable[str] = (),
     ) -> tuple[str, ...]:
-        """Mark only ``restored_names`` as ``resident_in_context``; evict all others.
+        """Mark only ``restored_names`` (plus Class 1 session-start & pinned skills) as ``resident_in_context``; evict all others.
 
         Returns the tuple of evicted skill names so callers can log/inspect eviction.
         """
         restored_set = {normalize_skill_name(n) for n in restored_names if n}
+        restored_set.update(normalize_skill_name(n) for n in pinned_skill_ids if n)
+        restored_set.update(normalize_skill_name(n) for n in always_enabled if n)
+        restored_set.discard("")
         key = self._resolve_session_key(session_key)
         evicted: list[str] = []
         with self._lock:
+            restored_set.update(self._session_start_by_session.get(key, ()))
             records = self._records_by_session.setdefault(key, {})
             resident_names = self._read_by_session.setdefault(key, set())
             for name, rec in records.items():
-                if name in restored_set:
+                if name in restored_set and rec.loaded_sections == "FULL":
                     rec.resident_in_context = True
                     resident_names.add(name)
                 else:
@@ -315,11 +365,13 @@ class SkillReadTracker:
             if session_key is None:
                 self._read_by_session.clear()
                 self._records_by_session.clear()
+                self._session_start_by_session.clear()
                 self._pending_batch_reads.clear()
                 self._touched_by_session.clear()
             else:
                 self._read_by_session.pop(session_key, None)
                 self._records_by_session.pop(session_key, None)
+                self._session_start_by_session.pop(session_key, None)
                 self._pending_batch_reads.pop(session_key, None)
                 self._touched_by_session.pop(session_key, None)
 
@@ -369,16 +421,13 @@ class SkillReadTracker:
         if not extracted_name:
             return None
         key = self._resolve_session_key(session_key)
-        with self._lock:
-            already_resident = extracted_name in self._read_by_session.get(key, ())
-            in_batch = key in self._pending_batch_reads
-            if in_batch and not already_resident:
-                self._pending_batch_reads[key].add(extracted_name)
+        section = params.get("section") if tool_name == "read_skill" else None
         self.mark_read(
             extracted_name,
             session_key=key,
             canonical_id=canonical_id,
             content_digest=content_digest,
+            loaded_sections=(section.strip(),) if isinstance(section, str) and section.strip() else "FULL",
         )
         return extracted_name
 
