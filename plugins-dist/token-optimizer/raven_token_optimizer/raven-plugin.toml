@@ -1,6 +1,6 @@
 [plugin]
 id = "token-optimizer"
-version = "0.1.0"
+version = "0.2.0"
 display_name = "Token Optimizer"
 bundled = false
 
@@ -8,7 +8,27 @@ bundled = false
 name = "token_optimizer"
 factory = "raven_token_optimizer.plugin:make_tool"
 
+[[plugin.contributes.tool_gates]]
+name = "token_optimizer_gate"
+factory = "raven_token_optimizer.plugin:make_tool_gate"
+
+[[plugin.contributes.hooks]]
+name = "token_optimizer_hook"
+factory = "raven_token_optimizer.plugin:make_hook"
+
 [plugin.config_schema]
 enabled = { type = "boolean" }
 measure_script = { type = "string" }
 default_runtime = { type = "string" }
+trends_db_path = { type = "string" }
+ledger_db_path = { type = "string" }
+telemetry_dir = { type = "string" }
+sessions_dir = { type = "string" }
+dashboard_url = { type = "string" }
+tool_gate_enabled = { type = "boolean" }
+hook_enabled = { type = "boolean" }
+read_dedup_enabled = { type = "boolean" }
+mcp_refetch_guard_enabled = { type = "boolean" }
+read_dedup_min_bytes = { type = "integer" }
+sync_on_send = { type = "boolean" }
+sync_interval_seconds = { type = "number" }

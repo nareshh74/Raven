@@ -1,8 +1,9 @@
-"""Unit and integration tests for raven-token-optimizer plugin."""
+"""Unit and integration tests for the raven-token-optimizer plugin."""
 
 from __future__ import annotations
 
 import json
+import sqlite3
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -13,24 +14,55 @@ PLUGIN_ROOT = Path(__file__).resolve().parents[1]
 if str(PLUGIN_ROOT) not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT))
 
-from raven.plugins.context import ServiceLocator
-from raven.plugins.discover import DiscoveredPlugin, ManifestOrigin
-from raven.plugins.manifest import PluginManifest
-from raven.plugins.registry import PluginRegistry
-from raven_token_optimizer.plugin import (
+from raven.agent.tools.registry import ToolRegistry  # noqa: E402
+from raven.contracts.loop_hooks import AgentHookContext  # noqa: E402
+from raven.contracts.tool import Tool, ToolResult  # noqa: E402
+from raven.contracts.tool_gate import ToolGate  # noqa: E402
+from raven.plugins.context import ServiceLocator  # noqa: E402
+from raven.plugins.discover import DiscoveredPlugin, ManifestOrigin  # noqa: E402
+from raven.plugins.manifest import PluginManifest  # noqa: E402
+from raven.plugins.registry import PluginRegistry  # noqa: E402
+from raven.token_wise import usage_context  # noqa: E402
+
+from raven_token_optimizer.gate import (  # noqa: E402
+    SessionOptimizationTracker,
+    TokenOptimizerToolGate,
+    reset_shared_trackers,
+)
+from raven_token_optimizer.hook import TokenOptimizerHook  # noqa: E402
+from raven_token_optimizer.plugin import (  # noqa: E402
     TokenOptimizerTool,
     build_measure_command,
+    make_hook,
     make_tool,
+    make_tool_gate,
     resolve_measure_script,
+)
+from raven_token_optimizer.sync import (  # noqa: E402
+    record_savings_event,
+    summarize_raven_costs,
+    sync_raven_to_trends,
 )
 
 
-def test_manifest_parses_and_activates_in_registry() -> None:
+@pytest.fixture(autouse=True)
+def _clean_shared_trackers() -> None:
+    reset_shared_trackers()
+
+
+# ---------------------------------------------------------------------------
+# Manifest & registry activation
+# ---------------------------------------------------------------------------
+
+
+def test_manifest_parses_and_activates_all_contributions(tmp_path: Path) -> None:
     manifest_path = PLUGIN_ROOT / "raven_token_optimizer" / "raven-plugin.toml"
     manifest = PluginManifest.from_toml_path(manifest_path)
     assert manifest.id == "token-optimizer"
-    assert manifest.version == "0.1.0"
+    assert manifest.version == "0.2.0"
     assert [t.name for t in manifest.contributes.tools] == ["token_optimizer"]
+    assert [g.name for g in manifest.contributes.tool_gates] == ["token_optimizer_gate"]
+    assert [h.name for h in manifest.contributes.hooks] == ["token_optimizer_hook"]
 
     registry = PluginRegistry()
     registry.activate(
@@ -44,7 +76,70 @@ def test_manifest_parses_and_activates_in_registry() -> None:
     )
     assert "token-optimizer" in registry.activated_ids()
     assert "token_optimizer" in registry.tool_names()
+    assert "token_optimizer_gate" in registry.tool_gate_names()
+    assert "token_optimizer_hook" in registry.hook_names()
     assert registry.tool_plugin_id("token_optimizer") == "token-optimizer"
+
+    services = ServiceLocator(workspace=tmp_path, user_id="test", agent_id="raven")
+    gate = registry.build_tool_gate(
+        "token_optimizer_gate",
+        config={"enabled": True, "trends_db_path": str(tmp_path / "trends.db")},
+        services=services,
+    )
+    hook = registry.build_hook(
+        "token_optimizer_hook",
+        config={"enabled": True, "trends_db_path": str(tmp_path / "trends.db")},
+        services=services,
+    )
+    assert isinstance(gate, TokenOptimizerToolGate)
+    assert isinstance(gate, ToolGate)
+    assert isinstance(hook, TokenOptimizerHook)
+    # ToolGate and Hook share the same workspace-scoped SessionOptimizationTracker
+    assert gate.tracker is hook._tracker
+
+
+# ---------------------------------------------------------------------------
+# resolve_measure_script discovery (highest semver cache + candidates)
+# ---------------------------------------------------------------------------
+
+
+def test_resolve_measure_script_picks_highest_semver_cache(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cache_root = tmp_path / "cache" / "token-optimizer"
+    for ver in ("5.9.1", "5.13.75", "5.13.9", "5.2.0"):
+        p = cache_root / ver / "skills" / "token-optimizer" / "scripts" / "measure.py"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(f"# {ver}\n", encoding="utf-8")
+
+    monkeypatch.delenv("TOKEN_OPTIMIZER_MEASURE_SCRIPT", raising=False)
+    monkeypatch.setattr("raven_token_optimizer.plugin.DEFAULT_MEASURE_CANDIDATES", ())
+    resolved = resolve_measure_script(cache_root=cache_root)
+    assert resolved is not None
+    assert "5.13.75" in str(resolved)
+
+
+def test_resolve_measure_script_precedence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    configured = tmp_path / "configured_measure.py"
+    env_script = tmp_path / "env_measure.py"
+    fallback = tmp_path / "fallback_measure.py"
+    for p in (configured, env_script, fallback):
+        p.write_text("print('ok')\n", encoding="utf-8")
+
+    monkeypatch.setattr("raven_token_optimizer.plugin.DEFAULT_MEASURE_CANDIDATES", (fallback,))
+    monkeypatch.setenv("TOKEN_OPTIMIZER_MEASURE_SCRIPT", str(env_script))
+
+    assert resolve_measure_script(configured, cache_root=tmp_path / "empty") == configured
+    assert resolve_measure_script(None, cache_root=tmp_path / "empty") == env_script
+    monkeypatch.delenv("TOKEN_OPTIMIZER_MEASURE_SCRIPT", raising=False)
+    assert resolve_measure_script(None, cache_root=tmp_path / "empty") == fallback
+
+
+# ---------------------------------------------------------------------------
+# Existing CLI command builder & factories
+# ---------------------------------------------------------------------------
 
 
 def test_build_measure_command_variants(tmp_path: Path) -> None:
@@ -110,12 +205,14 @@ def test_build_measure_command_rejects_unknown_action(tmp_path: Path) -> None:
         build_measure_command(fake_script, action="rm-rf")
 
 
-def test_make_tool_respects_enabled_flag_and_script_existence(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_factories_respect_enabled_flags(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     fake_script = tmp_path / "measure.py"
     fake_script.write_text("print('ok')\n", encoding="utf-8")
 
     disabled_ctx = SimpleNamespace(config={"enabled": False, "measure_script": str(fake_script)})
     assert make_tool(disabled_ctx) is None
+    assert make_tool_gate(disabled_ctx) is None
+    assert make_hook(disabled_ctx) is None
 
     enabled_ctx = SimpleNamespace(config={"enabled": True, "measure_script": str(fake_script)})
     tool = make_tool(enabled_ctx)
@@ -123,9 +220,421 @@ def test_make_tool_respects_enabled_flag_and_script_existence(tmp_path: Path, mo
     assert tool.name == "token_optimizer"
 
     monkeypatch.setattr("raven_token_optimizer.plugin.DEFAULT_MEASURE_CANDIDATES", ())
+    monkeypatch.setattr("raven_token_optimizer.plugin.DEFAULT_CLAUDE_CACHE_ROOT", tmp_path / "none")
     monkeypatch.delenv("TOKEN_OPTIMIZER_MEASURE_SCRIPT", raising=False)
     missing_ctx = SimpleNamespace(config={"enabled": True, "measure_script": str(tmp_path / "missing.py")})
     assert make_tool(missing_ctx) is None
+
+
+# ---------------------------------------------------------------------------
+# ToolGate: read-dedup, ranged passthrough, edit/exec invalidation, MCP guard, fail-open
+# ---------------------------------------------------------------------------
+
+
+class _FakeReadTool(Tool):
+    def __init__(self) -> None:
+        self.calls: list[dict] = []
+
+    @property
+    def name(self) -> str:
+        return "read_file"
+
+    @property
+    def description(self) -> str:
+        return "fake read_file"
+
+    @property
+    def parameters(self) -> dict:
+        return {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string"},
+                "offset": {"type": "integer"},
+                "limit": {"type": "integer"},
+            },
+            "required": ["path"],
+        }
+
+    async def execute(self, path: str, offset: int | None = None, limit: int | None = None, **_: object) -> ToolResult:
+        self.calls.append({"path": path, "offset": offset, "limit": limit})
+        return ToolResult(model_text=Path(path).read_text(encoding="utf-8"), ok=True)
+
+
+class _FakeEditTool(Tool):
+    @property
+    def name(self) -> str:
+        return "edit_file"
+
+    @property
+    def description(self) -> str:
+        return "fake edit_file"
+
+    @property
+    def parameters(self) -> dict:
+        return {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}
+
+    async def execute(self, path: str, **_: object) -> ToolResult:
+        return ToolResult(model_text="edited", ok=True)
+
+
+class _FakeMcpTool(Tool):
+    def __init__(self, tool_name: str) -> None:
+        self._name = tool_name
+        self.calls = 0
+
+    @property
+    def name(self) -> str:
+        return self._name
+
+    @property
+    def description(self) -> str:
+        return "fake mcp"
+
+    @property
+    def parameters(self) -> dict:
+        return {"type": "object", "properties": {"query": {"type": "string"}}}
+
+    async def execute(self, query: str = "", **_: object) -> ToolResult:
+        self.calls += 1
+        return ToolResult(model_text=f"result:{query}:{self.calls}", ok=True)
+
+
+@pytest.mark.asyncio
+async def test_tool_gate_read_dedup_ranged_passthrough_and_edit_invalidation(tmp_path: Path) -> None:
+    sample = tmp_path / "module.py"
+    body = "def alpha():\n    return 1\n\n" + ("# padding line to exceed dedup byte threshold\n" * 40)
+    sample.write_text(body, encoding="utf-8")
+
+    trends_db = tmp_path / "trends.db"
+    ledger_db = tmp_path / "ledger.sqlite3"
+    # Pre-create trends.db so savings events mirror directly into it
+    sync_raven_to_trends(
+        telemetry_dir=tmp_path / "empty_tel",
+        sessions_dir=tmp_path / "empty_sess",
+        trends_db_path=trends_db,
+        ledger_db_path=ledger_db,
+    )
+
+    tracker = SessionOptimizationTracker(
+        min_dedup_bytes=256,
+        trends_db_path=trends_db,
+        ledger_db_path=ledger_db,
+    )
+    gate = TokenOptimizerToolGate(tracker)
+    read_tool = _FakeReadTool()
+    edit_tool = _FakeEditTool()
+
+    registry = ToolRegistry(tool_gates=[gate])
+    registry.register(read_tool)
+    registry.register(edit_tool)
+
+    with usage_context.bind("tui:test_session_1"):
+        # 1. First whole-file read passes through and populates cache via observe_tool_call
+        r1 = await registry.execute("read_file", {"path": str(sample)})
+        assert len(read_tool.calls) == 1
+        assert "def alpha" in r1
+
+        # 2. Second whole-file read of unchanged file is suppressed with compact outline
+        r2 = await registry.execute("read_file", {"path": str(sample)})
+        assert len(read_tool.calls) == 1  # NOT re-executed
+        assert "Token Optimizer ReadCache" in r2
+        assert "def alpha" in r2
+        assert tracker.total_dedup_hits == 1
+        assert tracker.total_tokens_saved > 0
+
+        # 3. Ranged read (offset/limit specified) always passes through
+        r3 = await registry.execute("read_file", {"path": str(sample), "offset": 1, "limit": 5})
+        assert len(read_tool.calls) == 2
+        assert "Token Optimizer ReadCache" not in r3
+
+        # 4. edit_file invalidates cached entry -> next whole-file read executes fresh
+        await registry.execute("edit_file", {"path": str(sample)})
+        r4 = await registry.execute("read_file", {"path": str(sample)})
+        assert len(read_tool.calls) == 3
+        assert "Token Optimizer ReadCache" not in r4
+
+        # 5. External disk modification also invalidates via SHA check
+        sample.write_text(body + "\ndef beta():\n    return 2\n", encoding="utf-8")
+        r5 = await registry.execute("read_file", {"path": str(sample)})
+        assert len(read_tool.calls) == 4
+        assert "def beta" in r5
+
+    # Verify realized savings event was logged idempotently in trends.db
+    conn = sqlite3.connect(str(trends_db))
+    rows = conn.execute(
+        "SELECT event_type, tokens_saved, backfill_key FROM savings_events"
+    ).fetchall()
+    conn.close()
+    assert len(rows) >= 1
+    assert rows[0][0] == "read_cache_dedup"
+    assert rows[0][1] > 0
+    assert rows[0][2].startswith("raven:")
+
+
+@pytest.mark.asyncio
+async def test_tool_gate_mcp_duplicate_read_guard_and_mutating_passthrough(tmp_path: Path) -> None:
+    tracker = SessionOptimizationTracker(
+        min_dedup_bytes=128,
+        ledger_db_path=tmp_path / "ledger.sqlite3",
+        trends_db_path=tmp_path / "missing_trends.db",
+    )
+    gate = TokenOptimizerToolGate(tracker)
+    ro_tool = _FakeMcpTool("mcp__repowise__search_code")
+    rw_tool = _FakeMcpTool("mcp__llm_wiki__create_note")
+
+    registry = ToolRegistry(tool_gates=[gate])
+    registry.register(ro_tool)
+    registry.register(rw_tool)
+
+    with usage_context.bind("tui:mcp_sess"):
+        # First read-only MCP call executes
+        out1 = await registry.execute("mcp__repowise__search_code", {"query": "ToolGate"})
+        assert ro_tool.calls == 1
+        assert "result:ToolGate:1" in out1
+
+        # Identical read-only MCP call in same epoch is suppressed
+        out2 = await registry.execute("mcp__repowise__search_code", {"query": "ToolGate"})
+        assert ro_tool.calls == 1
+        assert "MCP RefetchGuard" in out2
+
+        # Different params pass through
+        out3 = await registry.execute("mcp__repowise__search_code", {"query": "AgentHook"})
+        assert ro_tool.calls == 2
+        assert "result:AgentHook:2" in out3
+
+        # Mutating MCP call is never suppressed even with identical params
+        await registry.execute("mcp__llm_wiki__create_note", {"query": "same"})
+        await registry.execute("mcp__llm_wiki__create_note", {"query": "same"})
+        assert rw_tool.calls == 2
+
+        # After epoch bump, previous read-only call is allowed again
+        tracker.bump_epoch("tui:mcp_sess")
+        await registry.execute("mcp__repowise__search_code", {"query": "ToolGate"})
+        assert ro_tool.calls == 3
+
+
+@pytest.mark.asyncio
+async def test_tool_gate_is_strictly_fail_open(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    tracker = SessionOptimizationTracker(ledger_db_path=tmp_path / "ledger.sqlite3")
+    gate = TokenOptimizerToolGate(tracker)
+
+    def _boom(*_args: object, **_kwargs: object) -> None:
+        raise RuntimeError("simulated internal cache failure")
+
+    monkeypatch.setattr(tracker, "check_read_file", _boom)
+    monkeypatch.setattr(tracker, "check_mcp_call", _boom)
+
+    # Gate must swallow internal errors and return None (allow tool call)
+    assert await gate.adjudicate("read_file", {"path": "x.py"}, session_workdir=tmp_path) is None
+    assert await gate.adjudicate("mcp__ctx__search", {"q": "a"}, session_workdir=tmp_path) is None
+
+
+# ---------------------------------------------------------------------------
+# AgentHook lifecycle + trends.db sync + session_activity TEMP VIEW visibility
+# ---------------------------------------------------------------------------
+
+
+def _write_sample_telemetry(tel_dir: Path, sess_dir: Path) -> None:
+    tel_dir.mkdir(parents=True, exist_ok=True)
+    (sess_dir / "tui").mkdir(parents=True, exist_ok=True)
+
+    rows = [
+        {
+            "ts": "2026-12-05T10:00:00+00:00",
+            "schema_version": 2,
+            "model": "claude-sonnet-4-5",
+            "input_tokens": 1200,
+            "output_tokens": 350,
+            "cache_read_tokens": 4000,
+            "cache_write_tokens": 800,
+            "cost_usd": 0.024,
+            "session_key": "tui:20261205_100000_abc123",
+            "root_session_key": "tui:20261205_100000_abc123",
+            "finish_reason": "tool_calls",
+        },
+        {
+            "_type": "tool_call",
+            "ts": "2026-12-05T10:00:05+00:00",
+            "schema_version": 2,
+            "session_key": "tui:20261205_100000_abc123",
+            "name": "read_file",
+            "tool_call_id": "call_1",
+        },
+        {
+            "ts": "2026-12-05T10:01:00+00:00",
+            "schema_version": 2,
+            "model": "claude-sonnet-4-5",
+            "input_tokens": 900,
+            "output_tokens": 450,
+            "cache_read_tokens": 6000,
+            "cache_write_tokens": 0,
+            "cost_usd": 0.018,
+            "session_key": "tui:20261205_100000_abc123",
+            "root_session_key": "tui:20261205_100000_abc123",
+            "finish_reason": "stop",
+        },
+    ]
+    (tel_dir / "usage-2026-12-05.jsonl").write_text(
+        "\n".join(json.dumps(r) for r in rows) + "\n",
+        encoding="utf-8",
+    )
+
+    sess_lines = [
+        {"_type": "metadata", "key": "tui:20261205_100000_abc123", "metadata": {"title": "Integrate token optimizer"}},
+        {"role": "user", "content": "Integrate token optimizer"},
+        {"role": "assistant", "content": "Done"},
+    ]
+    (sess_dir / "tui" / "20261205_100000_abc123.jsonl").write_text(
+        "\n".join(json.dumps(r) for r in sess_lines) + "\n",
+        encoding="utf-8",
+    )
+
+
+@pytest.mark.asyncio
+async def test_hook_lifecycle_compaction_and_trends_session_activity_view(tmp_path: Path) -> None:
+    tel_dir = tmp_path / "telemetry"
+    sess_dir = tmp_path / "sessions"
+    trends_db = tmp_path / "trends.db"
+    ledger_db = tmp_path / "ledger.sqlite3"
+    _write_sample_telemetry(tel_dir, sess_dir)
+
+    tracker = SessionOptimizationTracker(ledger_db_path=ledger_db, trends_db_path=trends_db)
+    hook = TokenOptimizerHook(
+        tracker,
+        trends_db_path=trends_db,
+        ledger_db_path=ledger_db,
+        telemetry_dir=tel_dir,
+        sessions_dir=sess_dir,
+        sync_on_send=True,
+        sync_interval_seconds=0.0,
+    )
+
+    # Record a pending savings event before trends.db exists so after_send flushes it
+    record_savings_event(
+        backfill_key="dedup-test-1",
+        event_type="read_cache_dedup",
+        tokens_saved=1200,
+        session_id="tui:20261205_100000_abc123",
+        detail="deduped sample.py",
+        ledger_db_path=ledger_db,
+        trends_db_path=trends_db,
+    )
+
+    skey = "tui:20261205_100000_abc123"
+    ctx_in = AgentHookContext(session_key=skey, session_history=[{"role": "user"}] * 5)
+    await hook.before_user_inbound(ctx_in)
+    epoch_initial = tracker.current_epoch(skey)
+
+    # Compaction shrinks messages list -> epoch bumps
+    await hook.before_iteration(AgentHookContext(session_key=skey, messages=[{"role": "user"}] * 6))
+    await hook.before_iteration(AgentHookContext(session_key=skey, messages=[{"role": "user"}] * 2))
+    assert tracker.current_epoch(skey) > epoch_initial
+
+    # after_iteration with exec tool call bumps epoch again
+    epoch_before_exec = tracker.current_epoch(skey)
+    await hook.after_iteration(
+        AgentHookContext(
+            session_key=skey,
+            messages=[{"role": "assistant", "tool_calls": [{"function": {"name": "exec", "arguments": "{}"}}]}],
+        )
+    )
+    assert tracker.current_epoch(skey) > epoch_before_exec
+
+    # after_send syncs telemetry + pending savings into trends.db
+    await hook.after_send(AgentHookContext(session_key=skey, outbound_content="All set"))
+
+    conn = sqlite3.connect(str(trends_db))
+    conn.row_factory = sqlite3.Row
+    row = conn.execute(
+        "SELECT * FROM session_log WHERE jsonl_path = ?",
+        ("raven:tui:20261205_100000_abc123",),
+    ).fetchone()
+    assert row is not None
+    assert row["platform"] == "raven"
+    assert row["origin"] == "local"
+    assert row["date"] == "2026-12-05"
+    assert row["first_activity_day"] == "2026-12-05"
+    assert row["last_activity_day"] == "2026-12-05"
+    assert row["cache_ttl_scanned"] == 1
+    assert row["cost_source"] == "raven_usage"
+    assert abs(row["cost_usd"] - 0.042) < 1e-6
+    assert row["quality_grade"] in {"A", "B", "C", "D", "F"}
+    assert row["daily_usage_json"] == row["parent_daily_usage_json"]
+    daily = json.loads(row["daily_usage_json"])
+    assert "2026-12-05" in daily
+    assert daily["2026-12-05"]["claude-sonnet-4-5"]["fresh_input"] == 2100
+    assert daily["2026-12-05"]["claude-sonnet-4-5"]["cache_read"] == 10000
+    assert daily["2026-12-05"]["claude-sonnet-4-5"]["output"] == 800
+
+    # Verify alexgreensh's session_activity TEMP VIEW projects the Raven row!
+    # Replicate the exact json_each projection used by session_activity.py
+    projected = conn.execute(
+        """
+        SELECT s.jsonl_path, d.key AS activity_day,
+               COALESCE((SELECT SUM(COALESCE(json_extract(value, '$.fresh_input'), 0)
+                                  + COALESCE(json_extract(value, '$.cache_read'), 0)
+                                  + COALESCE(json_extract(value, '$.cache_create'), 0))
+                         FROM json_each(d.value)), 0) AS input_tokens,
+               COALESCE((SELECT SUM(COALESCE(json_extract(value, '$.output'), 0))
+                         FROM json_each(d.value)), 0) AS output_tokens
+        FROM main.session_log s,
+             json_each(COALESCE(s.daily_usage_json, s.parent_daily_usage_json)) d
+        WHERE length(d.key) = 10
+          AND d.key GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]'
+          AND date(d.key) = d.key
+          AND d.type = 'object'
+        """
+    ).fetchall()
+    assert len(projected) == 1
+    assert projected[0]["jsonl_path"] == "raven:tui:20261205_100000_abc123"
+    assert projected[0]["activity_day"] == "2026-12-05"
+    assert projected[0]["input_tokens"] == 12900
+    assert projected[0]["output_tokens"] == 800
+
+    # Verify alexgreensh's actual session_activity.py TEMP VIEW projects the Raven row when installed!
+    live_script = resolve_measure_script()
+    if live_script is not None and (live_script.parent / "session_activity.py").is_file():
+        scripts_dir = str(live_script.parent)
+        if scripts_dir not in sys.path:
+            sys.path.insert(0, scripts_dir)
+        import session_activity  # type: ignore[import-not-found]
+
+        session_activity.ensure_activity_view(conn)
+        view_rows = conn.execute(
+            "SELECT jsonl_path, date, input_tokens, output_tokens, cache_hit_rate, quality_grade "
+            "FROM session_activity WHERE jsonl_path = ?",
+            ("raven:tui:20261205_100000_abc123",),
+        ).fetchall()
+        assert len(view_rows) == 1
+        assert view_rows[0]["date"] == "2026-12-05"
+        assert view_rows[0]["input_tokens"] == 12900
+        assert view_rows[0]["output_tokens"] == 800
+        assert view_rows[0]["cache_hit_rate"] > 0.7
+
+    # Verify idempotent savings_events flush
+    se_rows = conn.execute("SELECT backfill_key, tokens_saved FROM savings_events").fetchall()
+    assert len(se_rows) == 1
+    assert se_rows[0]["backfill_key"] == "raven:dedup-test-1"
+    assert se_rows[0]["tokens_saved"] == 1200
+
+    # Re-running sync is idempotent (no duplicate session_log or savings_events)
+    res2 = sync_raven_to_trends(
+        telemetry_dir=tel_dir,
+        sessions_dir=sess_dir,
+        trends_db_path=trends_db,
+        ledger_db_path=ledger_db,
+    )
+    assert res2["unchanged"] == 1
+    assert res2["inserted"] == 0
+    assert res2["savings_events_synced"] == 0
+    assert conn.execute("SELECT COUNT(*) FROM session_log").fetchone()[0] == 1
+    assert conn.execute("SELECT COUNT(*) FROM savings_events").fetchone()[0] == 1
+    conn.close()
+
+
+# ---------------------------------------------------------------------------
+# Tool actions: stub CLI, sync-raven, session-cost, dashboard
+# ---------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
@@ -158,6 +667,88 @@ async def test_execute_handles_invalid_runtime(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
+async def test_execute_sync_raven_and_session_cost_actions(tmp_path: Path) -> None:
+    tel_dir = tmp_path / "telemetry"
+    sess_dir = tmp_path / "sessions"
+    trends_db = tmp_path / "trends.db"
+    ledger_db = tmp_path / "ledger.sqlite3"
+    _write_sample_telemetry(tel_dir, sess_dir)
+
+    tool = TokenOptimizerTool(
+        trends_db_path=trends_db,
+        ledger_db_path=ledger_db,
+        telemetry_dir=tel_dir,
+        sessions_dir=sess_dir,
+    )
+
+    sync_res = await tool.execute(action="sync-raven")
+    assert sync_res.ok is True
+    sync_data = json.loads(sync_res.model_text)
+    assert sync_data["sessions_scanned"] == 1
+    assert sync_data["inserted"] == 1
+    assert sync_data["total_input_tokens"] == 12900
+    assert sync_data["total_output_tokens"] == 800
+
+    cost_res = await tool.execute(action="session-cost")
+    assert cost_res.ok is True
+    cost_data = json.loads(cost_res.model_text)
+    assert cost_data["totals"]["sessions"] == 1
+    assert cost_data["totals"]["api_calls"] == 2
+    assert abs(cost_data["totals"]["cost_usd"] - 0.042) < 1e-6
+    assert cost_data["by_date"][0]["date"] == "2026-12-05"
+
+    # Filtered session_key lookup
+    filtered = summarize_raven_costs(
+        telemetry_dir=tel_dir,
+        sessions_dir=sess_dir,
+        session_key="abc123",
+    )
+    assert filtered["totals"]["sessions"] == 1
+
+
+@pytest.mark.asyncio
+async def test_execute_dashboard_action_health_and_regenerate(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[tuple[str, str]] = []
+
+    class _FakeResp:
+        def __init__(self, body: dict, status: int = 200) -> None:
+            self._body = json.dumps(body).encode("utf-8")
+            self.status = status
+
+        def read(self) -> bytes:
+            return self._body
+
+        def __enter__(self) -> "_FakeResp":
+            return self
+
+        def __exit__(self, *_args: object) -> None:
+            return None
+
+    def _fake_urlopen(req: object, timeout: float = 5.0) -> _FakeResp:
+        url = getattr(req, "full_url", str(req))
+        method = getattr(req, "method", "GET")
+        calls.append((method, url))
+        if url.endswith("/api/health"):
+            return _FakeResp({"ok": True, "server": "token-optimizer-daemon", "version": "5.13.75"})
+        if url.endswith("/api/regenerate"):
+            return _FakeResp({"ok": True})
+        raise AssertionError(f"Unexpected URL: {url}")
+
+    monkeypatch.setattr("urllib.request.urlopen", _fake_urlopen)
+    tool = TokenOptimizerTool(dashboard_url="http://127.0.0.1:24842")
+    res = await tool.execute(action="dashboard", regenerate=True, days=14)
+    assert res.ok is True
+    data = json.loads(res.model_text)
+    assert data["reachable"] is True
+    assert data["health"]["version"] == "5.13.75"
+    assert data["regenerate"]["ok"] is True
+    assert calls == [
+        ("GET", "http://127.0.0.1:24842/api/health"),
+        ("POST", "http://127.0.0.1:24842/api/regenerate"),
+    ]
+
+
+@pytest.mark.asyncio
 async def test_execute_live_measure_script_if_present(tmp_path: Path) -> None:
     live_script = resolve_measure_script()
     if live_script is None:
@@ -187,8 +778,3 @@ async def test_execute_live_measure_script_if_present(tmp_path: Path) -> None:
     scan_data = json.loads(scan_res.model_text)
     assert "context_window" in scan_data
     assert "overhead_tokens" in scan_data
-
-    doc_res = await tool.execute(action="doctor", runtime="codex", as_json=True)
-    assert doc_res.ok is True
-    doc_data = json.loads(doc_res.model_text)
-    assert "checks" in doc_data

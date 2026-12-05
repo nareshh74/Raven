@@ -196,6 +196,7 @@ dev = [
     "ppt-engine",
     "design-engine",
     "raven-skill-kernel",
+    "raven-token-optimizer",
 ]
 eval = [
     # benchmarks/proactivity_eval PROBE adapter (deprioritized stretch test) needs
@@ -286,6 +287,7 @@ everos-memory = { workspace = true }
 ppt-engine = { workspace = true }
 design-engine = { workspace = true }
 raven-skill-kernel = { workspace = true }
+raven-token-optimizer = { workspace = true }
 everos-cloud-memory = { workspace = true }
 
 [tool.uv]
@@ -436,7 +438,7 @@ target-version = "py312"
 # The distributables beside the host wheel are first-party to this repo's
 # lint: without their root here, ruff reads `raven_everos` as a third-party
 # package and wants its imports in another block than `raven`'s.
-src = [".", "plugins-dist/everos-memory", "plugins-dist/everos-cloud-memory", "plugins-dist/ppt-engine", "plugins-dist/design-engine", "plugins-dist/raven-skill-kernel"]
+src = [".", "plugins-dist/everos-memory", "plugins-dist/everos-cloud-memory", "plugins-dist/ppt-engine", "plugins-dist/design-engine", "plugins-dist/raven-skill-kernel", "plugins-dist/token-optimizer"]
 extend-exclude = [
     # Byte snapshots of the retired vendored fork: the records the parity
     # guards compare against. Reformatting a record destroys its fidelity.

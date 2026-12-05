@@ -875,10 +875,11 @@ function Install-Raven([string]$UvPath, [string]$NodePath) {
         # `engine` block in each agents/<product>/subagent.json and disables the
         # row when that package is not importable where raven runs. Without
         # these two the products are listed and cannot be dispatched to.
-        $enginePlugins = @(
-            "--with-editable", (Join-Path $scriptDir "plugins-dist\design-engine"),
-            "--with-editable", (Join-Path $scriptDir "plugins-dist\ppt-engine")
-        )
+    $enginePlugins = @(
+        "--with-editable", (Join-Path $scriptDir "plugins-dist\design-engine"),
+        "--with-editable", (Join-Path $scriptDir "plugins-dist\ppt-engine"),
+        "--with-editable", (Join-Path $scriptDir "plugins-dist\token-optimizer")
+    )
         # Install all channel adapters by default; fall back to base raven if
         # the umbrella extra fails to build on this platform, so one broken
         # channel SDK cannot block the whole install. Four rungs, dropping one
