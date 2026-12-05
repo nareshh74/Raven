@@ -44,9 +44,8 @@ from typing import TYPE_CHECKING, Any, Protocol
 from loguru import logger
 
 from raven.agent import workdir
-from raven.agent.decision_model import select_specialist_with_decision_model
+from raven.agent.subagent.assignment import assign_specialist
 from raven.agent.subagent.backends.base import IN_SUBAGENT_RUN, filter_run_kwargs, optional_keyword
-from raven.agent.subagent.builtin_agents import GENERIC_AGENT
 from raven.agent.subagent.dag_adjudication import (
     ABANDON,
     REASSIGN,
@@ -1573,53 +1572,44 @@ class SubAgentDagTool(Tool):
             return nodes
         roster_text = self._registry.roster_text()
         resolved: list[dict] = list(nodes)
-        pending: list[tuple[int, dict, str]] = []
+        pending: list[tuple[int, dict, str, str | None, str]] = []
         for idx, raw in enumerate(nodes):
             if not isinstance(raw, dict):
                 continue
             val = raw.get("subagent")
             if isinstance(val, str):
                 val = val.strip()
-            if val is not None and val != "" and val != "auto":
-                continue
+            requested = val if isinstance(val, str) and val and val != "auto" else None
             pinned = self._pinned_node_agent(conversation, raw.get("instance"))
+            node_id = str(raw.get("id") or "")
             if pinned is not None:
                 resolved[idx] = {**raw, "subagent": pinned}
                 continue
             summary = str(raw.get("node_summary") or raw.get("nodeSummary") or "").strip()
             prompt = str(raw.get("prompt_template") or raw.get("promptTemplate") or "").strip()
             parts = [p for p in (task_summary.strip(), summary, prompt) if p]
-            pending.append((idx, raw, "\n\n".join(parts)))
+            pending.append((idx, raw, "\n\n".join(parts), requested, node_id))
 
         if not pending:
             return resolved
 
         sem = asyncio.Semaphore(8)
 
-        async def _select_one(task_text: str) -> str | None:
+        async def _select_one(task_text: str, requested: str | None, node_id: str) -> str | None:
             async with sem:
-                return await select_specialist_with_decision_model(
-                    binding,
-                    task_text,
-                    roster_text,
-                    enabled_names,
+                return await assign_specialist(
+                    binding, kind="dag_node", call_id=node_id, requested=requested,
+                    task_text=task_text, roster_text=roster_text, names=enabled_names,
                 )
 
-        choices = await asyncio.gather(*(_select_one(task_text) for _, _, task_text in pending))
-        for (idx, raw, _), chosen in zip(pending, choices):
-            if chosen is not None and chosen not in enabled_names:
-                chosen = None
-            if chosen is None and GENERIC_AGENT in enabled_names:
-                chosen = GENERIC_AGENT
+        choices = await asyncio.gather(*(_select_one(t, r, n) for _, _, t, r, n in pending))
+        for (idx, raw, *_), chosen in zip(pending, choices):
+            updated = dict(raw)
             if chosen is not None:
-                updated = dict(raw)
                 updated["subagent"] = chosen
-                resolved[idx] = updated
-            else:
-                updated = dict(raw)
-                if isinstance(updated.get("subagent"), str) and updated["subagent"].strip() == "auto":
-                    updated["subagent"] = ""
-                resolved[idx] = updated
+            elif isinstance(updated.get("subagent"), str) and updated["subagent"].strip() == "auto":
+                updated["subagent"] = ""
+            resolved[idx] = updated
         return resolved
 
     def _node_schema(self) -> dict[str, Any]:
