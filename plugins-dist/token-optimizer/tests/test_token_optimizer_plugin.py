@@ -1202,3 +1202,122 @@ def test_aggregates_keep_non_raven_rows_accurate(tmp_path: Path) -> None:
     assert c.execute("SELECT invocations FROM skill_daily WHERE date='2026-12-03' AND skill='sk'").fetchone()[0] == 2
     assert c.execute("SELECT spawn_count FROM subagent_daily WHERE date='2026-12-03' AND agent_type='ag'").fetchone()[0] == 1
     c.close()
+
+
+def _aggregate_tables(path: Path) -> None:
+    c = sqlite3.connect(str(path))
+    c.executescript(
+        """
+        CREATE TABLE daily_stats (date TEXT PRIMARY KEY, session_count INTEGER, total_input INTEGER,
+            total_output INTEGER, total_duration REAL, avg_cache_hit REAL, avg_quality_score REAL, worst_grade TEXT);
+        CREATE TABLE model_daily (date TEXT, model TEXT, total_tokens INTEGER, PRIMARY KEY(date, model));
+        CREATE TABLE skill_daily (date TEXT, skill TEXT, session_count INTEGER, invocations INTEGER, PRIMARY KEY(date, skill));
+        CREATE TABLE subagent_daily (date TEXT, agent_type TEXT, spawn_count INTEGER, PRIMARY KEY(date, agent_type));
+        """
+    )
+    c.commit()
+    c.close()
+
+
+def test_rebuild_matches_upstream_duration_and_model_buckets(tmp_path: Path) -> None:
+    trends = tmp_path / "trends.db"
+    _aggregate_tables(trends)
+    _write_usage(tmp_path / "tel", "2026-12-02", _usage_row("tui:a", "2026-12-02T10:00:00Z", 100))
+    _sync(tmp_path)
+    c = sqlite3.connect(str(trends))
+    usage = {
+        "2026-12-02": {"claude-sonnet-4-6": {"fresh_input": 1, "cache_read": 0, "cache_create": 0, "output": 1}},
+        "2026-12-03": {
+            "claude-sonnet-4-6": {"fresh_input": 10, "cache_read": 0, "cache_create": 0, "output": 2},
+            "claude-sonnet-5": {"fresh_input": 20, "cache_read": 0, "cache_create": 0, "output": 3},
+            "claude-opus-4-7": {"fresh_input": 30, "cache_read": 0, "cache_create": 0, "output": 4},
+            "claude-haiku-4-5-20251001": {"fresh_input": 5, "cache_read": 0, "cache_create": 0, "output": 1},
+        },
+    }
+    metrics = {"2026-12-03": {"duration_minutes": 9}}
+    c.execute(
+        "INSERT INTO session_log (jsonl_path, date, input_tokens, output_tokens, cache_hit_rate, duration_minutes,"
+        " quality_score, quality_grade, skills_json, subagents_json, model_usage_json, platform,"
+        " parent_daily_usage_json, daily_metrics_json)"
+        " VALUES ('claude:1','2026-12-02',100,10,0.6,5,80,'B','{}','{}','{}','claude',?,?)",
+        (json.dumps(usage), json.dumps(metrics)),
+    )
+    c.commit()
+    c.close()
+    _write_usage(tmp_path / "tel", "2026-12-03", _usage_row("tui:b", "2026-12-03T10:00:00Z", 5))
+    _sync(tmp_path)
+    c = sqlite3.connect(str(trends))
+    raven_minutes = c.execute(
+        "SELECT COALESCE(SUM(duration_minutes),0) FROM session_log WHERE platform='raven' AND date='2026-12-03'"
+    ).fetchone()[0]
+    total_duration = c.execute("SELECT total_duration FROM daily_stats WHERE date='2026-12-03'").fetchone()[0]
+    assert total_duration == pytest.approx(9 + raven_minutes)
+    models = dict(c.execute("SELECT model, total_tokens FROM model_daily WHERE date='2026-12-03'"))
+    assert models["sonnet_legacy"] == 12
+    assert models["sonnet"] == 23
+    assert models["opus"] == 34
+    assert models["haiku"] == 6
+    assert not any(k.startswith("claude-") for k in models)
+    c.close()
+
+
+def test_partial_schema_dedupes_backfill_keys_before_unique_index(tmp_path: Path) -> None:
+    trends = tmp_path / "trends.db"
+    c = sqlite3.connect(str(trends))
+    c.executescript(
+        "CREATE TABLE savings_events (id INTEGER PRIMARY KEY AUTOINCREMENT, timestamp TEXT NOT NULL,"
+        " event_type TEXT NOT NULL, tokens_saved INTEGER DEFAULT 0, cost_saved_usd REAL DEFAULT 0.0,"
+        " session_id TEXT, session_uuid TEXT, detail TEXT, model TEXT, unjoinable INTEGER DEFAULT 0,"
+        " origin TEXT, pause_key TEXT, backfill_key TEXT);"
+        "INSERT INTO savings_events (timestamp,event_type,backfill_key)"
+        " VALUES ('t','e','dup'),('t','e','dup'),('t','e',NULL);"
+    )
+    c.commit()
+    c.close()
+    _write_usage(tmp_path / "tel", "2026-12-02", _usage_row("tui:a", "2026-12-02T10:00:00Z", 100))
+    assert _sync(tmp_path)["ok"] is True
+    c = sqlite3.connect(str(trends))
+    assert c.execute("SELECT COUNT(*) FROM savings_events WHERE backfill_key='dup'").fetchone()[0] == 1
+    assert c.execute(
+        "SELECT 1 FROM sqlite_master WHERE name='idx_savings_events_backfill_key'"
+    ).fetchone()
+    c.close()
+
+
+def test_session_cost_uses_recorded_cost_for_daily_rollup(tmp_path: Path) -> None:
+    row = json.loads(_usage_row("tui:a", "2026-12-02T10:00:00Z", 100))
+    row.update(model="unpriced-model-xyz", cost_usd=0.5)
+    _write_usage(tmp_path / "tel", "2026-12-02", json.dumps(row))
+    out = summarize_raven_costs(telemetry_dir=tmp_path / "tel", sessions_dir=tmp_path / "sess")
+    assert out["sessions"][0]["cost_usd"] == pytest.approx(0.5)
+    assert out["by_date"][0]["cost_usd"] == pytest.approx(0.5)
+    assert out["totals"]["cost_usd"] == pytest.approx(0.5)
+
+
+def test_mcp_prefix_ambiguity_passes_through_and_origin_is_authoritative() -> None:
+    from raven_token_optimizer.gate import _is_readonly_mcp_tool
+    from raven.mcp.naming import MCPToolRef
+
+    srv = frozenset({"acme", "acme_delete"})
+    name = "mcp_acme_delete_get_item"
+    assert not _is_readonly_mcp_tool(name, servers=srv)  # two prefixes match: ambiguous
+    # Origin says server=acme, tool=delete_get_item -> mutating verb, never suppressed.
+    assert not _is_readonly_mcp_tool(name, servers=srv, origin=MCPToolRef(name=name, server="acme", tool="delete_get_item"))
+    # Origin says server=acme_delete, tool=get_item -> read-only.
+    assert _is_readonly_mcp_tool(name, servers=srv, origin=MCPToolRef(name=name, server="acme_delete", tool="get_item"))
+
+
+@pytest.mark.asyncio
+async def test_gate_reads_registry_origin(tmp_path: Path) -> None:
+    from raven.mcp.naming import MCPToolRef
+
+    tracker = SessionOptimizationTracker(ledger_db_path=tmp_path / "l.db", trends_db_path=tmp_path / "t.db")
+    tracker.set_mcp_servers(["acme", "acme_delete"])
+    registry = ToolRegistry(tool_gates=[TokenOptimizerToolGate(tracker)])
+    name = "mcp_acme_delete_get_item"
+    tool = _FakeMcpTool(name)
+    registry.register(tool, origin=MCPToolRef(name=name, server="acme", tool="delete_get_item"))
+    with usage_context.bind("tui:native"):
+        await registry.execute(name, {"query": "a"})
+        await registry.execute(name, {"query": "a"})
+    assert tool.calls == 2

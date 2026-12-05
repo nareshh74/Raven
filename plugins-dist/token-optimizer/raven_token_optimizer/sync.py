@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import sqlite3
 import uuid
 from dataclasses import dataclass, field
@@ -126,10 +127,6 @@ CREATE TABLE IF NOT EXISTS savings_events (
     pause_key TEXT,
     backfill_key TEXT
 );
-
-CREATE UNIQUE INDEX IF NOT EXISTS idx_savings_events_backfill_key
-    ON savings_events (backfill_key)
-    WHERE backfill_key IS NOT NULL;
 """
 
 
@@ -200,6 +197,27 @@ def _day_from_ts(ts: datetime | None, fallback_day: str) -> str:
     return fallback_day
 
 
+_SONNET_LEGACY_RE = re.compile(
+    r"(?:^|[^0-9])(?:4[-._]?6|4[-._]?5|4[-._]?0|4|3[-._]?7|3[-._]?5|3)(?:[^0-9]|$)"
+)
+
+
+def _normalize_model_name(model_id: Any) -> str | None:
+    """Mirror upstream ``_normalize_model_name`` so model_daily buckets match."""
+    if not isinstance(model_id, str) or not model_id or model_id.startswith("<"):
+        return None
+    m = model_id.lower()
+    if "fable" in m:
+        return "fable"
+    if "opus" in m:
+        return "opus"
+    if "sonnet" in m:
+        return "sonnet_legacy" if _SONNET_LEGACY_RE.search(m) else "sonnet"
+    if "haiku" in m:
+        return "haiku"
+    return model_id
+
+
 def _estimate_model_cost(
     model: str,
     fresh_input: int,
@@ -259,6 +277,7 @@ class _SessionRollup:
     tool_calls: dict[str, int] = field(default_factory=dict)
     daily_usage: dict[str, dict[str, dict[str, int]]] = field(default_factory=dict)
     daily_calls: dict[str, int] = field(default_factory=dict)
+    daily_cost: dict[str, float] = field(default_factory=dict)
     daily_tools: dict[str, dict[str, int]] = field(default_factory=dict)
     daily_messages: dict[str, int] = field(default_factory=dict)
     model_breakdown: dict[str, dict[str, int]] = field(default_factory=dict)
@@ -288,11 +307,13 @@ class _SessionRollup:
         self.daily_calls[day] = self.daily_calls.get(day, 0) + 1
 
         if cost_usd is not None and cost_usd >= 0:
-            self.cost_usd += float(cost_usd)
+            call_cost = float(cost_usd)
         else:
-            self.cost_usd += _estimate_model_cost(
+            call_cost = _estimate_model_cost(
                 model, fresh_input, output_tokens, cache_read, cache_write
             )
+        self.cost_usd += call_cost
+        self.daily_cost[day] = self.daily_cost.get(day, 0.0) + call_cost
 
         day_models = self.daily_usage.setdefault(day, {})
         bucket = day_models.setdefault(
@@ -629,6 +650,9 @@ def _ensure_trends_tables(conn: sqlite3.Connection) -> None:
     }
     if "session_log" not in tables or "savings_events" not in tables:
         conn.executescript(_MINIMAL_TRENDS_SCHEMA)
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(savings_events)")}
+        if "backfill_key" in cols:
+            _ensure_backfill_index(conn)
 
 
 def _ensure_backfill_index(conn: sqlite3.Connection) -> None:
@@ -888,6 +912,9 @@ def _ensure_rebuild_view(conn: sqlite3.Connection) -> None:
     }
     skills = metric("skills", "skills", cohort("skills_json", "'{}'"))
     agents = metric("subagents", "subagents", cohort("subagents_json", "'{}'"))
+    base["duration_minutes"] = metric(
+        "duration_minutes", "duration_minutes", cohort("duration_minutes", "0")
+    )
     day_ok = (
         "length(d.key)=10 AND d.key GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]' "
         "AND date(d.key)=d.key AND d.type='object'"
@@ -950,7 +977,9 @@ def _rebuild_daily_aggregates(conn: sqlite3.Connection, days: set[str]) -> None:
                 "SELECT model_usage_json, skills_json, subagents_json FROM ro_activity WHERE date = ?", (d,)
             ):
                 for k, v in _load(mj).items():
-                    model[k] = model.get(k, 0) + _num(v)
+                    nk = _normalize_model_name(k)
+                    if nk is not None:
+                        model[nk] = model.get(nk, 0) + _num(v)
                 for k, v in _load(sj).items():
                     sk = skill.setdefault(k, [0, 0])
                     sk[0] += 1
@@ -1282,7 +1311,7 @@ def summarize_raven_costs(
                 d_entry["input_tokens"] += fi + cr + cw
                 d_entry["cache_read_tokens"] += cr
                 d_entry["output_tokens"] += ot
-                d_entry["cost_usd"] += _estimate_model_cost(model, fi, ot, cr, cw)
+            d_entry["cost_usd"] += r.daily_cost.get(day, 0.0)
 
     totals["cost_usd"] = round(totals["cost_usd"], 6)
     daily_list = [

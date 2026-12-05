@@ -384,6 +384,11 @@ class ToolRegistry:
             sorted(tool_gates, key=lambda g: (str(getattr(g, "name", "")), str(getattr(g, "contributed_by", ""))))
         )
         self._builtin_gates: tuple[Any, ...] = tuple(builtin_gates)
+        # A gate may ask for authoritative MCP origins (resolved lazily per call).
+        for gate in self._tool_gates:
+            bind = getattr(gate, "bind_registry", None)
+            if callable(bind):
+                bind(self)
         self._skill_path_advisory_provider: Callable[[str, Mapping[str, Any], str], str] | None = None
         # The strictest permission mode a gate declares it applies, which a
         # run-time ask inside a tool body is held to (raven.permissions.runtime).

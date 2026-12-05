@@ -208,25 +208,35 @@ def _is_mcp_tool(tool_name: str) -> bool:
     return tool_name.startswith("mcp_")
 
 
-def _split_mcp_name(tool_name: str, servers: frozenset[str]) -> tuple[str | None, list[str]]:
+def _split_mcp_name(
+    tool_name: str, servers: frozenset[str], origin: Any = None
+) -> tuple[str | None, list[str]]:
     """Split a registered MCP name into (server, tool tokens).
 
+    Registry origin metadata (``origin.server`` / ``origin.tool``) is authoritative.
     ``mcp__<server>__<tool>`` splits on ``__``. ``mcp_<server>_<tool>`` only splits
-    when the server is positively known; otherwise server is None and tokens are
-    every token after ``mcp_`` (ambiguous).
+    when exactly one configured server prefix matches; zero or several matches
+    (e.g. ``acme`` and ``acme_delete``) leave server None (ambiguous).
     """
     lower = tool_name.lower()
     tok = lambda s: [t for t in re.split(r"[_\-\.]+", s) if t]  # noqa: E731
+    o_server, o_tool = getattr(origin, "server", None), getattr(origin, "tool", None)
+    if isinstance(o_server, str) and o_server and isinstance(o_tool, str) and o_tool:
+        return o_server.lower(), tok(o_tool.lower())
     if lower.startswith("mcp__"):
         parts = lower[5:].split("__", 1)
         if len(parts) == 2:
             return parts[0], tok(parts[1])
         return None, tok(lower[5:])
     rest = lower[4:]
-    for srv in sorted((s.lower() for s in servers), key=len, reverse=True):
+    hits = []
+    for srv in {s.lower() for s in servers}:
         clean = re.sub(r"[^a-z0-9_-]", "_", srv)
         if rest.startswith(clean + "_") and len(rest) > len(clean) + 1:
-            return srv, tok(rest[len(clean) + 1 :])
+            hits.append((srv, clean))
+    if len(hits) == 1:
+        srv, clean = hits[0]
+        return srv, tok(rest[len(clean) + 1 :])
     return None, tok(rest)
 
 
@@ -234,16 +244,18 @@ def _is_readonly_mcp_tool(
     tool_name: str,
     read_only_hint: bool | None = None,
     servers: frozenset[str] = frozenset(),
+    origin: Any = None,
 ) -> bool:
     """True only with positive evidence; unknown/ambiguous names pass through.
 
-    Known server (or ``__`` form): the tool tokens need a read verb and no mutating
-    verb. Unknown server on ``mcp_<a>_<b>``: server/tool boundary is ambiguous, so
-    only a two-token ``mcp_<server>_<verb>`` with a read verb qualifies.
+    Known server (origin, or ``__`` form, or one unambiguous prefix): the tool tokens
+    need a read verb and no mutating verb. Unknown server on ``mcp_<a>_<b>``: the
+    server/tool boundary is ambiguous, so only a two-token ``mcp_<server>_<verb>``
+    with a read verb qualifies.
     """
     if not _is_mcp_tool(tool_name):
         return False
-    server, tokens = _split_mcp_name(tool_name, servers)
+    server, tokens = _split_mcp_name(tool_name, servers, origin)
     if server is None:
         if len(tokens) != 2:
             return False
@@ -309,9 +321,23 @@ class SessionOptimizationTracker:
         self._enable_mcp_refetch_guard = bool(enable_mcp_refetch_guard)
         self._savings_seq = 0
         self._mcp_servers: frozenset[str] = frozenset()
+        self._origin_of: Any = None
         self._pending_savings: list[dict[str, Any]] = []
         self.total_tokens_saved = 0
         self.total_dedup_hits = 0
+
+    def set_origin_lookup(self, lookup: Any) -> None:
+        """Registry ``origin_of``: authoritative server/tool for a registered MCP name."""
+        self._origin_of = lookup
+
+    def _readonly_mcp(self, tool_name: str) -> bool:
+        origin = None
+        if self._origin_of is not None:
+            try:
+                origin = self._origin_of(tool_name)
+            except Exception:
+                origin = None
+        return _is_readonly_mcp_tool(tool_name, servers=self._mcp_servers, origin=origin)
 
     def set_mcp_servers(self, servers: Any) -> None:
         """Known configured MCP server names (authoritative server/tool split)."""
@@ -469,7 +495,7 @@ class SessionOptimizationTracker:
         session_key: str | None = None,
     ) -> str | None:
         """Guard against identical repeated read-only MCP calls within the same epoch."""
-        if not self._enable_mcp_refetch_guard or not _is_readonly_mcp_tool(tool_name, servers=self._mcp_servers):
+        if not self._enable_mcp_refetch_guard or not self._readonly_mcp(tool_name):
             return None
         skey = self.resolve_session_key(session_key)
         mkey = _canonical_mcp_key(tool_name, params)
@@ -562,7 +588,7 @@ class SessionOptimizationTracker:
                 self.bump_epoch(skey, clear_files=True)
                 return
 
-            if _is_readonly_mcp_tool(tool_name, servers=self._mcp_servers):
+            if self._readonly_mcp(tool_name):
                 mkey = _canonical_mcp_key(tool_name, params)
                 with self._lock:
                     bucket = self._mcp_calls.setdefault(skey, {})
@@ -636,6 +662,9 @@ class TokenOptimizerToolGate:
     def __init__(self, tracker: SessionOptimizationTracker) -> None:
         self.tracker = tracker
 
+    def bind_registry(self, registry: Any) -> None:
+        """Called by ToolRegistry so the guard reads authoritative MCP origins."""
+        self.tracker.set_origin_lookup(registry.origin_of)
     async def adjudicate(
         self,
         name: str,

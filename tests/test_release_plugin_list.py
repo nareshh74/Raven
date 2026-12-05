@@ -36,7 +36,7 @@ def _step(text: str, name: str) -> str:
 
 def test_the_release_workflow_lists_exactly_the_beta_publisher_distributions() -> None:
     step = _step(RELEASE_YML, "Write the plugin list")
-    listed = re.findall(r"dist/([a-z_]+)-\*\.whl", step)
+    listed = [n.removeprefix("raven_") for n in re.findall(r"dist/([a-z_]+)-\*\.whl", step)]
     assert listed == [name.replace("-", "_") for name in PLUGIN_DISTRIBUTIONS]
     assert f"-eq {len(PLUGIN_DISTRIBUTIONS)}" in step, "the line count guards a glob that matched nothing"
     for name in PLUGIN_DISTRIBUTIONS:
@@ -85,7 +85,8 @@ def test_the_release_notes_template_matches_the_roster_it_describes() -> None:
     cloud one, which stopped being true the moment that wheel joined the list."""
     template = (ROOT / ".github" / "release-notes-template.md").read_text(encoding="utf-8")
     for name in PLUGIN_DISTRIBUTIONS:
-        assert f"`{name.replace('-', '_')}`" in template, name
+        wheel = name.replace("-", "_")
+        assert f"`{wheel}`" in template or f"`raven_{wheel}`" in template, name
     assert "installs every plugin wheel the release carries" in template
 
 

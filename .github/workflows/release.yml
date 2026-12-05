@@ -180,13 +180,13 @@ jobs:
         run: |
           base="https://github.com/${{ github.repository }}/releases/download/${{ github.ref_name }}"
           : > dist/raven-plugins.txt
-          for whl in dist/everos_memory-*.whl dist/everos_cloud_memory-*.whl dist/design_engine-*.whl dist/ppt_engine-*.whl; do
+          for whl in dist/everos_memory-*.whl dist/everos_cloud_memory-*.whl dist/design_engine-*.whl dist/ppt_engine-*.whl dist/raven_token_optimizer-*.whl; do
             [ -f "$whl" ] || { echo "no wheel matches $whl"; exit 1; }
             name="$(basename "$whl" | cut -d- -f1 | tr _ -)"
             echo "$name @ $base/$(basename "$whl")" >> dist/raven-plugins.txt
           done
           cat dist/raven-plugins.txt
-          test "$(wc -l < dist/raven-plugins.txt)" -eq 4
+          test "$(wc -l < dist/raven-plugins.txt)" -eq 5
 
       # 4d) The release installs itself before anything is published: the wheel,
       #     the constraints, the plugin list and the plugin wheels as one whole,
@@ -215,7 +215,7 @@ jobs:
           wheel="$(ls dist/raven-*-py3-none-any.whl)"
           RAVEN_WHEEL_URL="file://$gate/$(basename "$wheel")" sh -c 'cat install.sh | sh'
           "$UV_TOOL_BIN_DIR/raven" --version
-          "$UV_TOOL_DIR/raven/bin/python" -c "import raven_everos, raven_everos_cloud, raven_design, raven_ppt"
+          "$UV_TOOL_DIR/raven/bin/python" -c "import raven_everos, raven_everos_cloud, raven_design, raven_ppt, raven_token_optimizer"
           "$UV_TOOL_BIN_DIR/raven" web --help >/dev/null
 
       - name: Upload artifacts
