@@ -512,8 +512,18 @@ def _tracker_from_ctx(ctx: Any) -> SessionOptimizationTracker:
         enable_read_dedup=bool(cfg.get("read_dedup_enabled", True)),
         enable_mcp_refetch_guard=bool(cfg.get("mcp_refetch_guard_enabled", True)),
     )
-    tracker.set_mcp_servers(cfg.get("mcp_servers"))
+    tracker.set_mcp_servers(cfg.get("mcp_servers") or _host_mcp_servers())
     return tracker
+
+
+def _host_mcp_servers() -> tuple[str, ...]:
+    """Configured host `tools.mcp_servers` names, so `mcp_<server>_<tool>` splits authoritatively."""
+    try:
+        from raven.config.loader import load_config_cached
+
+        return tuple(load_config_cached().tools.mcp_servers)
+    except Exception:  # fail open: gate falls back to heuristic splitting
+        return ()
 
 
 def make_tool(ctx: Any) -> Tool | None:

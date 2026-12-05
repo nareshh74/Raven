@@ -205,6 +205,17 @@ def test_build_measure_command_rejects_unknown_action(tmp_path: Path) -> None:
         build_measure_command(fake_script, action="rm-rf")
 
 
+def test_gate_uses_host_mcp_servers(monkeypatch: pytest.MonkeyPatch) -> None:
+    import raven.config.loader as loader
+
+    host = SimpleNamespace(tools=SimpleNamespace(mcp_servers={"my_search": object()}))
+    monkeypatch.setattr(loader, "load_config_cached", lambda: host)
+    ctx = SimpleNamespace(config={"enabled": True}, services=SimpleNamespace(workspace="ws-mcp-wiring"))
+    gate = make_tool_gate(ctx)
+    assert gate is not None
+    assert gate.tracker._mcp_servers == frozenset({"my_search"})
+
+
 def test_factories_respect_enabled_flags(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     fake_script = tmp_path / "measure.py"
     fake_script.write_text("print('ok')\n", encoding="utf-8")
