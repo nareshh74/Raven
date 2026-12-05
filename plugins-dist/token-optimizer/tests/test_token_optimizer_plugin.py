@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from datetime import datetime
 import sqlite3
 import sys
 from pathlib import Path
@@ -1380,4 +1381,89 @@ def test_stale_existing_aggregates_rebuilt_once_on_unchanged_session(tmp_path: P
     _sync(tmp_path)  # clean now: incremental skip, no rebuild
     c = sqlite3.connect(str(trends))
     assert c.execute("SELECT 1 FROM model_daily WHERE model='marker'").fetchone()
+    c.close()
+
+
+@pytest.mark.asyncio
+async def test_overlay_without_origin_never_inferred_from_configured_server(tmp_path: Path) -> None:
+    from raven.mcp.naming import MCPToolRef
+
+    tracker = SessionOptimizationTracker(ledger_db_path=tmp_path / "l.db", trends_db_path=tmp_path / "t.db")
+    tracker.set_mcp_servers(["acme"])
+    registry = ToolRegistry(tool_gates=[TokenOptimizerToolGate(tracker)])
+    name = "mcp_acme_get_item"
+    glob = _FakeMcpTool(name)
+    registry.register(glob, origin=MCPToolRef(name=name, server="acme", tool="get_item"))
+    overlay = _FakeMcpTool(name)
+    registry.bind_session_tools("s1", {name: overlay})
+    with registry.session_scope_for("s1"), usage_context.bind("tui:native"):
+        for _ in range(3):
+            await registry.execute(name, {"query": "a"})
+    assert overlay.calls == 3
+    with usage_context.bind("tui:native"):
+        await registry.execute(name, {"query": "a"})
+        await registry.execute(name, {"query": "a"})
+    assert glob.calls == 1
+
+
+def _seed_prefix_session(tmp_path: Path, day_a: str, day_c: str) -> Path:
+    trends = tmp_path / "trends.db"
+    _aggregate_tables(trends)
+    tel = tmp_path / "tel"
+    _write_usage(tel, day_a, _usage_row("tui:old", day_a + "T10:00:00Z", 10))
+    _sync(tmp_path)
+    return trends
+
+
+def test_prefix_row_missing_intermediate_metrics_day_is_backfilled(tmp_path: Path, monkeypatch) -> None:
+    import raven_token_optimizer.sync as sync_mod
+
+    trends = _seed_prefix_session(tmp_path, "2026-12-01", "2026-12-03")
+    real = sync_mod.collect_raven_sessions
+
+    def with_tool_day(**kw):
+        out = real(**kw)
+        for r in out.values():
+            r.daily_usage.setdefault("2026-12-03", {})
+            r.daily_tools["2026-12-02"] = {"read_file": 1}
+        return out
+
+    c = sqlite3.connect(str(trends))
+    c.execute("UPDATE session_log SET daily_metrics_json=NULL")  # pre-fix row
+    c.commit()
+    c.close()
+    led = sqlite3.connect(str(tmp_path / "ledger.sqlite3"))
+    led.execute("DELETE FROM sync_state")
+    led.commit()
+    led.close()
+    monkeypatch.setattr(sync_mod, "collect_raven_sessions", with_tool_day)
+    _sync(tmp_path)
+    c = sqlite3.connect(str(trends))
+    row = c.execute("SELECT daily_metrics_json FROM session_log WHERE jsonl_path='raven:tui:old'").fetchone()[0]
+    assert row is not None and "2026-12-02" in json.loads(row)
+    assert c.execute("SELECT 1 FROM daily_stats WHERE date='2026-12-02'").fetchone()
+    c.close()
+
+
+def test_days_filtered_sync_does_not_persist_global_repair_marker(tmp_path: Path) -> None:
+    trends = _seed_prefix_session(tmp_path, "2026-11-20", "")
+    today = datetime.now().strftime("%Y-%m-%d")
+    _write_usage(tmp_path / "tel", today, _usage_row("tui:new", today + "T10:00:00Z", 10))
+    c = sqlite3.connect(str(trends))
+    c.execute("DELETE FROM model_daily")
+    c.execute("INSERT INTO model_daily VALUES ('2026-11-20','claude-sonnet-4-6',1)")
+    c.commit()
+    c.close()
+    led = sqlite3.connect(str(tmp_path / "ledger.sqlite3"))
+    led.execute("DELETE FROM sync_state")
+    led.commit()
+    led.close()
+    _sync(tmp_path, days=1)
+    led = sqlite3.connect(str(tmp_path / "ledger.sqlite3"))
+    assert led.execute("SELECT 1 FROM sync_state WHERE key='aggregate_version'").fetchone() is None
+    led.close()
+    _sync(tmp_path)
+    c = sqlite3.connect(str(trends))
+    models = {r[0] for r in c.execute("SELECT model FROM model_daily WHERE date='2026-11-20'")}
+    assert "claude-sonnet-4-6" not in models
     c.close()

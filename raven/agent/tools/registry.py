@@ -761,6 +761,11 @@ class ToolRegistry:
             return None
         return self._origins.get(name)
 
+    def is_session_overlay(self, name: str) -> bool:
+        """True when dispatch would run a session-overlay tool instead of the process-wide one."""
+        visible = self._visible(name)
+        return visible is not None and visible is not self._tools.get(name)
+
     def spec_of(self, name: str) -> ToolSpec | None:
         """The admitted shape of a registered tool, or None for a name the door
         never saw (a session overlay tool, or nothing by that name)."""

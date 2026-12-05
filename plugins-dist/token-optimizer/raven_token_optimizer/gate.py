@@ -322,16 +322,25 @@ class SessionOptimizationTracker:
         self._savings_seq = 0
         self._mcp_servers: frozenset[str] = frozenset()
         self._origin_of: Any = None
+        self._is_overlay: Any = None
         self._pending_savings: list[dict[str, Any]] = []
         self.total_tokens_saved = 0
         self.total_dedup_hits = 0
 
-    def set_origin_lookup(self, lookup: Any) -> None:
-        """Registry ``origin_of``: authoritative server/tool for a registered MCP name."""
+    def set_origin_lookup(self, lookup: Any, is_overlay: Any = None) -> None:
+        """Registry ``origin_of`` / ``is_session_overlay`` for the tool dispatch selects."""
         self._origin_of = lookup
+        self._is_overlay = is_overlay
 
     def _readonly_mcp(self, tool_name: str) -> bool:
         origin = None
+        try:
+            overlay = bool(self._is_overlay(tool_name)) if self._is_overlay else False
+        except Exception:
+            overlay = False
+        if overlay:
+            # Session/ACP tool: provenance unknown, never infer from the name.
+            return False
         if self._origin_of is not None:
             try:
                 origin = self._origin_of(tool_name)
@@ -664,7 +673,7 @@ class TokenOptimizerToolGate:
 
     def bind_registry(self, registry: Any) -> None:
         """Called by ToolRegistry so the guard reads authoritative MCP origins."""
-        self.tracker.set_origin_lookup(registry.origin_of)
+        self.tracker.set_origin_lookup(registry.origin_of, getattr(registry, "is_session_overlay", None))
     async def adjudicate(
         self,
         name: str,

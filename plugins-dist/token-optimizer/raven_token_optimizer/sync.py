@@ -1103,6 +1103,7 @@ def sync_raven_to_trends(
                 fp_src = json.dumps(
                     {
                         "daily_usage_json": payload["daily_usage_json"],
+                        "daily_metrics_json": payload.get("daily_metrics_json"),
                         "tool_calls_json": payload["tool_calls_json"],
                         "api_calls": payload["api_calls"],
                         "message_count": payload["message_count"],
@@ -1223,11 +1224,12 @@ def sync_raven_to_trends(
                         [(i,) for i in synced_ids],
                     )
                 _rebuild_daily_aggregates(tconn, touched_days)
-                lconn.execute(
-                    "INSERT INTO sync_state (key, value) VALUES ('aggregate_version', ?) "
-                    "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-                    (_AGGREGATE_VERSION,),
-                )
+                if days is None:  # a date-filtered sync has not repaired every session
+                    lconn.execute(
+                        "INSERT INTO sync_state (key, value) VALUES ('aggregate_version', ?) "
+                        "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                        (_AGGREGATE_VERSION,),
+                    )
                 tconn.execute("COMMIT")
             lconn.execute("COMMIT")
         except BaseException:
