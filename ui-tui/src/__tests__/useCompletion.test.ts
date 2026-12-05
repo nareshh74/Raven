@@ -4,9 +4,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import type { SlashCommand } from '../app/slash/types.js'
 import type { GatewayClient } from '../gatewayClientStub.js'
+import type { SlashCatalog } from '../types.js'
 
 import { SLASH_COMMANDS } from '../app/slash/registry.js'
-import { completionRequestForInput, slashCompletions, useCompletion } from '../hooks/useCompletion.js'
+import { catalogSkillCommands, completionRequestForInput, slashCompletions, useCompletion } from '../hooks/useCompletion.js'
 
 describe('completionRequestForInput', () => {
   it('returns null for slash commands (handled locally now)', () => {
@@ -285,14 +286,16 @@ function HookSpy({
   input,
   blocked,
   gw,
+  catalog,
   out
 }: {
   input: string
   blocked: boolean
   gw: GatewayClient
+  catalog?: null | SlashCatalog
   out: { completions: { display: string }[]; gwCallCount: number }
 }) {
-  const { completions } = useCompletion(input, blocked, gw)
+  const { completions } = useCompletion(input, blocked, gw, catalog)
 
   out.completions = completions
   out.gwCallCount = (gw.request as ReturnType<typeof vi.fn>).mock.calls.length
@@ -334,5 +337,29 @@ describe('useCompletion slash branch — no complete.slash RPC', () => {
     await vi.runAllTimersAsync()
 
     expect(gw.request).toHaveBeenCalledWith('complete.path', expect.objectContaining({ word: './src/' }))
+  })
+
+  it('merges catalog.skillCommands into slash completions only when skillEngineMode is v2', async () => {
+    const gw = { request: vi.fn(() => Promise.resolve(null)) } as unknown as GatewayClient
+    const v2Catalog: SlashCatalog = {
+      canon: {},
+      categories: [],
+      pairs: [],
+      skillCount: 1,
+      skillEngineMode: 'v2',
+      skillCommands: [{ name: 'caveman', kind: 'skill', description: 'Terse answers' }],
+      sub: {}
+    }
+    const legacyCatalog: SlashCatalog = { ...v2Catalog, skillEngineMode: 'legacy' }
+
+    expect(catalogSkillCommands(legacyCatalog)).toEqual([])
+    expect(catalogSkillCommands(v2Catalog).map(c => c.name)).toEqual(['caveman'])
+
+    const out = { completions: [] as { display: string }[], gwCallCount: 0 }
+    const { rerender } = render(React.createElement(HookSpy, { input: '/cav', blocked: false, gw, catalog: v2Catalog, out }))
+    await vi.runAllTimersAsync()
+    rerender(React.createElement(HookSpy, { input: '/cav', blocked: false, gw, catalog: v2Catalog, out }))
+
+    expect(out.completions.some(c => c.display === '/caveman')).toBe(true)
   })
 })

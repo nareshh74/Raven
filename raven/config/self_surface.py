@@ -642,7 +642,7 @@ SECTIONS: tuple[Section, ...] = (
             Setting("skillForge.budgets.startupMetadataMaxPct", "Startup metadata window fraction", "float", _E.INERT, low=0, high=1),
             Setting("skillForge.budgets.startupMetadataFallbackChars", "Fallback metadata character limit", "int", _E.INERT, low=0),
             Setting("skillForge.budgets.startupMetadataMaxTokens", "Startup metadata token limit", "int", _E.INERT, low=0),
-            Setting("skillForge.budgets.explicitStackMax", "Explicit skill stack limit", "int", _E.INERT, low=0),
+            Setting("skillForge.budgets.explicitStackMax", "Explicit skill stack limit", "int", _E.NEXT_TURN, low=0),
             Setting("skillForge.budgets.sessionStartSkills", "Skills loaded at session start", "list", _E.INERT),
             Setting("skillForge.budgets.sessionStartWarnTokens", "Startup skill warning threshold", "int", _E.INERT, low=0),
             Setting("skillForge.budgets.autoInjectMaxPerTurn", "Automatic skill limit per turn", "int", _E.INERT, low=0),

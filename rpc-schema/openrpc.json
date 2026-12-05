@@ -8306,6 +8306,25 @@
             },
             "warning": {
               "type": "string"
+            },
+            "action": {
+              "type": "string"
+            },
+            "message": {
+              "type": "string"
+            },
+            "error_code": {
+              "type": "string"
+            },
+            "disambiguation_choices": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "skill_input_resolution": {
+              "type": "object",
+              "additionalProperties": true
             }
           },
           "required": [
@@ -10659,6 +10678,22 @@
             },
             "message": {
               "type": "string"
+            },
+            "notice": {
+              "type": "string"
+            },
+            "error_code": {
+              "type": "string"
+            },
+            "disambiguation_choices": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "skill_input_resolution": {
+              "type": "object",
+              "additionalProperties": true
             }
           },
           "required": [
@@ -15872,6 +15907,18 @@
           "warning": {
             "type": "string",
             "description": "Optional warning pushed to TUI activity strip (e.g. 'skill store not initialized')."
+          },
+          "skill_commands": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": true
+            },
+            "description": "Dynamic V2 skill slash commands (skill_engine_mode == 'v2' only)."
+          },
+          "skill_engine_mode": {
+            "type": "string",
+            "description": "'v2' when the V2 skill engine owns slash ingress."
           }
         }
       },

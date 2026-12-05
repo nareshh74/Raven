@@ -317,11 +317,22 @@ export interface PanelSection {
   title?: string
 }
 
+export interface SlashSkillCommandSpec {
+  ambiguous?: boolean
+  description: string
+  disambiguated_names?: string[]
+  kind: 'builtin' | 'plugin' | 'skill'
+  name: string
+  scope?: null | string
+}
+
 export interface SlashCatalog {
   canon: Record<string, string>
   categories: SlashCategory[]
   pairs: [string, string][]
+  skillCommands?: SlashSkillCommandSpec[]
   skillCount: number
+  skillEngineMode?: string
   sub: Record<string, string[]>
 }
 

@@ -33,6 +33,7 @@ from raven.rpc.errors import (
     NotDispatchCompatibleError,
 )
 from raven.rpc.methods.cli_dispatch import cli_dispatch
+from raven.skills.protocol import resolution_to_wire
 
 if TYPE_CHECKING:
     from raven.rpc.confirm_broker import ConfirmBroker
@@ -62,6 +63,32 @@ def _skill_body(name: str, agent_loop_factory: "AgentLoopFactory | None") -> str
         return None
 
 
+def _resolve_v2_skill_input(
+    raw_command: str,
+    agent_loop_factory: "AgentLoopFactory | None",
+) -> Any | None:
+    loop = agent_loop_factory() if agent_loop_factory is not None else None
+    if loop is None or getattr(loop, "_skill_engine_mode", "legacy") != "v2":
+        return None
+    skill_engine = getattr(getattr(loop, "context_engine", None), "skill_engine", None)
+    if skill_engine is None:
+        return None
+    skills_loader = getattr(getattr(loop, "context", None), "skills", None)
+    registry = getattr(skills_loader, "registry", None)
+    metas = tuple(registry.list_all()) if registry is not None else ()
+    budgets = getattr(getattr(loop, "_skill_forge_config", None), "budgets", None)
+    explicit_stack_max = getattr(budgets, "explicit_stack_max", 5) if budgets is not None else 5
+    return skill_engine.resolve_input(
+        raw_command,
+        "rpc",
+        {
+            "skills": metas,
+            "explicit_stack_max": explicit_stack_max,
+            "builtin_commands": ("new", "help"),
+        },
+    )
+
+
 async def command_dispatch(
     params: dict[str, Any],
     *,
@@ -73,6 +100,26 @@ async def command_dispatch(
     arg = str(params.get("arg") or "").strip()
     if not name:
         return {"type": "exec", "output": "(empty command)"}
+
+    raw_slash = f"/{name.lstrip('/')} {arg}".strip()
+    v2_res = _resolve_v2_skill_input(raw_slash, agent_loop_factory)
+    if v2_res is not None:
+        if v2_res.action == "error":
+            return {
+                "type": "exec",
+                "output": v2_res.error_message or "Invalid skill invocation.",
+                "error_code": v2_res.error_code,
+                "disambiguation_choices": list(v2_res.disambiguation_choices),
+            }
+        if v2_res.action == "handled":
+            return {"type": "exec", "output": v2_res.handled_response or ""}
+        if v2_res.action == "transform" and v2_res.explicit_skills:
+            return {
+                "type": "send",
+                "message": raw_slash,
+                "notice": "",
+                "skill_input_resolution": resolution_to_wire(v2_res),
+            }
 
     from raven.skills.protocol import resolve_input
 

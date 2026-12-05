@@ -20,6 +20,16 @@ DeliveryMode = Literal["in_process_system_prefix", "native_preload", "materializ
 
 
 @dataclass(frozen=True)
+class SlashCommandSpec:
+    name: str
+    kind: Literal["builtin", "skill", "plugin"]
+    description: str
+    scope: SkillScope | None = None
+    ambiguous: bool = False
+    disambiguated_names: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
 class SkillRef:
     slug: str
     scope: SkillScope | None = None
@@ -68,6 +78,38 @@ class InputResolution:
     error_code: str | None = None
     error_message: str | None = None
     disambiguation_choices: tuple[str, ...] = ()
+
+
+def resolution_to_wire(res: InputResolution) -> dict[str, Any]:
+    return {
+        "action": res.action,
+        "surface": res.surface,
+        "original_text": res.original_text,
+        "remainder_text": res.remainder_text,
+        "explicit_skills": [
+            {"slug": r.slug, "scope": r.scope, "pinned_hash": r.pinned_hash} for r in res.explicit_skills
+        ],
+        "builtin_command": res.builtin_command,
+        "handled_response": res.handled_response,
+        "error_code": res.error_code,
+        "error_message": res.error_message,
+        "disambiguation_choices": list(res.disambiguation_choices),
+    }
+
+
+def resolution_from_wire(data: dict[str, Any]) -> InputResolution:
+    return InputResolution(
+        action=data["action"],
+        surface=data["surface"],
+        original_text=data["original_text"],
+        remainder_text=data["remainder_text"],
+        explicit_skills=tuple(SkillRef(**r) for r in data.get("explicit_skills") or ()),
+        builtin_command=data.get("builtin_command"),
+        handled_response=data.get("handled_response"),
+        error_code=data.get("error_code"),
+        error_message=data.get("error_message"),
+        disambiguation_choices=tuple(data.get("disambiguation_choices") or ()),
+    )
 
 
 @dataclass(frozen=True)

@@ -30,7 +30,8 @@ export const asCommandDispatch = (value: unknown): CommandDispatchResponse | nul
     return {
       type: 'send',
       message: o.message,
-      notice: typeof o.notice === 'string' ? o.notice : undefined
+      notice: typeof o.notice === 'string' ? o.notice : undefined,
+      skill_input_resolution: o.skill_input_resolution
     }
   }
 

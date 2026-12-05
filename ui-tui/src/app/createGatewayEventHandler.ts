@@ -197,7 +197,9 @@ export function createGatewayEventHandler(ctx: GatewayEventHandlerContext): (ev:
           canon: (r.canon ?? {}) as Record<string, string>,
           categories: r.categories ?? [],
           pairs: r.pairs as [string, string][],
+          skillCommands: r.skill_commands,
           skillCount: (r.skill_count ?? 0) as number,
+          skillEngineMode: r.skill_engine_mode,
           sub: (r.sub ?? {}) as Record<string, string[]>
         })
 

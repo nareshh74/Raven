@@ -69,7 +69,12 @@ export function createSlashHandler(ctx: SlashHandlerContext): (cmd: string) => b
       return true
     }
 
-    if (catalog?.canon) {
+    const knownSkill = Boolean(
+      catalog?.skillCommands?.some(s => s.name.toLowerCase() === parsed.name)
+    )
+    const isV2 = catalog?.skillEngineMode === 'v2'
+
+    if (!knownSkill && catalog?.canon) {
       const needle = `/${parsed.name}`.toLowerCase()
       const exact = Object.entries(catalog.canon).find(([alias]) => alias.toLowerCase() === needle)?.[1]
 
@@ -77,7 +82,7 @@ export function createSlashHandler(ctx: SlashHandlerContext): (cmd: string) => b
         if (exact.toLowerCase() !== needle) {
           return handler(`${exact}${argTail}`)
         }
-      } else {
+      } else if (!isV2) {
         const matches = [
           ...new Set(
             Object.entries(catalog.canon)
@@ -104,8 +109,17 @@ export function createSlashHandler(ctx: SlashHandlerContext): (cmd: string) => b
           return
         }
 
+        if (r?.action === 'send' && r.message?.trim()) {
+          send(r.message, true, r.skill_input_resolution)
+
+          return
+        }
+
         const body = r?.output || `/${parsed.name}: no output`
-        const text = r?.warning ? `warning: ${r.warning}\n${body}` : body
+        const choices = r?.disambiguation_choices?.length
+          ? `\n${r.disambiguation_choices.map(c => `  /${c}`).join('\n')}`
+          : ''
+        const text = (r?.warning ? `warning: ${r.warning}\n${body}` : body) + choices
         const long = text.length > 180 || text.split('\n').filter(Boolean).length > 2
 
         long ? page(text, parsed.name[0]!.toUpperCase() + parsed.name.slice(1)) : sys(text)
@@ -142,7 +156,9 @@ export function createSlashHandler(ctx: SlashHandlerContext): (cmd: string) => b
                 sys(d.notice)
               }
 
-              return d.message?.trim() ? send(d.message) : sys(`/${parsed.name}: empty message`)
+              return d.message?.trim()
+                ? send(d.message, true, d.skill_input_resolution)
+                : sys(`/${parsed.name}: empty message`)
             }
           })
           .catch(guardedErr)

@@ -239,8 +239,7 @@ def build_context_engine(
     # The find_skill tool searches through the same router the scent menu
     # reads; a master switch that is off leaves the engine with neither.
     engine.skills_router = router
-    # Only "shadow" observes with the negotiated engine; "v2" cutover is Phase 2.
-    engine.skill_engine = skill_engine if skill_mode == "shadow" else None
+    engine.skill_engine = skill_engine if skill_mode in ("shadow", "v2") else None
     return engine
 
 

@@ -35,10 +35,55 @@ from raven.rpc.methods.cli_dispatch import (
     _is_agent_repl,
     cli_dispatch,
 )
+from raven.skills.protocol import resolution_to_wire
 
 if TYPE_CHECKING:
     from raven.rpc.confirm_broker import ConfirmBroker
     from raven.rpc.dispatcher import Dispatcher
+    from raven.rpc.methods.session import AgentLoopFactory
+
+
+def _v2_slash_specs(agent_loop_factory: "AgentLoopFactory | None") -> tuple[Any, ...]:
+    loop = agent_loop_factory() if agent_loop_factory is not None else None
+    if loop is None or getattr(loop, "_skill_engine_mode", "legacy") != "v2":
+        return ()
+    skill_engine = getattr(getattr(loop, "context_engine", None), "skill_engine", None)
+    if skill_engine is None or not hasattr(skill_engine, "list_slash_commands"):
+        return ()
+    skills_loader = getattr(getattr(loop, "context", None), "skills", None)
+    registry = getattr(skills_loader, "registry", None)
+    metas = tuple(registry.list_all()) if registry is not None else ()
+    try:
+        return tuple(skill_engine.list_slash_commands({"metas": metas}))
+    except Exception:
+        logger.debug("v2 slash command listing failed", exc_info=True)
+        return ()
+
+
+def _v2_resolve_slash(
+    raw_command: str,
+    agent_loop_factory: "AgentLoopFactory | None",
+) -> Any | None:
+    loop = agent_loop_factory() if agent_loop_factory is not None else None
+    if loop is None or getattr(loop, "_skill_engine_mode", "legacy") != "v2":
+        return None
+    skill_engine = getattr(getattr(loop, "context_engine", None), "skill_engine", None)
+    if skill_engine is None:
+        return None
+    skills_loader = getattr(getattr(loop, "context", None), "skills", None)
+    registry = getattr(skills_loader, "registry", None)
+    metas = tuple(registry.list_all()) if registry is not None else ()
+    budgets = getattr(getattr(loop, "_skill_forge_config", None), "budgets", None)
+    explicit_stack_max = getattr(budgets, "explicit_stack_max", 5) if budgets is not None else 5
+    return skill_engine.resolve_input(
+        f"/{raw_command.lstrip('/')}",
+        "rpc",
+        {
+            "skills": metas,
+            "explicit_stack_max": explicit_stack_max,
+            "builtin_commands": ("new", "help"),
+        },
+    )
 
 
 _DEFAULT_WIDTH = 100
@@ -82,37 +127,37 @@ def _shape_blacklist_warning(command: str) -> dict[str, str]:
     }
 
 
-async def slash_exec(params: dict[str, Any], *, confirm_broker: "ConfirmBroker | None" = None) -> dict[str, Any]:
-    """Route an unknown hermes slash to ``cli.dispatch``.
-
-    Hermes UI invokes us with ``{command: "channels status", session_id: ...}``
-    when the user types a slash that is not in hermes's local registry. We:
-
-    1. shlex-split ``command`` into argv (preserves quoted args).
-    2. Delegate to ``cli.dispatch`` with default width / tighter timeout.
-    3. Map the result to ``SlashExecResponse`` ``{output, warning?}``:
-       - whitelist + exit 0 → ``{output: stdout}``
-       - whitelist + exit != 0 → ``{output: stdout, warning: stderr|exit_code}``
-       - blacklist → toast-friendly "use a real terminal" warning
-       - unknown verb → toast-friendly "unknown command" warning
-       - timeout → "command exceeded N s timeout" warning
-       - empty / whitespace command → "empty slash command" warning
-
-    Never raises -32xxx. Hermes's ``createSlashHandler.ts`` consumes the
-    response via ``r?.output`` / ``r?.warning``.
-
-    The caller's ``session_id`` is the conversation the slash was typed in, and
-    it is what a destructive command's ``confirm.request`` is filed under -- a
-    prompt has to be answerable where it was raised, not wherever the reader has
-    since navigated. Absent (an older client) it stays ``None`` and the frame
-    names no conversation, exactly as before.
-    """
+async def slash_exec(
+    params: dict[str, Any],
+    *,
+    confirm_broker: "ConfirmBroker | None" = None,
+    agent_loop_factory: "AgentLoopFactory | None" = None,
+) -> dict[str, Any]:
+    """Route an unknown hermes slash to ``cli.dispatch`` or V2 skill ingress."""
     raw_command = str(params.get("command", "")).strip()
     conversation_id = str(params.get("session_id") or "").strip() or None
     if not raw_command:
         # Empty / whitespace slash → friendly hint in output (no warning field
         # to avoid the createSlashHandler.ts "/: no output" tail).
         return {"output": "(empty slash command — type /help for a list)"}
+
+    v2_res = _v2_resolve_slash(raw_command, agent_loop_factory)
+    if v2_res is not None:
+        if v2_res.action == "error":
+            return {
+                "output": v2_res.error_message or "Invalid skill invocation.",
+                "error_code": v2_res.error_code,
+                "disambiguation_choices": list(v2_res.disambiguation_choices),
+            }
+        if v2_res.action == "handled":
+            return {"output": v2_res.handled_response or ""}
+        if v2_res.action == "transform" and v2_res.explicit_skills:
+            return {
+                "action": "send",
+                "message": f"/{raw_command.lstrip('/')}",
+                "output": "",
+                "skill_input_resolution": resolution_to_wire(v2_res),
+            }
 
     try:
         argv = shlex.split(raw_command)
@@ -209,13 +254,31 @@ async def session_status(params: dict[str, Any]) -> dict[str, Any]:
     return {"output": result.get("stdout", "")}
 
 
-async def complete_slash(params: dict[str, Any]) -> dict[str, Any]:
-    """No-op completion provider for slash names.
-
-    Silences the TUI completion hook's "completion unavailable" red-frame
-    toast; a real slash-registry walk is not implemented.
-    """
-    return {"items": [], "replace_from": 1}
+async def complete_slash(
+    params: dict[str, Any],
+    *,
+    agent_loop_factory: "AgentLoopFactory | None" = None,
+) -> dict[str, Any]:
+    """Completion provider for slash names; returns V2 skill specs when engine == 'v2'."""
+    specs = _v2_slash_specs(agent_loop_factory)
+    if not specs:
+        return {"items": [], "replace_from": 1}
+    prefix = str(params.get("prefix") or params.get("query") or "").lstrip("/").strip().lower()
+    items = []
+    for spec in specs:
+        if prefix and not spec.name.lower().startswith(prefix):
+            continue
+        items.append(
+            {
+                "name": f"/{spec.name}",
+                "kind": spec.kind,
+                "description": spec.description,
+                "scope": spec.scope,
+                "ambiguous": spec.ambiguous,
+                "disambiguated_names": list(spec.disambiguated_names),
+            }
+        )
+    return {"items": items, "replace_from": 1}
 
 
 async def complete_path(params: dict[str, Any]) -> dict[str, Any]:
@@ -226,21 +289,27 @@ async def complete_path(params: dict[str, Any]) -> dict[str, Any]:
     return {"items": []}
 
 
-def register_slash_routing_methods(dispatcher: "Dispatcher", *, confirm_broker: "ConfirmBroker | None" = None) -> None:
-    """Register all four slash routing handlers.
-
-    ``confirm_broker`` is pre-bound to ``slash.exec`` so destructive commands
-    typed as slashes in the TUI get the confirm round-trip (the production
-    path users actually take). ``session.status`` / ``complete.*`` never
-    confirm, so they stay broker-less.
-    """
+def register_slash_routing_methods(
+    dispatcher: "Dispatcher",
+    *,
+    confirm_broker: "ConfirmBroker | None" = None,
+    agent_loop_factory: "AgentLoopFactory | None" = None,
+) -> None:
+    """Register all four slash routing handlers."""
 
     async def _slash_exec(params: dict[str, Any]) -> dict[str, Any]:
-        return await slash_exec(params, confirm_broker=confirm_broker)
+        return await slash_exec(
+            params,
+            confirm_broker=confirm_broker,
+            agent_loop_factory=agent_loop_factory,
+        )
+
+    async def _complete_slash(params: dict[str, Any]) -> dict[str, Any]:
+        return await complete_slash(params, agent_loop_factory=agent_loop_factory)
 
     dispatcher.register("slash.exec", _slash_exec)
     dispatcher.register("session.status", session_status)
-    dispatcher.register("complete.slash", complete_slash)
+    dispatcher.register("complete.slash", _complete_slash)
     dispatcher.register("complete.path", complete_path)
 
 

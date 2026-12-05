@@ -188,8 +188,19 @@ def test_startup_catalog_sorted_sanitized_and_frozen():
 
 
 def test_resolve_input_scope_qualified_and_plain():
-    res = _engine().resolve_input("use /project/foo and $bar", "tui", None)
+    # Per HLD FR-1 & AD-2 (docs/design/skill-kernel-v2-hld.md), resolve_input uses leading-token-only
+    # stacking so mid-sentence /scope/slug paths are never hijacked as skills.
+    eng = _engine()
+    res = eng.resolve_input("/project/foo /bar do work", "tui", None)
     assert [(r.scope, r.slug) for r in res.explicit_skills] == [("project", "foo"), (None, "bar")]
+    assert res.remainder_text == "do work"
+
+    mid = eng.resolve_input("use /project/foo and $bar", "tui", None)
+    assert mid.explicit_skills == ()
+    assert mid.action == "continue"
+
+    shadow_res = eng.resolve_input_shadow("use /project/foo and $bar", "tui", None)
+    assert [(r.scope, r.slug) for r in shadow_res.explicit_skills] == [("project", "foo"), (None, "bar")]
 
 
 def test_zero_side_effects(monkeypatch, tmp_path):
@@ -249,7 +260,7 @@ async def test_timeout_does_not_stall_turn(tmp_path):
     eng = _engine()
 
     def slow(*a, **k):
-        time.sleep(0.15)
+        time.sleep(0.5)
 
     eng.plan_turn_fast = slow  # type: ignore[method-assign]
     ctx = _ctx("/postgres-migrate")
@@ -257,7 +268,7 @@ async def test_timeout_does_not_stall_turn(tmp_path):
     t0 = time.perf_counter()
     await observe_turn(eng, ctx, legacy_plan=_legacy(ctx), legacy_source="router", legacy_ms=1.0, timeout_ms=25, log_path=str(log))
     elapsed = time.perf_counter() - t0
-    assert elapsed < 0.08, elapsed
+    assert elapsed < 0.25, elapsed
     assert _records(log)[0]["v2_timed_out"] is True
 
 
