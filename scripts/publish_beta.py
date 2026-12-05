@@ -130,6 +130,14 @@ PLUGIN_DISTRIBUTIONS = ("everos-memory", "everos-cloud-memory", "design-engine",
 PLUGIN_LIST_NAME = "raven-plugins.txt"
 
 
+def plugin_wheel_stem(root: Path, plugin: str) -> str:
+    """Wheel filename prefix: ``[project].name`` of the plugin, normalized with ``_``."""
+    import tomllib
+
+    data = tomllib.loads((root / "plugins-dist" / plugin / "pyproject.toml").read_text(encoding="utf-8"))
+    return re.sub(r"[-_.]+", "_", data["project"]["name"]).lower()
+
+
 def _plugin_list(wheels: list[Path], base_url: str) -> str:
     """The ``name @ url`` lines the upgrade helper installs from, one per wheel.
 
@@ -206,7 +214,7 @@ def _build(root: Path, version: str) -> tuple[Path, Path, list[Path]]:
         raise PublishError("Constraints export did not land")
     plugin_wheels = []
     for plugin in PLUGIN_DISTRIBUTIONS:
-        matches = sorted(dist.glob(f"{plugin.replace('-', '_')}-*.whl"))
+        matches = sorted(dist.glob(f"{plugin_wheel_stem(root, plugin)}-*.whl"))
         if len(matches) != 1:
             raise PublishError(f"Expected one {plugin} wheel in dist/, found: {[m.name for m in matches]}")
         plugin_wheels.append(matches[0])

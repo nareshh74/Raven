@@ -27,6 +27,9 @@ DEFAULT_TELEMETRY_DIR = Path.home() / ".raven" / "telemetry"
 DEFAULT_SESSIONS_DIR = Path.home() / ".raven" / "workspace" / "sessions"
 DEFAULT_ESTIMATED_USD_PER_MTOK = 3.0
 
+# Bump when the aggregate rebuild changes; sessions' dates are rebuilt once on upgrade.
+_AGGREGATE_VERSION = "2"
+
 _RAVEN_NAMESPACE = uuid.UUID("a3f0a4b8-5e2a-4c36-9f67-86a4c2a49b10")
 
 _LEDGER_SCHEMA = """
@@ -42,6 +45,11 @@ CREATE TABLE IF NOT EXISTS synced_sessions (
     cost_usd REAL NOT NULL DEFAULT 0.0,
     fingerprint TEXT NOT NULL,
     updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS sync_state (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS pending_savings_events (
@@ -749,7 +757,7 @@ def _session_payload(rollup: _SessionRollup) -> dict[str, Any]:
     daily_usage_json = json.dumps(rollup.daily_usage, sort_keys=True)
     daily_calls_json = json.dumps(rollup.daily_calls, sort_keys=True) if rollup.daily_calls else None
     daily_metrics: dict[str, dict[str, Any]] = {}
-    for d in days_sorted:
+    for d in sorted(set(rollup.daily_usage) | set(rollup.daily_tools)):
         dm: dict[str, Any] = {}
         if d in rollup.daily_tools:
             dm["tool_calls"] = rollup.daily_tools[d]
@@ -1005,6 +1013,14 @@ def _rebuild_daily_aggregates(conn: sqlite3.Connection, days: set[str]) -> None:
         conn.execute("DROP VIEW IF EXISTS temp.ro_activity")
 
 
+def _payload_days(payload: dict[str, Any]) -> set[str]:
+    """Every date a session touches: usage days, metrics-only days, and its own date."""
+    days = set(json.loads(payload["daily_usage_json"] or "{}"))
+    days.update(json.loads(payload.get("daily_metrics_json") or "{}"))
+    days.add(payload["date"])
+    return days
+
+
 def sync_raven_to_trends(
     *,
     telemetry_dir: Path | None = None,
@@ -1046,6 +1062,10 @@ def sync_raven_to_trends(
         lconn.commit()
         lconn.isolation_level = None
         lconn.execute("BEGIN IMMEDIATE")
+        stale_aggregates = (
+            lconn.execute("SELECT value FROM sync_state WHERE key='aggregate_version'").fetchone()
+            or (None,)
+        )[0] != _AGGREGATE_VERSION
         existing_fp = {r[0]: r[1] for r in lconn.execute("SELECT session_key, fingerprint FROM synced_sessions")}
         ledger_fresh = {
             r[0]: (int(r[1] or 0), str(r[2] or ""), r[3])
@@ -1074,6 +1094,8 @@ def sync_raven_to_trends(
             touched_days: set[str] = set()
             for skey, rollup in sorted(rollups.items()):
                 payload = _session_payload(rollup)
+                if stale_aggregates:
+                    touched_days.update(_payload_days(payload))
                 total_input_tokens += int(payload["input_tokens"])
                 total_output_tokens += int(payload["output_tokens"])
                 total_cost_usd += float(payload["cost_usd"])
@@ -1126,10 +1148,7 @@ def sync_raven_to_trends(
                     if action == "stale":
                         continue  # newer data already stored; keep ledger untouched too
                     if action != "stale":
-                        touched_days.update(
-                            json.loads(payload["daily_usage_json"] or "{}").keys()
-                        )
-                        touched_days.add(payload["date"])
+                        touched_days.update(_payload_days(payload))
                     if action == "inserted":
                         inserted += 1
                     elif action == "updated":
@@ -1204,6 +1223,11 @@ def sync_raven_to_trends(
                         [(i,) for i in synced_ids],
                     )
                 _rebuild_daily_aggregates(tconn, touched_days)
+                lconn.execute(
+                    "INSERT INTO sync_state (key, value) VALUES ('aggregate_version', ?) "
+                    "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                    (_AGGREGATE_VERSION,),
+                )
                 tconn.execute("COMMIT")
             lconn.execute("COMMIT")
         except BaseException:

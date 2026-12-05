@@ -1321,3 +1321,63 @@ async def test_gate_reads_registry_origin(tmp_path: Path) -> None:
         await registry.execute(name, {"query": "a"})
         await registry.execute(name, {"query": "a"})
     assert tool.calls == 2
+
+
+@pytest.mark.asyncio
+async def test_session_overlay_tool_does_not_inherit_shadowed_global_origin(tmp_path: Path) -> None:
+    from raven.mcp.naming import MCPToolRef
+
+    tracker = SessionOptimizationTracker(ledger_db_path=tmp_path / "l.db", trends_db_path=tmp_path / "t.db")
+    registry = ToolRegistry(tool_gates=[TokenOptimizerToolGate(tracker)])
+    name = "mcp_acme_get_item"
+    registry.register(_FakeMcpTool(name), origin=MCPToolRef(name=name, server="acme", tool="get_item"))
+    overlay = _FakeMcpTool(name)
+    registry.bind_session_tools("s1", {name: overlay})
+    with registry.session_scope_for("s1"), usage_context.bind("tui:native"):
+        assert registry.origin_of(name) is None
+        await registry.execute(name, {"query": "a"})
+        await registry.execute(name, {"query": "a"})
+    assert overlay.calls == 2
+
+
+def test_intermediate_tool_only_day_gets_metrics_and_rebuild(tmp_path: Path) -> None:
+    trends = tmp_path / "trends.db"
+    _aggregate_tables(trends)
+    tel = tmp_path / "tel"
+    _write_usage(tel, "2026-12-01", _usage_row("tui:a", "2026-12-01T10:00:00Z", 10))
+    _write_usage(tel, "2026-12-03", _usage_row("tui:a", "2026-12-03T10:00:00Z", 10))
+    from raven_token_optimizer.sync import _SessionRollup, _session_payload, _payload_days
+
+    r = _SessionRollup(session_key="tui:a")
+    r.daily_usage = {"2026-12-01": {}, "2026-12-03": {}}
+    r.daily_tools = {"2026-12-02": {"read_file": 1}}
+    p = _session_payload(r)
+    assert "2026-12-02" in json.loads(p["daily_metrics_json"])
+    assert {"2026-12-01", "2026-12-02", "2026-12-03"} <= _payload_days(p)
+
+
+def test_stale_existing_aggregates_rebuilt_once_on_unchanged_session(tmp_path: Path) -> None:
+    trends = tmp_path / "trends.db"
+    _aggregate_tables(trends)
+    _write_usage(tmp_path / "tel", "2026-12-02", _usage_row("tui:a", "2026-12-02T10:00:00Z", 100))
+    _sync(tmp_path)
+    c = sqlite3.connect(str(trends))
+    c.execute("DELETE FROM model_daily")
+    c.execute("INSERT INTO model_daily VALUES ('2026-12-02','claude-sonnet-4-6',1)")
+    c.commit()
+    c.close()
+    led = sqlite3.connect(str(tmp_path / "ledger.sqlite3"))
+    led.execute("DELETE FROM sync_state")  # pre-upgrade ledger
+    led.commit()
+    led.close()
+    _sync(tmp_path)  # session unchanged, aggregates stale -> rebuilt
+    c = sqlite3.connect(str(trends))
+    models = {r[0] for r in c.execute("SELECT model FROM model_daily WHERE date='2026-12-02'")}
+    assert "claude-sonnet-4-6" not in models and models
+    c.execute("INSERT INTO model_daily VALUES ('2026-12-02','marker',1)")
+    c.commit()
+    c.close()
+    _sync(tmp_path)  # clean now: incremental skip, no rebuild
+    c = sqlite3.connect(str(trends))
+    assert c.execute("SELECT 1 FROM model_daily WHERE model='marker'").fetchone()
+    c.close()

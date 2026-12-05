@@ -751,7 +751,14 @@ class ToolRegistry:
         self._origins.pop(name, None)
 
     def origin_of(self, name: str) -> "MCPToolRef | None":
-        """Where this registered tool came from, or None if it has no origin."""
+        """Where the tool dispatch would run under this name came from, or None.
+
+        Origins are process-wide. A session-overlay tool that shadows the name
+        is a different tool, so it has no origin rather than the global one's.
+        """
+        visible = self._visible(name)
+        if visible is not None and visible is not self._tools.get(name):
+            return None
         return self._origins.get(name)
 
     def spec_of(self, name: str) -> ToolSpec | None:
