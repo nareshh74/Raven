@@ -183,7 +183,7 @@ _NOTES_TEXT = "# Notes\n\nnoted for this turn"
 class _MenuRouter:
     """The same two skill hits for every query."""
 
-    async def select(self, query, history, k):
+    async def select(self, query, history, k, *, timeout=None):
         return [SimpleNamespace(qualified_id=qid, content="", meta={"description": d}) for qid, d in _MENU_HITS][:k]
 
 

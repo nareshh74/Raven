@@ -2603,7 +2603,7 @@ class TestHealth:
         config.json by hand."""
         self._patch(monkeypatch, configured=("llm",))
         h = await _backend(tmp_path).health()
-        assert any(c.label == "memories" and c.hint == "/root/everos" for c in h.checks)
+        assert any(c.label == "memories" and c.hint == str(Path("/root/everos")) for c in h.checks)
 
     async def test_an_unconfigured_optional_role_names_what_it_costs(self, tmp_path, monkeypatch):
         """Per role rather than one blanket "optional": they degrade

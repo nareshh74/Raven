@@ -1,5 +1,6 @@
 """Pull-mode skill discovery: fat/lean judgement, scent menu, find_skill."""
 
+import asyncio
 import json
 import re
 from datetime import datetime
@@ -19,6 +20,8 @@ from raven.context_engine.scent import (
 )
 from raven.context_engine.scratch import TURN_SCRATCH_KEY, render_turn_scratch
 from raven.contracts.assembled import TokenBudget
+from raven.memory_engine.skill_forge.router import SkillForgeRouter
+from raven.memory_engine.skill_forge.types import RouterHit
 from raven.skill_hub.policy import SkillPolicy
 from raven.utils.wire import TURN_SCRATCH_FIELD, TURN_SCRATCH_PARTS_KEY, WIRE_CONTENT_FIELD
 
@@ -92,7 +95,7 @@ class _Router:
         self.raise_ = raise_
         self.queries = []
 
-    async def select(self, query, history, k):
+    async def select(self, query, history, k, *, timeout=None):
         self.queries.append(query)
         if self.raise_:
             raise RuntimeError("boom")
@@ -124,18 +127,62 @@ async def test_menu_truncates_descriptions_to_one_line():
     assert "第一行描述很有用" in res.text and "第二行" not in res.text
 
 
-async def test_menu_times_out_gracefully_on_a_slow_source(monkeypatch):
-    import asyncio
-
-    class _Slow:
+async def test_menu_supports_legacy_router_without_timeout():
+    class LegacyRouter:
         async def select(self, query, history, k):
-            await asyncio.sleep(10)
+            assert query == "Build a channel coverage report"
+            assert history == []
+            return [_Hit("local/report", "Build a coverage report")][:k]
 
-    # The budget is a module constant rather than an argument, so it is patched
-    # rather than passed. Only its expiry is under test, and the source outlasts
-    # it by 200x either way.
+    result = await ScentMenu(LegacyRouter()).build("Build a channel coverage report", [])
+    assert result.skill_ids == ["local/report"]
+
+
+async def test_menu_does_not_retry_router_type_errors():
+    calls = []
+
+    class BrokenRouter:
+        async def select(self, query, history, k, **kwargs):
+            calls.append(kwargs)
+            raise TypeError("router implementation failed")
+
+    assert not await ScentMenu(BrokenRouter()).build("Build a channel coverage report", [])
+    assert len(calls) == 1 and calls[0]["timeout"] > 0
+
+
+async def test_menu_keeps_local_hits_and_cancels_slow_source_at_deadline(monkeypatch):
+    cancelled = asyncio.Event()
+    release_cleanup = asyncio.Event()
+    cleaned = asyncio.Event()
+
+    class Local:
+        name = "local"
+        weight = 1.0
+
+        async def search(self, query, history, k):
+            return [RouterHit("local/report", "report", "Build a coverage report", 1.0)]
+
+    class Remote:
+        name = "hub"
+        weight = 1.0
+
+        async def search(self, query, history, k):
+            try:
+                await asyncio.Future()
+            finally:
+                cancelled.set()
+                await release_cleanup.wait()
+                cleaned.set()
+
     monkeypatch.setattr("raven.context_engine.scent._BUILD_TIMEOUT_S", 0.05)
-    assert not await ScentMenu(_Slow()).build("统计一下渠道覆盖率数据", [])
+    menu = ScentMenu(SkillForgeRouter([Local(), Remote()]))
+    try:
+        result = await asyncio.wait_for(menu.build("Build a channel coverage report", []), timeout=0.25)
+        assert result.skill_ids == ["local/report"]
+        await asyncio.wait_for(cancelled.wait(), timeout=0.25)
+    finally:
+        release_cleanup.set()
+    await asyncio.wait_for(cleaned.wait(), timeout=0.25)
 
 
 async def test_menu_enforces_blocklist_and_safety_bar():

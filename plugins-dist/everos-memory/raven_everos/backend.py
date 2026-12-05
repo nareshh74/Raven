@@ -627,6 +627,8 @@ class EverosBackend:
         self._recall_failures = 0
         self._recall_retry_at = 0.0
         self._recall_canary = False
+        self._store_failures = 0
+        self._store_retry_at = 0.0
         self._recall_generation = 0
         # Whether ``start()`` has returned. Until then the spawn is its to make.
         self._started = False
@@ -1513,6 +1515,8 @@ class EverosBackend:
         if self._state is not ServiceState.READY:
             self._kick_probe()
             return False
+        if time.monotonic() < self._store_retry_at:
+            return False  # write breaker open: skip until the recovery attempt
         if metadata and metadata.get("flush"):
             # The caller is handing over a conversation that has already
             # ended and will read the result back now. Waiting for the turn
@@ -1561,6 +1565,7 @@ class EverosBackend:
                 timeout=budget,
             )
         except asyncio.TimeoutError:
+            self._trip_store_breaker()
             # Deliberately not a demotion: an extraction that outran its budget
             # is slow, not absent, and demoting would drop the next write too --
             # turning one slow batch into the loss of the batch behind it.
@@ -1582,6 +1587,8 @@ class EverosBackend:
                     type(e).__name__,
                 )
                 return False
+            if not isinstance(e, httpx.HTTPStatusError) or e.response.status_code >= 500:
+                self._trip_store_breaker()
             self._demote_from_exception(e)
             self._logger.warning(
                 "EverosBackend.store failed (%s); state=%s; this turn was not indexed",
@@ -1589,9 +1596,18 @@ class EverosBackend:
                 self._state.value,
             )
             return False
+        self._store_failures = 0
+        self._store_retry_at = 0.0
         if is_final:
             self._unflushed.discard(session_id)
         return True
+
+    def _trip_store_breaker(self) -> None:
+        delay = _RECALL_BREAKER_DELAYS_S[
+            min(self._store_failures, len(_RECALL_BREAKER_DELAYS_S) - 1)
+        ]
+        self._store_failures += 1
+        self._store_retry_at = time.monotonic() + delay
 
     async def recall_session(
         self,

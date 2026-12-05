@@ -11,6 +11,9 @@ import signal
 import subprocess
 import sys
 import tempfile
+import time
+
+from loguru import logger
 
 from raven.sandbox.interfaces import ExecResult, SandboxExecutor
 
@@ -210,16 +213,24 @@ class DirectExecutor(SandboxExecutor):
         """
         if not hasattr(os, "killpg"):
             if sys.platform == "win32" and pgid:
-                try:
-                    subprocess.run(
-                        ["taskkill", "/PID", str(pgid), "/T", "/F"],
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL,
-                        timeout=_WIN_TASKKILL_TIMEOUT_S,
-                        check=False,
-                    )
-                except (OSError, subprocess.SubprocessError):
-                    pass
+                for attempt in (1, 2):
+                    try:
+                        result = subprocess.run(
+                            ["taskkill", "/PID", str(pgid), "/T", "/F"],
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                            timeout=_WIN_TASKKILL_TIMEOUT_S,
+                            check=False,
+                        )
+                        if result.returncode in (0, 128):  # 128: process already gone
+                            break
+                        failure: object = f"exit {result.returncode}"
+                    except (OSError, subprocess.SubprocessError) as exc:
+                        failure = exc
+                    if attempt == 2 or isinstance(failure, subprocess.TimeoutExpired):
+                        logger.warning("taskkill /T /F failed for pid {}: {}; falling back to kill()", pgid, failure)
+                        break
+                    time.sleep(0.05)
             try:
                 process.kill()
             except ProcessLookupError:

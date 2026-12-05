@@ -630,6 +630,34 @@ class InstanceRegistry:
 
         return await self._run_io(_op)
 
+    def sweep_stale_running(self, *, min_age_s: float = 3600.0) -> int:
+        """Persist ``interrupted`` for pending/running rows left by a dead gateway.
+
+        Meant for gateway startup: reconcile only rewrites rows on read, so rows
+        orphaned by a killed gateway stay ``running`` on disk forever. Rows
+        updated within ``min_age_s`` are kept: the store is shared with
+        independent ``cli`` spawn processes that may still be alive.
+        """
+        cutoff = int((time.time() - min_age_s) * 1000)
+        with self._state_lock:
+            with write_transaction(self._path):
+                records = self._load()
+                stale = [
+                    r
+                    for r in records.values()
+                    if r.get("kind", "cli") in ("cli", "acp", "dag-node")
+                    and r.get("status") in ("pending", "running")
+                    and (r.get("updatedAtMs") or 0) < cutoff
+                ]
+                for r in stale:
+                    r["status"] = "interrupted"
+                if stale:
+                    try:
+                        self._flush()
+                    except OSError as e:  # noqa: BLE001 - persistence is best-effort
+                        logger.warning("subagent instance registry write failed (stale rows remain on disk): {}", e)
+        return len(stale)
+
     def list_instances(self, session_key: str | None = None) -> list[dict[str, Any]]:
         """Most-recently-used first, optionally scoped to one session."""
         with self._state_lock:

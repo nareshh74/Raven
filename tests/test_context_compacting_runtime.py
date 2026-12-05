@@ -19,6 +19,8 @@ import json
 from pathlib import Path
 
 import pytest
+from loguru import logger
+from unittest.mock import Mock
 
 from raven.config.raven import (
     ContextCacheConfig,
@@ -312,6 +314,58 @@ class TestATurn:
 
 
 class TestACompaction:
+    async def test_pruned_exhausted_window_does_not_warn_again(self, tmp_path: Path, monkeypatch) -> None:
+        builder = _builder(
+            tmp_path,
+            config=_config(head_keep_messages=1000, summary=ContextSummaryConfig(mode="off")),
+            window=8192,
+        )
+        session = _tool_heavy()
+        session[0]["content"] = FILLER * 100
+        warning = Mock()
+        monkeypatch.setattr(logger, "warning", warning)
+
+        first = await builder.build(_ctx(session, window=8192))
+        assert first.meta["pruned_messages"] > 0
+        assert first.meta["compaction_action"] == "compact"
+        assert first.meta["compacted_away"] == 0
+        assert warning.call_count == 1
+        second = await builder.build(_ctx(session, window=8192))
+        assert second.meta["pruned_messages"] == 0
+        assert warning.call_count == 1
+        await builder.build(_ctx(session, window=8192))
+        assert warning.call_count == 1
+
+    async def test_unattainable_unchanged_window_skips_retries(self, tmp_path: Path, monkeypatch) -> None:
+        builder = _builder(
+            tmp_path,
+            config=_config(tail_keep_messages=100, summary=ContextSummaryConfig(mode="off")),
+            window=8192,
+        )
+        session = _session(6)
+        for message in session:
+            message["content"] *= 100
+        select = Mock(wraps=builder.planner.keep_within)
+        warning = Mock()
+        monkeypatch.setattr(builder.planner, "keep_within", select)
+        monkeypatch.setattr(logger, "warning", warning)
+
+        await builder.build(_ctx(session, window=8192))
+        assert select.call_count == 1
+        assert warning.call_count == 1
+        await builder.build(_ctx(session, window=8192))
+        assert select.call_count == 1
+        assert warning.call_count == 1
+
+        session[-1]["content"] += " changed"
+        await builder.build(_ctx(session, window=8192))
+        assert select.call_count == 2
+        assert warning.call_count == 2
+        builder.context_window_tokens = 16384
+        await builder.build(_ctx(session, window=16384))
+        assert select.call_count == 3
+        assert warning.call_count == 3
+
     async def test_a_prompt_over_the_line_comes_back_under_target(self, tmp_path: Path) -> None:
         segment = await _builder(tmp_path).build(_ctx(_session(80)))
         meta = segment.meta

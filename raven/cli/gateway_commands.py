@@ -1433,6 +1433,14 @@ def register(app: typer.Typer) -> None:  # noqa: C901 (cc 87: pre-existing, abov
                 dump_interval=config.gateway.watchdog_dump_interval,
             )
             watchdog.start()
+            try:
+                from raven.agent.subagent.instances import get_registry
+
+                swept = await asyncio.to_thread(get_registry().sweep_stale_running)
+                if swept:
+                    _logger.info("marked {} stale running subagent rows interrupted", swept)
+            except Exception:
+                _logger.warning("stale subagent row sweep failed", exc_info=True)
             await run()
 
         try:

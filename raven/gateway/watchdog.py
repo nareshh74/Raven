@@ -14,6 +14,12 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
+# A watcher poll that arrives this much later than scheduled means the whole
+# process was frozen (OS sleep/hibernate), not that the event loop was blocked:
+# a blocked loop never delays this separate thread.
+_SUSPEND_SLACK = 2.0
+
+
 class LoopWatchdog:
     def __init__(
         self,
@@ -60,9 +66,24 @@ class LoopWatchdog:
     def _watch(self) -> None:
         warned_tick = None
         last_dump = float("-inf")
+        prev_mono, prev_wall = time.monotonic(), time.time()
         while not self._stopped.wait(self._poll_interval):
-            tick = self._last_tick
             now = time.monotonic()
+            wall = time.time()
+            gap = max(now - prev_mono, wall - prev_wall)
+            prev_mono, prev_wall = now, wall
+            if gap > self._poll_interval + _SUSPEND_SLACK:
+                # monotonic clocks may or may not count suspended time on Windows;
+                # either way the stale heartbeat is not a stall. Restart the measurement.
+                self._last_tick = now
+                try:
+                    with self._path.open("a", encoding="utf-8") as output:
+                        timestamp = datetime.now(timezone.utc).isoformat()
+                        output.write(f"\n{timestamp} suspend detected (watchdog poll gap {gap:.0f}s); skipping stall check\n")
+                except OSError:
+                    pass
+                continue
+            tick = self._last_tick
             lag = now - tick
             warn = lag > self._warn_threshold and tick != warned_tick
             dump = lag > self._threshold and now - last_dump >= self._dump_interval
