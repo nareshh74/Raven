@@ -24,7 +24,6 @@ the others.
 from __future__ import annotations
 
 import asyncio
-import inspect
 from contextlib import contextmanager
 from datetime import datetime
 from typing import TYPE_CHECKING, Callable, Iterator, Sequence
@@ -64,7 +63,7 @@ class AttentionUpdater:
         for p in self.producers:
             header = p.SECTION_HEADER
             try:
-                if not p.should_run(now):
+                if not await asyncio.to_thread(p.should_run, now):
                     continue
             except Exception as exc:  # noqa: BLE001
                 logger.warning(
@@ -74,11 +73,7 @@ class AttentionUpdater:
                 )
                 continue
             try:
-                if inspect.iscoroutinefunction(p.compute_body):
-                    body = await p.compute_body(now)
-                else:
-                    result = await asyncio.to_thread(p.compute_body, now)
-                    body = await result if inspect.isawaitable(result) else result
+                body = await p.compute_body(now)
             except Exception as exc:  # noqa: BLE001
                 logger.warning(
                     "AttentionProducer {} compute_body failed: {}",

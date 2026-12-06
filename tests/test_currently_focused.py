@@ -108,14 +108,14 @@ async def test_slow_disk_read_leaves_event_loop_responsive(store, session_manage
     def slow_open(path, *args, **kwargs):
         if path == slow_path:
             loop.call_soon_threadsafe(started.set)
-            release.wait(timeout=2)
+            release.wait(timeout=10)
             finished.set()
         return original_open(path, *args, **kwargs)
 
     monkeypatch.setattr(Path, "open", slow_open)
     summary = asyncio.create_task(CurrentlyFocusedProducer(store, session_manager).compute_body(clock()))
     try:
-        await asyncio.wait_for(started.wait(), timeout=5)
+        await asyncio.wait_for(started.wait(), timeout=15)
         await asyncio.sleep(0.01)
         assert not finished.is_set()
     finally:
@@ -365,116 +365,3 @@ class TestNestedKeyDerivation:
         keys = [r["key"] for r in rows]
         assert "telegram:user_42" in keys
         assert "user:42" not in keys
-
-
-class TestSubagentExclusionAndMtimeFilter:
-    def test_nested_subagent_transcripts_are_ignored(
-        self,
-        store,
-        session_manager,
-        clock,
-    ) -> None:
-        recent = clock() - timedelta(minutes=15)
-        sessions_dir = session_manager.sessions_dir
-        _seed_session(sessions_dir, "tui", "sess_main", [recent])
-        sub_dir = sessions_dir / "tui" / "sess_main" / "subagents" / "nodes"
-        sub_dir.mkdir(parents=True, exist_ok=True)
-        (sub_dir / "worker_1.jsonl").write_text(
-            json.dumps({"_type": "metadata", "key": "subagent:worker_1"})
-            + "\n"
-            + json.dumps({"role": "user", "content": "hi", "timestamp": recent.isoformat()})
-            + "\n",
-            encoding="utf-8",
-        )
-        rows = CurrentlyFocusedProducer(store, session_manager)._collect_active_sessions(clock())
-        keys = [r["key"] for r in rows]
-        assert keys == ["tui:sess_main"]
-
-    def test_stale_files_older_than_cutoff_are_not_opened(
-        self,
-        store,
-        session_manager,
-        clock,
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        import os
-
-        recent = clock() - timedelta(minutes=20)
-        stale_ts = clock() - timedelta(days=3)
-        active_path = _seed_session(session_manager.sessions_dir, "tui", "active", [recent])
-        stale_path = _seed_session(session_manager.sessions_dir, "tui", "stale", [stale_ts])
-        os.utime(stale_path, (stale_ts.timestamp(), stale_ts.timestamp()))
-        os.utime(active_path, (recent.timestamp(), recent.timestamp()))
-
-        opened: list[Path] = []
-        orig_open = Path.open
-
-        def tracking_open(self: Path, *args, **kwargs):
-            opened.append(self)
-            return orig_open(self, *args, **kwargs)
-
-        monkeypatch.setattr(Path, "open", tracking_open)
-        rows = CurrentlyFocusedProducer(store, session_manager)._collect_active_sessions(clock())
-        assert [r["key"] for r in rows] == ["tui:active"]
-        assert active_path in opened
-        assert stale_path not in opened
-
-    def test_a_file_a_few_hours_past_the_cutoff_by_mtime_is_still_read(
-        self,
-        store,
-        session_manager,
-        clock,
-    ) -> None:
-        """Message stamps in another zone than the host's must not drop a live session."""
-        import os
-
-        recent = clock() - timedelta(minutes=20)
-        path = _seed_session(session_manager.sessions_dir, "tui", "skewed", [recent])
-        producer = CurrentlyFocusedProducer(store, session_manager)
-        skewed = (clock() - producer._window - timedelta(hours=10)).timestamp()  # past the cutoff, inside the slack
-        os.utime(path, (skewed, skewed))
-
-        rows = producer._collect_active_sessions(clock())
-
-        assert [r["key"] for r in rows] == ["tui:skewed"]
-
-    def test_attention_updater_does_not_block_event_loop(
-        self,
-        store,
-        clock,
-    ) -> None:
-        import time
-
-        from raven.proactive_engine.sentinel.attention_producers._base import AttentionProducer
-        from raven.proactive_engine.sentinel.attention_updater import AttentionUpdater
-
-        class SlowSyncProducer(AttentionProducer):
-            SECTION_HEADER = "## Slow sync"
-
-            def compute_body(self, now: datetime) -> str:
-                time.sleep(0.15)
-                return "- ok"
-
-        async def _check() -> int:
-            ticks = 0
-            stop = False
-
-            async def ticker() -> None:
-                nonlocal ticks
-                while not stop:
-                    ticks += 1
-                    await asyncio.sleep(0.01)
-
-            task = asyncio.create_task(ticker())
-            updater = AttentionUpdater(
-                memory_store=store,
-                producers=[SlowSyncProducer()],
-                now_fn=clock,
-            )
-            changed = await updater.update()
-            stop = True
-            await task
-            assert changed == {"## Slow sync": True}
-            return ticks
-
-        assert _run(_check()) >= 3

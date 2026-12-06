@@ -32,8 +32,8 @@ import os
 import shlex
 import signal
 import subprocess
-import threading
 import time
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -82,9 +82,7 @@ LOG_ROTATE_MARK = b"\n[earlier output discarded; the log rotated at its size cap
 
 
 def _root() -> Path:
-    root = raven_home() / _DIRNAME
-    root.mkdir(parents=True, exist_ok=True)
-    return root
+    return raven_home() / _DIRNAME
 
 
 @dataclass(frozen=True)
@@ -107,27 +105,6 @@ def _log_path(task_id: str) -> Path:
 
 
 _REAP_REGISTERED = False
-
-
-_LOG_TTL_SECONDS = 7 * 24 * 3600
-
-
-def _prune_old_logs(ttl: float = _LOG_TTL_SECONDS) -> None:
-    """Delete retired tasks' logs past ``ttl``. Never a task with a live record or owned by this process."""
-    try:
-        logs = list(_root().glob("bg-*.log"))
-    except OSError:
-        return
-    cutoff = time.time() - ttl
-    for log in logs:
-        task_id = log.stem
-        if task_id in _OWN or task_id in _PROCS or _meta_path(task_id).exists():
-            continue
-        try:
-            if log.stat().st_mtime < cutoff:
-                log.unlink()
-        except OSError:
-            continue  # gone already, or held open (Windows); next start retries
 
 
 def _register_reaper() -> None:
@@ -172,53 +149,6 @@ def _new_task_id() -> str:
     return f"bg-{int(time.time() * 1000):x}-{os.getpid():x}-{next(_TASK_IDS):x}"
 
 
-def _sleep_token(task_id: str) -> str:
-    return f"bg_exec:{task_id}"
-
-
-def _release_sleep_token(task_id: str) -> None:
-    from raven.utils.sleep_guard import get_sleep_guard
-
-    get_sleep_guard().release(_sleep_token(task_id))
-
-
-def _watch_sleep_proc(task_id: str, proc: subprocess.Popen) -> None:
-    from raven.utils.sleep_guard import get_sleep_guard
-
-    guard = get_sleep_guard()
-    guard.sync_from_config()
-    guard.acquire(_sleep_token(task_id))
-
-    def _wait() -> None:
-        try:
-            proc.wait()
-        except Exception:  # noqa: BLE001
-            pass
-        finally:
-            guard.release(_sleep_token(task_id))
-
-    threading.Thread(target=_wait, name=f"raven-bg-wait-{task_id}", daemon=True).start()
-
-
-def _watch_sleep_pid(task_id: str, pid: int) -> None:
-    from raven.utils.sleep_guard import get_sleep_guard
-
-    guard = get_sleep_guard()
-    guard.sync_from_config()
-    guard.acquire(_sleep_token(task_id))
-
-    def _poll() -> None:
-        try:
-            while _alive(task_id, pid):
-                time.sleep(0.5)
-        except Exception:  # noqa: BLE001
-            pass
-        finally:
-            guard.release(_sleep_token(task_id))
-
-    threading.Thread(target=_poll, name=f"raven-bg-pid-{task_id}", daemon=True).start()
-
-
 def _reap_own() -> None:
     for task_id in _OWN:
         reap(task_id)
@@ -240,9 +170,9 @@ def start(
     chains keep working.
     """
     _register_reaper()
-    _prune_old_logs()
     task_id = _new_task_id()
     log = _log_path(task_id)
+    log.parent.mkdir(parents=True, exist_ok=True)
     handle = log.open("w", encoding="utf-8")
     try:
         proc = subprocess.Popen(
@@ -259,7 +189,6 @@ def start(
         handle.close()
     _OWN.append(task_id)
     _PROCS[task_id] = proc
-    _watch_sleep_proc(task_id, proc)
     task = BackgroundTask(
         task_id,
         command,
@@ -274,20 +203,26 @@ def start(
 
 
 def _record(task: BackgroundTask) -> None:
-    _meta_path(task.task_id).write_text(
-        json.dumps(
-            {
-                "task_id": task.task_id,
-                "command": task.command,
-                "pid": task.pid,
-                "log_path": task.log_path,
-                "started_at": task.started_at,
-                "session_key": task.session_key,
-                "execution_id": task.execution_id,
-            }
-        ),
-        encoding="utf-8",
+    path = _meta_path(task.task_id)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = json.dumps(
+        {
+            "task_id": task.task_id,
+            "command": task.command,
+            "pid": task.pid,
+            "log_path": task.log_path,
+            "started_at": task.started_at,
+            "session_key": task.session_key,
+            "execution_id": task.execution_id,
+        }
     )
+    tmp = path.with_name(path.name + ".tmp")
+    try:
+        tmp.write_text(payload, encoding="utf-8")
+        os.replace(tmp, path)
+    finally:
+        with suppress(OSError):
+            tmp.unlink(missing_ok=True)
 
 
 def adopt(
@@ -317,7 +252,6 @@ def adopt(
     )
     _OWN.append(task_id)
     _record(task)
-    _watch_sleep_pid(task_id, pid)
     return task
 
 
@@ -406,6 +340,16 @@ def running(session_key: str | None = None, *, execution_id: str | None = None) 
     return _live_records(_read_records(session_key, execution_id))
 
 
+async def live_records(session_key: str | None = None, *, execution_id: str | None = None) -> list[dict]:
+    """``running()`` with the whole record scan off the event loop.
+
+    The liveness pass retires every dead record it finds, and a first scan on
+    a long-lived install can retire an unbounded backlog, so it runs in the
+    worker thread with the read rather than on the loop.
+    """
+    return await asyncio.to_thread(running, session_key, execution_id=execution_id)
+
+
 def _read_records(session_key: str | None, execution_id: str | None) -> list[dict]:
     out: list[dict] = []
     for meta in sorted(_root().glob("bg-*.json")):
@@ -432,15 +376,18 @@ def _live_records(records: list[dict]) -> list[dict]:
     return out
 
 
-def reap(task_id: str, *, force: bool = False) -> bool:
-    """Kill a task's whole process group if it is still alive; return True if it was."""
-    data = status(task_id)
+def reap(task_id: str, *, force: bool = False, data: dict | None = None) -> bool:
+    """Kill a task's whole process group if it is still alive; return True if it was.
+
+    ``data`` lets a caller that already read the record (``reap_execution``,
+    off the event loop) skip the read ``status`` would do here.
+    """
+    if data is None:
+        data = status(task_id)
     if not data:
-        _release_sleep_token(task_id)
         return False
     pid = int(data.get("pid") or -1)
     if not _alive(task_id, pid):
-        _release_sleep_token(task_id)
         return False
     sig = getattr(signal, "SIGKILL", signal.SIGTERM) if force else signal.SIGTERM
     if hasattr(os, "killpg"):
@@ -450,28 +397,41 @@ def reap(task_id: str, *, force: bool = False) -> bool:
         try:
             os.killpg(pid, sig)
         except (ProcessLookupError, PermissionError, OSError):
-            _release_sleep_token(task_id)
             return False
         return True
     try:
         os.kill(pid, sig)
     except OSError:
-        _release_sleep_token(task_id)
         return False
     return True
 
 
+def _log_tails(tasks: list[dict]) -> list[str]:
+    tails = []
+    for task in tasks[:8]:
+        try:
+            with Path(task["log_path"]).open("rb") as log:
+                size = log.seek(0, os.SEEK_END)
+                log.seek(max(0, size - _NOTE_TAIL_BYTES))
+                tail_text = log.read(_NOTE_TAIL_BYTES).decode("utf-8", errors="replace")
+            if tail_text.strip():
+                tails.append(f"{task['task_id']}:\n{tail_text}")
+        except (KeyError, OSError):
+            continue
+    return tails
+
+
 async def reap_execution(session_key: str, execution_id: str) -> str:
     """Wait for this execution's background commands to stop and return their log tails."""
+
     async def find_running() -> list[dict]:
-        records = await asyncio.to_thread(_read_records, session_key, execution_id)
-        return _live_records(records)
+        return await live_records(session_key, execution_id=execution_id)
 
     tasks = await find_running()
     if not tasks:
         return ""
     for task in tasks:
-        reap(task["task_id"])
+        reap(task["task_id"], data=task)
 
     async def wait() -> None:
         while await find_running():
@@ -482,7 +442,7 @@ async def reap_execution(session_key: str, execution_id: str) -> str:
             await wait()
     except TimeoutError:
         for task in await find_running():
-            reap(task["task_id"], force=True)
+            reap(task["task_id"], force=True, data=task)
         try:
             async with asyncio.timeout(2):
                 await wait()
@@ -498,17 +458,7 @@ async def reap_execution(session_key: str, execution_id: str) -> str:
                 ", ".join(survivors) or "none listed",
             )
 
-    tails = []
-    for task in tasks[:8]:
-        try:
-            with Path(task["log_path"]).open("rb") as log:
-                size = log.seek(0, os.SEEK_END)
-                log.seek(max(0, size - _NOTE_TAIL_BYTES))
-                tail_text = log.read(_NOTE_TAIL_BYTES).decode("utf-8", errors="replace")
-            if tail_text.strip():
-                tails.append(f"{task['task_id']}:\n{tail_text}")
-        except (KeyError, OSError):
-            continue
+    tails = await asyncio.to_thread(_log_tails, tasks)
     return "\n\n".join(tails)
 
 

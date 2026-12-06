@@ -52,13 +52,6 @@ if TYPE_CHECKING:
 from loguru import logger
 
 from raven.i18n import t
-from raven.proactive_engine.schedulers.tick_ledger import (
-    TickLedger,
-    WakeGap,
-    autonomous_schedules_enabled,
-    periodic_tick,
-    utc_now_ms,
-)
 from raven.proactive_engine.sentinel.executor.defer_manager import DeferManager
 from raven.proactive_engine.sentinel.executor.dispatcher import (
     ExecutionResult,
@@ -242,7 +235,7 @@ class SentinelRunner:
     # Lifecycle
 
     async def start(self) -> None:
-        if not self.enabled or not autonomous_schedules_enabled():
+        if not self.enabled:
             logger.info("SentinelRunner disabled — not starting")
             return
         if self._running:
@@ -304,19 +297,12 @@ class SentinelRunner:
                 logger.exception("SentinelRunner trigger drain error: {}", exc)
 
     async def _run_tick_loop(self) -> None:
-        ledger = TickLedger()
-        wake_gap = WakeGap()
-        wake_gap.sample(utc_now_ms())
-        ledger.recover_crashed()
         while self._running:
             try:
                 await asyncio.sleep(self.interval_s)
                 if not self._running:
                     break
-                now = utc_now_ms()
-                nominal = periodic_tick(now, self.interval_s, wake_gap.sample(now))
-                if nominal is not None:
-                    await ledger.run("sentinel", nominal, self.tick_once)
+                await self.tick_once()
             except asyncio.CancelledError:
                 break
             except Exception as exc:
@@ -332,7 +318,7 @@ class SentinelRunner:
         ``tick_with_context``. Never raises — failures become skip outcomes.
         """
         try:
-            ctx = self.assembler.assemble()
+            ctx = await asyncio.to_thread(self.assembler.assemble)
         except Exception as exc:
             logger.exception("PlannerContextAssembler failed: {}", exc)
             return TickOutcome(
@@ -460,9 +446,8 @@ class SentinelRunner:
                     parse_user_overrides_dnd,
                 )
 
-                attention_file = self.attention_updater.memory_store.attention_file
-                if attention_file.exists():
-                    content = attention_file.read_text(encoding="utf-8")
+                content = await asyncio.to_thread(self._read_attention_text)
+                if content is not None:
                     self.policy.set_user_override_dnd(
                         parse_user_overrides_dnd(content),
                     )
@@ -483,6 +468,12 @@ class SentinelRunner:
                     type(exc).__name__,
                     exc,
                 )
+
+    def _read_attention_text(self) -> str | None:
+        attention_file = self.attention_updater.memory_store.attention_file
+        if not attention_file.exists():
+            return None
+        return attention_file.read_text(encoding="utf-8")
 
     _SENTINEL_INFINITE_IDLE_SECONDS = 10**9  # ~ 31 years; any idle gate clears
 
@@ -700,7 +691,9 @@ class SentinelRunner:
         if self._discover_trigger_store is None:
             return
         try:
-            triggers = await asyncio.to_thread(self._discover_trigger_store.consume_all)
+            triggers = await asyncio.to_thread(
+                self._discover_trigger_store.consume_all,
+            )
         except Exception as exc:  # noqa: BLE001
             logger.warning(
                 "DiscoverTriggerStore.consume_all raised: {}: {}",
@@ -784,7 +777,7 @@ class SentinelRunner:
         # Parse the fire plan once and thread it through the fast path,
         # fallback, and skip-warning — one read + one self._now_fn() per tick.
         now = self._now_fn()
-        due_slots = self._due_plan_slots(now)
+        due_slots = await asyncio.to_thread(self._due_plan_slots, now)
         scheduled = self._fast_path_scheduled_fire(now, due_slots)
         if scheduled is not None:
             outcome = await self._route(scheduled)
