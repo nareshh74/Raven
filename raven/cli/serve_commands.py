@@ -38,6 +38,7 @@ same page a browser gets, so nothing here distinguishes them and nothing should.
 from __future__ import annotations
 
 import asyncio
+import os
 import webbrowser
 from collections.abc import Callable
 from contextlib import suppress
@@ -160,9 +161,9 @@ def _state_path() -> Path:
     failure it exists to prevent -- a state file written cwd-relative while the
     agent home is elsewhere, and a second engine started on top of the first.
     """
-    from raven.config.loader import raven_home
+    from raven.home import get_lane_dir
 
-    return raven_home() / "serve.json"
+    return get_lane_dir() / "serve.json"
 
 
 def _stored_cookie() -> Optional[str]:
@@ -227,8 +228,12 @@ def _write_serve_state(port: int, token: str, cookie: str = "", boot_id: str = "
 
     from raven.utils.atomic_io import atomic_replace
 
+    if os.environ.get("RAVEN_MANAGED_BY") == "raven-ctl":
+        return None
     try:
         path = _state_path()
+        if _is_managed_record(path):
+            return None  # the proxy-published record belongs to raven-ctl; never overwrite it
         state: dict[str, object] = {"port": port, "token": token, "pid": os.getpid()}
         if cookie:
             state["cookie"] = cookie
@@ -458,6 +463,11 @@ async def _serve_main(port: int, open_browser: bool) -> None:
 
     served = _ServedStack(gateway)
     stack = await served.start()
+    gateway.release_verified = os.environ.get(
+        "RAVEN_RELEASE_VERIFIED", "0" if os.environ.get("RAVEN_MANAGED_BY") == "raven-ctl" else "1",
+    ) == "1"
+    gateway.readiness = lambda: served.current.build_error is None
+    gateway.subsystems_ready = True
 
     dist = resolve_ui_dist()
     app = build_app(
@@ -512,6 +522,7 @@ async def _serve_main(port: int, open_browser: bool) -> None:
         pass
     finally:
         logger.info("serve: shutting down")
+        gateway.subsystems_ready = False
         announcer.cancel()
         from raven.rpc import deck_templates as _deck_templates  # pragma: no cover
 
@@ -698,6 +709,19 @@ def _recorded_pid(value: object) -> int:
     return pid if 0 < pid <= _PID_MAX else 0
 
 
+_MANAGED_REFUSAL = "error: managed by raven-ctl; use raven-ctl to start/recover this lane"
+
+
+def _is_managed_record(path: "Path") -> bool:
+    import json
+
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    return isinstance(data, dict) and data.get("managed_by") == "raven-ctl"
+
+
 def _read_serve_record() -> Optional[tuple[int, str, int, str]]:
     """The port, token, pid and boot id this state file names, or None if it names nothing.
 
@@ -718,6 +742,40 @@ def _read_serve_record() -> Optional[tuple[int, str, int, str]]:
         return None
     boot = data.get("boot_id")
     return port, token, _recorded_pid(data.get("pid")), boot if isinstance(boot, str) else ""
+
+
+def _serve_host(port: int, token: str) -> str:
+    """Use a managed lane's loopback Host without changing legacy record tuples."""
+    import ipaddress
+    import json
+    import re
+
+    try:
+        data = json.loads(_state_path().read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return "127.0.0.1"
+    if not isinstance(data, dict) or data.get("managed_by") != "raven-ctl":
+        return "127.0.0.1"
+    if data.get("port") != port or data.get("token") != token:
+        return "127.0.0.1"
+    host = data.get("host", "127.0.0.1")
+    if not isinstance(host, str):
+        raise ValueError("Managed serve host must be loopback")
+    lane = host[: -len(".localhost")] if host.endswith(".localhost") else None
+    if host == "localhost" or (
+        lane is not None and re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", lane)
+    ):
+        return host
+    try:
+        # Returned bracketed for IPv6: every caller only formats it into a Host header or
+        # URL (`{host}:{port}`); sockets always connect to the literal 127.0.0.1.
+        bare = host[1:-1] if host.startswith("[") and host.endswith("]") else host
+        addr = ipaddress.ip_address(bare)
+        if addr.is_loopback:
+            return f"[{bare}]" if addr.version == 6 else bare
+    except ValueError:
+        pass
+    raise ValueError("Managed serve host must be loopback")
 
 
 def _read_serve_state() -> Optional[tuple[int, str, int, str]]:
@@ -778,7 +836,11 @@ async def _attach(port: int, token: str, boot_id: str = "", *, _retry: bool = Tr
     base = f"http://127.0.0.1:{port}"
     timeout = aiohttp.ClientTimeout(total=2)
     try:
-        async with aiohttp.ClientSession(timeout=timeout) as session:
+        host = _serve_host(port, token)
+    except ValueError:
+        return None  # malformed managed host: callers print the managed recovery message
+    try:
+        async with aiohttp.ClientSession(timeout=timeout, headers={"Host": f"{host}:{port}"}) as session:
             async with session.get(f"{base}/health") as health:
                 if health.status != 200:
                     return None
@@ -798,7 +860,7 @@ async def _attach(port: int, token: str, boot_id: str = "", *, _retry: bool = Tr
                     # token is not its token. Starting a second engine would
                     # leave two, so this is reported rather than worked around.
                     raise PermissionError(f"the gateway on port {port} refused the recorded token")
-                return f"{base}/auth#{(await minted.json())['nonce']}"
+                return f"http://{host}:{port}/auth#{(await minted.json())['nonce']}"
     except (aiohttp.ClientError, asyncio.TimeoutError, ValueError, KeyError):
         return None
 
@@ -829,9 +891,17 @@ def _gateway_hosted_page() -> Optional[tuple[int, str]]:
     Either of those cases reads as None, and starting is then correct.
     """
     import time
+    import json
 
     from raven.gateway.lock import read_status
 
+    try:
+        data = json.loads(_state_path().read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        data = None
+    if isinstance(data, dict) and data.get("managed_by") == "raven-ctl":
+        record = _read_serve_state()
+        return record[:2] if record is not None else None
     status = read_status(now=time.time())
     if status is None or status.pid <= 0:
         return None
@@ -991,6 +1061,8 @@ def _drop_stale_serve_state(recorded: int) -> None:
     message a later command prints has the removal as its explanation rather
     than a file having quietly vanished.
     """
+    if _is_managed_record(_state_path()):
+        return  # controller-owned record: never delete
     typer.echo(
         f"removing the stale record in {_state_path()}: pid {recorded} is no longer a raven process",
         err=True,
@@ -1607,7 +1679,8 @@ def _stop_resident() -> bool:
         # is clearing a leftover neither the lock nor the liveness probe will
         # vouch for; a record that might still be somebody's gateway stays.
         recorded = _recorded_serve_pid()
-        if recorded is not None and _live_gateway_pid() is None and not _pid_alive(recorded):
+        if (recorded is not None and _live_gateway_pid() is None and not _pid_alive(recorded)
+                and not _is_managed_record(_state_path())):
             _state_path().unlink(missing_ok=True)
 
     if unresponsive:
@@ -1770,6 +1843,10 @@ def _web(
         raise typer.Exit(2)
 
     if stop:
+        if _is_managed_record(_state_path()):
+            # The record is raven-ctl's: never signal its pid or delete it, even if stale.
+            typer.echo(_MANAGED_REFUSAL + " (`raven-ctl down` / `raven-ctl status`)", err=True)
+            raise typer.Exit(1)
         if _stop_resident():
             typer.echo("raven web stopped")
         else:
@@ -1778,6 +1855,11 @@ def _web(
 
     if resolve_ui_dist() is None:
         say("No page is built. Run `make build-ui`, or install raven from a release wheel.")
+        raise typer.Exit(1)
+
+    if supervise and _is_managed_record(_state_path()):
+        # Before the launch path: a managed lane is raven-ctl's, never supervised locally.
+        say(_MANAGED_REFUSAL)
         raise typer.Exit(1)
 
     if supervise:
@@ -1797,6 +1879,10 @@ def _web(
         say(f"attaching to the engine already running: {url.split('/auth#')[0]}")
         _open(url)
         return
+
+    if _is_managed_record(_state_path()):
+        say(_MANAGED_REFUSAL)
+        raise typer.Exit(1)
 
     if foreground:
         # No supervisor and no detachment: the point of --foreground is to see
@@ -1941,12 +2027,20 @@ def register(app: typer.Typer) -> None:
             except PermissionError as exc:
                 typer.echo(f"error: {exc}; stop the gateway or remove {_state_path()}, then retry")
                 raise typer.Exit(1) from None
+            if url is None and _is_managed_record(_state_path()):
+                # Managed lane: a second local engine would race the managed slots.
+                typer.echo(_MANAGED_REFUSAL)
+                raise typer.Exit(1)
             if url is not None:
                 base = url.split("/auth#")[0]
                 typer.echo(f"the running raven gateway already hosts the page at {base}; not starting a second engine")
                 if open_browser:
                     _open(url)
                 return
+        elif _is_managed_record(_state_path()):
+            # Marker-only or unreachable managed record: never start a local engine.
+            typer.echo(_MANAGED_REFUSAL)
+            raise typer.Exit(1)
         _run(port, open_browser)
 
     @app.command("web")

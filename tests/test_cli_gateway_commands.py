@@ -197,7 +197,7 @@ def test_gateway_help_describes_the_channel_workspace_root():
     """
     r = runner.invoke(app, ["gateway", "--help"], env={"COLUMNS": "80"})
     assert r.exit_code == 0
-    output = " ".join(r.output.split())
+    output = " ".join(r.output.replace("│", " ").split())
     assert "per-session" not in output
     assert "/ws" not in output
     assert "per-channel working directories" in output

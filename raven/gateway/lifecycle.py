@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import os
 import signal
@@ -149,16 +150,21 @@ class GatewayLifecycle:
         quiesce: Callable[[float], Awaitable[bool]], activate: Callable[[], Awaitable[None]],
         checkpoint: Callable[[], None] | None = None,
         detach: Callable[[], Awaitable[None]] | None = None,
+        deactivate: Callable[[], Awaitable[None]] | None = None,
+        release_ingress: Callable[[], Awaitable[None]] | None = None,
     ) -> None:
         if role not in {"active", "standby"} or (role == "active") != (handle is not None):
             raise ValueError("Only an active gateway may hold the lane lock")
         self.role = role
+        self.initialized = False
         self.handle = handle
         self.epoch = lock._read_payload(lock._lock_path()).epoch if handle is not None else 0
         self._snapshot, self._roots = snapshot, roots
         self._quiesce, self._activate = quiesce, activate
         self._checkpoint = checkpoint
         self._detach = detach
+        self._deactivate = deactivate
+        self._release_ingress = release_ingress
         self._transition = asyncio.Lock()
         if role == "standby":
             tick_ledger.pause_claims()
@@ -183,6 +189,19 @@ class GatewayLifecycle:
             tick_ledger.pause_claims()
             self.role = "draining"
             set_gateway_role("draining")
+            if self._deactivate is not None:
+                deadline = asyncio.get_running_loop().time() + grace
+                try:
+                    takes_deadline = "deadline" in inspect.signature(self._deactivate).parameters
+                except (TypeError, ValueError):
+                    takes_deadline = False
+                try:
+                    if takes_deadline:
+                        await self._deactivate(deadline=deadline)
+                    else:
+                        await self._deactivate()
+                except TimeoutError:
+                    return {"ok": False, "reason": "busy", **await self.drain_status()}
             leave_agents_running()
             if self._detach is not None:
                 await self._detach()
@@ -194,6 +213,8 @@ class GatewayLifecycle:
                 await asyncio.to_thread(checkpoint_wals, tuple(self._roots()))
             else:
                 await asyncio.to_thread(self._checkpoint)
+            if self._release_ingress is not None:
+                await self._release_ingress()
             set_gateway_role("standby")
             self.role = "standby"
             self.close()
@@ -208,11 +229,27 @@ class GatewayLifecycle:
                     raise ValueError(f"Gateway already owns epoch {self.epoch}")
                 return {"ok": True, **await self.drain_status()}
             if self.handle is not None:
-                raise RuntimeError("Gateway is still draining; demote must finish before promotion")
+                if self.role != "draining":
+                    raise RuntimeError("Gateway is still draining; demote must finish before promotion")
+                # A refused/interrupted demote still owns the lock: resume ingress + claims.
+                if epoch is not None and epoch != self.epoch:
+                    raise ValueError(f"Gateway still owns epoch {self.epoch}")
+                set_gateway_role("active")
+                staying()
+                tick_ledger.resume_claims(epoch=self.epoch)
+                try:
+                    await self._activate()
+                except BaseException:
+                    tick_ledger.pause_claims()
+                    set_gateway_role("draining")
+                    raise
+                self.role = "active"
+                return {"ok": True, **await self.drain_status()}
             handle = await asyncio.to_thread(lock.acquire, now=time.time(), epoch=epoch)
             self.handle = handle
             self.epoch = lock._read_payload(lock._lock_path()).epoch
             try:
+                self.role = "promoting"
                 set_gateway_role("active")
                 staying()
                 tick_ledger.resume_claims(epoch=self.epoch)  # before activate: start() checks the gate

@@ -36,9 +36,9 @@ class Intake:
         self.channel_name = channel_name
         self.config = config
         self._allow_check = allow_check
-        self._submit: Callable[[TurnRequest], Awaitable[None]] | None = None
+        self._submit: Callable[[TurnRequest], Awaitable[Any]] | None = None
 
-    def set_submit(self, submit: Callable[[TurnRequest], Awaitable[None]]) -> None:
+    def set_submit(self, submit: Callable[[TurnRequest], Awaitable[Any]]) -> None:
         """Wire the spine inbound dispatch (gateway). ``publish`` submits a
         TurnRequest through it. The dispatch is control-aware (it intercepts
         /stop and /restart) — Intake stays a dumb gate + builder; the
@@ -61,9 +61,10 @@ class Intake:
         media: list[str] | None = None,
         metadata: dict[str, Any] | None = None,
         session_key: str | None = None,
-    ) -> None:
+    ) -> Any:
         """Check permission, then submit the message to the spine dispatch as a
-        TurnRequest."""
+        TurnRequest. Returns the dispatch's result (a ``TurnHandle`` when a turn
+        was scheduled, else None) so callers can tie durability to completion."""
         if not self.is_allowed(sender_id):
             logger.warning(
                 "Access denied for sender {} on channel {}. Add them to allowFrom list in config to grant access.",
@@ -81,7 +82,7 @@ class Intake:
             return
 
         meta = metadata or {}
-        await self._submit(
+        return await self._submit(
             TurnRequest(
                 origin=Origin.USER,
                 source=Source(

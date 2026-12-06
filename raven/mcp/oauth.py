@@ -37,17 +37,24 @@ deliberately not retried, until an explicit ``connect()`` (``plug.auth``).
 from __future__ import annotations
 
 import asyncio
+import base64
+import hashlib
+import hmac
+import ipaddress
 import json
 import os
 import time
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, Callable, NamedTuple
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, parse_qsl, urlencode, urlparse, urlunparse
 
 from loguru import logger
 
 from raven.utils.atomic_io import atomic_update
+
+OAUTH_STATE_TTL = 300
+"""Lifetime of an HMAC-signed state behind raven-proxy; the proxy enforces the same 300 s."""
 
 OAUTH_FLOW_TIMEOUT = 900.0
 """How long a browser authorization may stay pending before the connect
@@ -101,6 +108,72 @@ def redirect_uri() -> str | None:
     return f"{_callback_base}{_CALLBACK_PATH}" if _callback_base else None
 
 
+def _routing_identity() -> tuple[str, str]:
+    from raven.home import get_lane_dir, get_slot_dir
+
+    lane = os.environ.get("RAVEN_LANE_ID") or get_lane_dir().name
+    slot = os.environ.get("RAVEN_SLOT_ID") or get_slot_dir().name
+    if not slot or any(c not in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-" for c in slot):
+        raise OAuthUnavailableError("OAuth slot ID must contain only letters, digits, underscores, and hyphens")
+    return lane, slot
+
+
+def wrap_state(state: str, *, now: float | None = None) -> str:
+    """Wrap SDK state as ``slot.base64url({state,lane,iat}).hex_hmac``, valid for 300 seconds."""
+    secret = os.environ.get("RAVEN_OAUTH_STATE_SECRET")
+    if not secret:
+        return state
+    lane, slot = _routing_identity()
+    payload = json.dumps({"state": state, "lane": lane, "iat": int(time.time() if now is None else now)},
+                         separators=(",", ":")).encode()
+    nonce = base64.urlsafe_b64encode(payload).decode().rstrip("=")
+    signed = f"{slot}.{nonce}"
+    return f"{signed}.{hmac.new(secret.encode(), signed.encode(), hashlib.sha256).hexdigest()}"
+
+
+def unwrap_state(state: str, *, now: float | None = None) -> str:
+    """Verify routing identity, HMAC, and age before recovering SDK state."""
+    secret = os.environ.get("RAVEN_OAUTH_STATE_SECRET")
+    if not secret:
+        return state
+    lane, slot = _routing_identity()
+    try:
+        got_slot, nonce, signature = state.split(".")
+        expected = hmac.new(secret.encode(), f"{got_slot}.{nonce}".encode(), hashlib.sha256).hexdigest()
+        if got_slot != slot or not hmac.compare_digest(signature, expected):
+            raise ValueError("Invalid OAuth state signature")
+        payload = json.loads(base64.b64decode(nonce + "=" * (-len(nonce) % 4), altchars=b"-_", validate=True))
+        issued = payload["iat"]
+        age = (time.time() if now is None else now) - issued
+        if type(issued) is not int or not 0 <= age < OAUTH_STATE_TTL or payload["lane"] != lane:
+            raise ValueError("Expired or misrouted OAuth state")
+        original = payload["state"]
+        if not isinstance(original, str) or not original:
+            raise ValueError("Missing SDK OAuth state")
+        return original
+    except (KeyError, TypeError, UnicodeError) as exc:
+        raise ValueError("Malformed OAuth state") from exc
+
+
+def _callback_bind() -> tuple[str, int] | None:
+    """An explicit bind never walks ports or resolves non-loopback hostnames."""
+    value = os.environ.get("RAVEN_OAUTH_CALLBACK_BIND")
+    if value is None:
+        return ("127.0.0.1", 0) if os.environ.get("RAVEN_OAUTH_STATE_SECRET") else None
+    try:
+        parsed = urlparse(f"//{value}")
+        host, port = parsed.hostname, parsed.port
+        if host == "localhost":
+            host = "127.0.0.1"
+        if host is None or port is None or not ipaddress.ip_address(host).is_loopback:
+            raise ValueError("not loopback")
+        if parsed.username or parsed.password or parsed.path or parsed.query or parsed.fragment:
+            raise ValueError("not a bind address")
+        return host, port
+    except ValueError as exc:
+        raise OAuthUnavailableError("RAVEN_OAUTH_CALLBACK_BIND must be a loopback host:port (port 0 is ephemeral)") from exc
+
+
 CALLBACK_PORT = int(os.environ.get("RAVEN_OAUTH_CALLBACK_PORT") or 18860)
 """First choice of loopback port for the OAuth redirect.
 
@@ -148,6 +221,8 @@ async def _ensure_callback_endpoint() -> str:
 
         from aiohttp import web
 
+        bind = _callback_bind()
+
         async def _handler(request: "web.Request") -> "web.Response":
             ok, html = resolve_callback(dict(request.query))
             return web.Response(
@@ -161,6 +236,23 @@ async def _ensure_callback_endpoint() -> str:
         app.router.add_get(_CALLBACK_PATH, _handler)
         runner = web.AppRunner(app)
         await runner.setup()
+        if bind is not None:
+            try:
+                site = web.TCPSite(runner, *bind)
+                await site.start()
+            except OSError as exc:
+                await runner.cleanup()
+                raise OAuthUnavailableError(f"Cannot bind the configured OAuth callback listener: {exc}") from exc
+            port = site._server.sockets[0].getsockname()[1]
+            _fallback_runner = runner
+            host = f"[{bind[0]}]" if ":" in bind[0] else bind[0]
+            _callback_base = (
+                os.environ.get("RAVEN_OAUTH_CALLBACK_ORIGIN", "").rstrip("/") or f"http://127.0.0.1:{CALLBACK_PORT}"
+                if os.environ.get("RAVEN_OAUTH_STATE_SECRET")
+                else f"http://{host}:{port}"
+            )
+            logger.info("MCP OAuth: private callback listener on {}:{}", bind[0], port)
+            return f"{_callback_base}{_CALLBACK_PATH}"
         port = None
         for candidate in range(CALLBACK_PORT, CALLBACK_PORT + CALLBACK_PORT_TRIES):
             try:
@@ -201,6 +293,10 @@ def resolve_callback(query: dict[str, Any]) -> tuple[bool, str]:
     a failure page — a one-shot future can never be redeemed twice.
     """
     state = str(query.get("state") or "")
+    try:
+        state = unwrap_state(state)
+    except ValueError:
+        return False, _page(False, "This authorization link is invalid, expired, or belongs to another slot.")
     entry = _PENDING.pop(state, None)
     if entry is None:
         return False, _page(False, "This authorization link is stale or was already used.")
@@ -603,6 +699,13 @@ class _Flow:
         self._can_park = can_park
         self._state: str | None = None
 
+    @staticmethod
+    def _flow_timeout() -> float:
+        """Signed state behind the proxy dies at its 300 s TTL; waiting longer is pointless."""
+        if os.environ.get("RAVEN_OAUTH_STATE_SECRET"):
+            return float(min(OAUTH_FLOW_TIMEOUT, OAUTH_STATE_TTL))
+        return OAUTH_FLOW_TIMEOUT
+
     def _emit(self, event: str, payload: dict) -> None:
         if self._notify is None:
             return
@@ -615,6 +718,13 @@ class _Flow:
         state = parse_qs(urlparse(auth_url).query).get("state", [""])[0]
         if not state:
             raise OAuthUnavailableError("authorization URL carries no state parameter")
+        routed_state = wrap_state(state)
+        if routed_state != state:
+            parsed = urlparse(auth_url)
+            auth_url = urlunparse(parsed._replace(query=urlencode([
+                (key, routed_state if key == "state" else value)
+                for key, value in parse_qsl(parsed.query, keep_blank_values=True)
+            ])))
         # Register before the browser opens: the user can be faster than us.
         fut: asyncio.Future = asyncio.get_running_loop().create_future()
         _PENDING[state] = _Pending(self._server, fut, auth_url, self._can_park)
@@ -627,7 +737,7 @@ class _Flow:
             {
                 "server": self._server,
                 "url": auth_url,
-                "expires_in": OAUTH_FLOW_TIMEOUT,
+                "expires_in": self._flow_timeout(),
                 "interactive": self._interactive,
             },
         )
@@ -663,11 +773,11 @@ class _Flow:
             raise OAuthWaitTimeoutError(f"'{self._server}' needs authorization, and this connect cannot wait for it")
         fut = _PENDING[state].future
         try:
-            code, got_state = await asyncio.wait_for(fut, timeout=OAUTH_FLOW_TIMEOUT)
+            code, got_state = await asyncio.wait_for(fut, timeout=self._flow_timeout())
         except asyncio.TimeoutError as e:
             self._emit("oauth.done", {"server": self._server, "ok": False, "error": "timeout"})
             raise OAuthWaitTimeoutError(
-                f"authorization for '{self._server}' timed out after {OAUTH_FLOW_TIMEOUT:.0f}s"
+                f"authorization for '{self._server}' timed out after {self._flow_timeout():.0f}s"
             ) from e
         except OAuthWaitTimeoutError as e:
             self._emit("oauth.done", {"server": self._server, "ok": False, "error": str(e)})

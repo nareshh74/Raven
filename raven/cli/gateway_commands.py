@@ -65,7 +65,18 @@ async def _control_plane_port() -> int:
     they all read it from the lock payload, and ``ControlPlaneServer.start``
     reads the bound port back off the socket for exactly this case.
     """
+    import os
+
     from raven.rpc.transports.ws import pick_port
+
+    explicit = os.environ.get("RAVEN_CONTROL_PORT", "").strip()
+    if os.environ.get("RAVEN_MANAGED_BY") == "raven-ctl":
+        return 0  # concurrent slots: OS-assigned, published via the endpoint file; never inherit
+    if explicit:
+        try:
+            return max(0, int(explicit))
+        except ValueError:
+            logger.warning("control plane: ignoring invalid RAVEN_CONTROL_PORT={!r}", explicit)
 
     try:
         return await pick_port(_CONTROL_PORT_DEFAULT)
@@ -390,6 +401,11 @@ def register(app: typer.Typer) -> None:  # noqa: C901 (cc 87: pre-existing, abov
                 "Serve the browser page on this port, whatever gateway.page.enabled says. "
                 "Used by `raven web`, which pins the page to the port its open tab is on."
             ),
+        ),
+        strict_page_port: bool = typer.Option(
+            False,
+            "--strict-page-port",
+            help="Fail rather than probe forward when --page-port is taken (reclaim the exact port).",
         ),
         workspace: str | None = typer.Option(
             None,
@@ -884,10 +900,13 @@ def register(app: typer.Typer) -> None:  # noqa: C901 (cc 87: pre-existing, abov
                     from raven.cli._gateway_page import mount_page
 
                     try:
-                        page_mount = await mount_page(agent, page_on, linked_chat=linked_chat)
+                        page_mount = await mount_page(agent, page_on, linked_chat=linked_chat, pinned=page_port is not None and (strict_page_port or os.environ.get("RAVEN_MANAGED_BY") == "raven-ctl"))
                     except OSError as exc:
                         logger.warning("page mount failed ({}); gateway continues without the page", exc)
                 if page_mount is not None:
+                    if page_mount.gateway is not None:
+                        page_mount.gateway.lifecycle = lifecycle
+                        page_mount.gateway.readiness = lambda: lifecycle.initialized and channels.ingress_ready
                     # On every mount, not once: a swap's teardown disarms the
                     # page and the next generation mounts it afresh. Both names
                     # are bound later in `run`, before any bind runs. Pinned by
@@ -974,7 +993,7 @@ def register(app: typer.Typer) -> None:  # noqa: C901 (cc 87: pre-existing, abov
                 from raven.spine import Text
                 from raven.spine.turn import BusyPolicy
 
-                async def _inbound_dispatch(req) -> None:
+                async def _inbound_dispatch(req):
                     if link_unavailable and req.source.channel == "telegram":
                         await gw_hub.dispatch(
                             Text(
@@ -987,10 +1006,15 @@ def register(app: typer.Typer) -> None:  # noqa: C901 (cc 87: pre-existing, abov
                         )
                         await end_channel_turn(channels.get_channel(req.source.channel), req.source.chat_id)
                         return
-                    if linked_chat is not None and await linked_chat.dispatch(
-                        req, page_mount.scheduler if page_mount is not None else None, question_broker, agent.subagents
-                    ):
-                        return
+                    linked = (
+                        await linked_chat.dispatch(
+                            req, page_mount.scheduler if page_mount is not None else None, question_broker, agent.subagents
+                        )
+                        if linked_chat is not None
+                        else False
+                    )
+                    if linked is not False:
+                        return None if linked is True else linked  # turn handle keeps the update staged
                     cmd = req.text.strip().lower()
                     cid = req.conversation or f"{req.source.channel}:{req.source.chat_id}"
                     if cmd == "/stop":
@@ -1018,9 +1042,9 @@ def register(app: typer.Typer) -> None:  # noqa: C901 (cc 87: pre-existing, abov
                         # A turn is already running this conversation — submit as
                         # BusyPolicy.INJECT so the loop merges this message at its
                         # next iteration instead of queuing a fresh turn.
-                        gw_scheduler.submit(replace(req, busy=BusyPolicy.INJECT))
+                        return gw_scheduler.submit(replace(req, busy=BusyPolicy.INJECT))
                     else:
-                        gw_scheduler.submit(req)  # fire-and-forget (no readback)
+                        return gw_scheduler.submit(req)  # handle lets the channel defer its durable ack
 
                 # Both halves of a channel's wiring outlive this generation's
                 # launch, because a channel can be born after it (see
@@ -1274,6 +1298,7 @@ def register(app: typer.Typer) -> None:  # noqa: C901 (cc 87: pre-existing, abov
                 # A standby boot started none of these (claims were paused); each
                 # start() is a no-op when already running.
                 publish_control_endpoint(control_endpoint[0], control_endpoint[1], control_endpoint[2])
+                await channels.resume_ingress()
                 schedule_remote_resume(agent.subagents)
                 await cron.start()
                 await heartbeat.start()
@@ -1303,6 +1328,8 @@ def register(app: typer.Typer) -> None:  # noqa: C901 (cc 87: pre-existing, abov
             lifecycle = GatewayLifecycle(
                 role=role, handle=_lock_handle, snapshot=_snapshot,
                 roots=lambda: [get_lane_dir()], quiesce=_quiesce, activate=_activate, detach=_detach,
+                deactivate=channels.pause_ingress,
+                release_ingress=channels.release_ingress,
             )
             set_gateway_role(role)
             register_control_methods(
@@ -1325,8 +1352,26 @@ def register(app: typer.Typer) -> None:  # noqa: C901 (cc 87: pre-existing, abov
                 # test_the_gateway_takes_its_control_port_from_the_fallback.
                 control = ControlPlaneServer(await _control_plane_port(), auth_token=control_token)  # pragma: no cover
                 control.bind(control_dispatcher)
-                bound_host, bound_port = await control.start()
+                try:
+                    bound_host, bound_port = await control.start()
+                except OSError:  # probed free, then lost the race (EADDRINUSE / WSAEADDRINUSE)
+                    logger.warning("control plane: port taken at bind; using an OS-assigned port")
+                    control = ControlPlaneServer(0, auth_token=control_token)
+                    control.bind(control_dispatcher)
+                    bound_host, bound_port = await control.start()
                 control_endpoint[:] = [bound_host, bound_port, control_token]
+                _ep_file = os.environ.get("RAVEN_CONTROL_ENDPOINT_FILE")
+                if _ep_file:  # raven-ctl: private per-slot endpoint, standby included
+                    import json as _json
+                    from pathlib import Path as _Path
+
+                    from raven.utils.atomic_io import atomic_replace
+
+                    atomic_replace(
+                        _Path(_ep_file),
+                        _json.dumps({"host": bound_host, "port": bound_port, "token": control_token, "pid": os.getpid()}),
+                        mode=0o600,
+                    )
                 if role == "active":  # a standby must not overwrite the owner's endpoint
                     publish_control_endpoint(bound_host, bound_port, control_token)
                 console.print(f"[green]✓[/green] Control plane: ws://{bound_host}:{bound_port}/ws")
@@ -1342,6 +1387,7 @@ def register(app: typer.Typer) -> None:  # noqa: C901 (cc 87: pre-existing, abov
                 await heartbeat.start()
                 if sentinel_runner is not None:
                     await sentinel_runner.start()
+                lifecycle.initialized = True
                 try:
                     health_server = await asyncio.start_server(_health_handler, "127.0.0.1", port)
                     console.print(f"[green]✓[/green] Health: http://127.0.0.1:{port}/health")
@@ -1382,6 +1428,10 @@ def register(app: typer.Typer) -> None:  # noqa: C901 (cc 87: pre-existing, abov
                 else:
                     raise
             finally:
+                lifecycle.initialized = False
+                if page_mount is not None and page_mount.gateway is not None:
+                    page_mount.gateway.subsystems_ready = False
+                    page_mount.gateway.readiness = None
                 lifecycle.close()
                 restore_signals()
                 # Before anything that waits: a cover still converting holds a
