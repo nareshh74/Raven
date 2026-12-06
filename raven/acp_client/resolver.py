@@ -23,6 +23,8 @@ from raven.acp_client.autofill import Question, Resolution
 from raven.spine.events import ToolEvent, ToolPhase
 
 RECALL_BUDGET_S = 5.0
+BOUNDED_RECALL_BUDGET_S = 8.0
+"""Budget for backends that set `has_bounded_recall_deadline` (EverOS)."""
 """Matches `MemorySegmentBuilder._RECALL_BUDGET_S`. The same store, the same
 turn, and the same rule: memory improves an answer, it never gates one."""
 
@@ -162,14 +164,20 @@ class Autofill:
             return []
         query = "\n".join(q.prompt for q in questions)
         try:
-            hits = await asyncio.wait_for(
-                backend.recall(
-                    query=query,
-                    user_id=self._loop.memory_config.user_id,
-                    top_k=self._loop.memory_config.memory_top_k,
-                ),
-                timeout=RECALL_BUDGET_S,
+            call = backend.recall(
+                query=query,
+                user_id=self._loop.memory_config.user_id,
+                top_k=self._loop.memory_config.memory_top_k,
             )
+            if getattr(backend, "has_bounded_recall_deadline", False) is True:
+                # Only a backend that owns its deadline (EverOS records its
+                # breaker strike there) is shielded from a shorter form
+                # deadline; the rest are cancelled with the form, as before.
+                task = asyncio.ensure_future(asyncio.wait_for(call, timeout=BOUNDED_RECALL_BUDGET_S))
+                task.add_done_callback(lambda t: t.cancelled() or t.exception())
+                hits = await asyncio.shield(task)
+            else:
+                hits = await asyncio.wait_for(call, timeout=RECALL_BUDGET_S)
         except Exception as exc:  # noqa: BLE001 - the conversation alone is still a decision
             logger.debug("question autofill: recall unavailable ({}); deciding on the turn alone", exc)
             return []

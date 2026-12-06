@@ -26,6 +26,9 @@ if TYPE_CHECKING:
 # its circuit breaker fires first; this is the floor under any third-party
 # MemoryBackend, which the Protocol does not oblige to have a timeout at all.
 _RECALL_BUDGET_S: float = 5.0
+# Backends that set has_bounded_recall_deadline (EverOS) own a longer deadline
+# and get a budget strictly outside it, so their timeout fires first.
+_BOUNDED_RECALL_BUDGET_S: float = 8.0
 
 
 class MemorySegmentBuilder:
@@ -91,6 +94,11 @@ class MemorySegmentBuilder:
     async def _recall(self, query: str) -> list[Any]:
         if self._backend is None:
             return []
+        budget = (
+            _BOUNDED_RECALL_BUDGET_S
+            if getattr(self._backend, "has_bounded_recall_deadline", False) is True
+            else _RECALL_BUDGET_S
+        )
         try:
             hits = await asyncio.wait_for(
                 self._backend.recall(
@@ -98,12 +106,12 @@ class MemorySegmentBuilder:
                     user_id=self._user_id,
                     top_k=self._top_k(),
                 ),
-                timeout=_RECALL_BUDGET_S,
+                timeout=budget,
             )
         except TimeoutError:
             logger.warning(
                 "memory recall exceeded its {}s turn budget; continuing this turn without recalled memory",
-                _RECALL_BUDGET_S,
+                budget,
             )
             return []
         except Exception as e:
