@@ -1820,3 +1820,40 @@ async def test_a_sealed_runs_task_row_counts_carried_and_reads_as_a_hand_off(wor
 def test_a_carried_node_moves_no_rung_of_the_status_ladder() -> None:
     assert task_rows._task_status(["completed", "carried"]) == "completed"
     assert task_rows._task_status(["running", "carried"]) == "running"
+
+
+async def test_tasks_list_offloads_blocking_scan_from_event_loop(
+    workspace: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+    import time
+
+    from raven.rpc.methods import tasks as tasks_mod
+
+    _session_dir(workspace).mkdir(parents=True, exist_ok=True)
+
+    def _slow_spawn_rows(*_args: Any, **_kwargs: Any) -> list[dict[str, Any]]:
+        time.sleep(0.12)
+        return []
+
+    monkeypatch.setattr(tasks_mod, "spawn_rows", _slow_spawn_rows)
+
+    ticks = 0
+    stop = False
+
+    async def _ticker() -> None:
+        nonlocal ticks
+        while not stop:
+            ticks += 1
+            await asyncio.sleep(0.01)
+
+    ticker = asyncio.create_task(_ticker())
+    try:
+        result = await tasks_list({"session_key": SESSION})
+    finally:
+        stop = True
+        await ticker
+
+    assert result == {"tasks": []}
+    assert ticks >= 3, f"event loop stalled during tasks_list (ticks={ticks})"

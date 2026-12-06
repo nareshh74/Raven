@@ -5788,6 +5788,49 @@ async def test_a_run_cancelled_while_its_steps_go_to_disk_gets_no_second_copy_fr
     assert frames_backfill.backfill(trace_dir)["written"] == 0
 
 
+async def test_live_steps_finish_offloads_disk_writes_from_event_loop(
+    trace_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import time
+
+    from raven.agent.subagent.backends import observability
+    from raven.tracing import trace as tracing
+
+    real_write = observability._write_step
+
+    def _slow_write(span, identity, step):
+        time.sleep(0.04)
+        real_write(span, identity, step)
+
+    monkeypatch.setattr(observability, "_write_step", _slow_write)
+
+    events = [
+        {"t": "say", "text": f"step {i}", "at": "2026-01-01T00:00:01+00:00"}
+        for i in range(4)
+    ]
+
+    ticks = 0
+    stop = False
+
+    async def _ticker() -> None:
+        nonlocal ticks
+        while not stop:
+            ticks += 1
+            await asyncio.sleep(0.01)
+
+    with tracing.span("subagent.run", kind="subagent") as sp:
+        live = observability.LiveSteps(sp, prompt="hi")
+        ticker = asyncio.create_task(_ticker())
+        try:
+            await live.finish(events, elapsed_ms=100)
+        finally:
+            stop = True
+            await ticker
+
+    assert ticks >= 3, f"event loop stalled during LiveSteps.finish (ticks={ticks})"
+
+
 async def test_the_span_measures_the_reply_it_handed_back(trace_dir, tmp_path: Path) -> None:
     """`answer_chars` is the length of the answer on both transports.
 

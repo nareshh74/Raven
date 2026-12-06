@@ -51,6 +51,32 @@ def _extract_port(base_url: str) -> str:
 
 
 _PROBE_TIMEOUT_S = 1.0
+_PROBE_CAPS_LOCK = __import__("threading").Lock()
+_PROBE_CAPS_SEQ = 0
+_LAST_PROBE_CAPS: dict[str, tuple[int, dict[str, bool]]] = {}
+
+
+def _probe_caps_seq() -> int:
+    with _PROBE_CAPS_LOCK:
+        return _PROBE_CAPS_SEQ
+
+
+def _take_probe_caps(base_url: str, *, after_seq: int) -> dict[str, bool] | None:
+    key = base_url.rstrip("/")
+    with _PROBE_CAPS_LOCK:
+        entry = _LAST_PROBE_CAPS.get(key)
+        if entry is None or entry[0] <= after_seq:
+            return None
+        return dict(entry[1])
+
+
+def _loopback_probe_url(base_url: str) -> str:
+    if sys.platform != "win32":
+        return base_url
+    parsed = urlparse(base_url)
+    if parsed.hostname != "localhost":
+        return base_url
+    return base_url.replace("://localhost", "://127.0.0.1", 1)
 
 
 class ProbeVerdict(Enum):
@@ -71,17 +97,30 @@ class ProbeVerdict(Enum):
 
 def probe_health(base_url: str, *, timeout: float = _PROBE_TIMEOUT_S) -> ProbeVerdict:
     """Ask ``{base_url}/health`` whether a server is answering there."""
+    global _PROBE_CAPS_SEQ
     import httpx
+    from raven_everos.health import parse_capabilities
 
+    request_base = _loopback_probe_url(base_url).rstrip("/")
     try:
-        r = httpx.get(f"{base_url}/health", timeout=timeout)
+        r = httpx.get(f"{request_base}/health", timeout=timeout)
     except httpx.ConnectError:
         return ProbeVerdict.REFUSED
     except httpx.TimeoutException:
         return ProbeVerdict.TIMEOUT
     except Exception:
         return ProbeVerdict.ERROR
-    return ProbeVerdict.OK if r.status_code == 200 else ProbeVerdict.ERROR
+    if r.status_code != 200:
+        return ProbeVerdict.ERROR
+    try:
+        caps = parse_capabilities(r.json())
+    except Exception:
+        caps = {}
+    if caps:
+        with _PROBE_CAPS_LOCK:
+            _PROBE_CAPS_SEQ += 1
+            _LAST_PROBE_CAPS[base_url.rstrip("/")] = (_PROBE_CAPS_SEQ, caps)
+    return ProbeVerdict.OK
 
 
 def _probe_health(base_url: str) -> bool:

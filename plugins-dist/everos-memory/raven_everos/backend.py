@@ -424,10 +424,21 @@ class _HttpEverosAdapter:
         self._base_url = base_url.rstrip("/")
         self._api_key = api_key
         self._owns_client = client is None
-        self._client = client or httpx.AsyncClient(
-            timeout=httpx.Timeout(timeout_s, connect=min(timeout_s, _RECALL_CONNECT_TIMEOUT_S)),
-        )
+        if client is not None:
+            self._client = client
+        else:
+            from urllib.parse import urlparse
+
+            timeout = httpx.Timeout(timeout_s, connect=min(timeout_s, _RECALL_CONNECT_TIMEOUT_S))
+            limits = httpx.Limits(keepalive_expiry=60.0)
+            if sys.platform == "win32" and urlparse(self._base_url).hostname == "localhost":
+                # Avoid Windows IPv6 ::1 refusal delay when connecting to IPv4-bound localhost.
+                transport = httpx.AsyncHTTPTransport(local_address="0.0.0.0", limits=limits)
+                self._client = httpx.AsyncClient(timeout=timeout, transport=transport)
+            else:
+                self._client = httpx.AsyncClient(timeout=timeout, limits=limits)
         self._caps: dict[str, bool] | None = None
+        self._caps_lock: asyncio.Lock | None = None
 
     async def aclose(self) -> None:
         """Close the underlying client if we own it. Idempotent."""
@@ -465,14 +476,20 @@ class _HttpEverosAdapter:
         Cached because everos documents a tier change as requiring a server
         restart, and the adapter does not outlive one.
         """
-        if self._caps is None:
+        if self._caps is not None:
+            return self._caps
+        if self._caps_lock is None:
+            self._caps_lock = asyncio.Lock()
+        async with self._caps_lock:
+            if self._caps is not None:
+                return self._caps
             caps = await self._probe_capabilities()
             if not caps:
                 # Not an answer, so not cached: the next call asks again rather
                 # than sending untuned requests for the life of the adapter.
                 return {}
             self._caps = caps
-        return self._caps
+            return self._caps
 
     async def _probe_capabilities(self) -> dict[str, bool]:
         from raven_everos.health import HEALTH_TIMEOUT_S, parse_capabilities
@@ -814,7 +831,7 @@ class EverosBackend:
 
     # ── Service state ───────────────────────────────────────────────
 
-    def _apply_probe(self, result: Any) -> None:
+    def _apply_probe(self, result: Any, *, caps: dict[str, bool] | None = None) -> None:
         """Move the state to whatever the probe just proved.
 
         ``REFUSED`` is the only result that needs a second question. Nothing is
@@ -828,8 +845,11 @@ class EverosBackend:
         if self._state in _TERMINAL_STATES:
             return
         if result is ProbeVerdict.OK:
-            if self._state is not ServiceState.READY and isinstance(self._adapter, _HttpEverosAdapter):
-                self._adapter._caps = None
+            if isinstance(self._adapter, _HttpEverosAdapter):
+                if caps:
+                    self._adapter._caps = dict(caps)
+                elif self._state is not ServiceState.READY:
+                    self._adapter._caps = None
             self._state = ServiceState.READY
             return
         if result is ProbeVerdict.TIMEOUT:
@@ -890,11 +910,12 @@ class EverosBackend:
     async def _probe_once(self) -> None:
         if self._mode == "disabled":
             return
-        from raven_everos.server import ProbeVerdict, probe_health
+        from raven_everos.server import ProbeVerdict, _probe_caps_seq, _take_probe_caps, probe_health
 
         base_url = self._config.get("base_url") or DEFAULT_EVEROS_BASE_URL
         if self._stopping or not self._probe_slots.acquire(blocking=False):
             return
+        before_seq = _probe_caps_seq()
         try:
             if self._probe_executor is None:
                 self._probe_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="everos-probe")
@@ -909,7 +930,8 @@ class EverosBackend:
         result = await asyncio.wrap_future(future)
         if self._stopping:
             return
-        self._apply_probe(result)
+        caps = _take_probe_caps(base_url, after_seq=before_seq) if result is ProbeVerdict.OK else None
+        self._apply_probe(result, caps=caps)
         # TIMEOUT as well as REFUSED: on Windows a connection to a port nobody
         # listens on can take longer to be refused than the probe waits, and
         # the verdict then reads "slow", not "gone". A server that is merely

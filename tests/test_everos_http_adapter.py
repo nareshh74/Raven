@@ -887,3 +887,85 @@ class TestAChunkedStoreThatFailsPartway:
         ]
         assert [r.content for r in mock.requests[:2]] == first
         assert "s" not in b._unflushed
+
+
+class TestRecallLatencyOverheadFixes:
+    async def test_concurrent_capabilities_probes_singleflight(self) -> None:
+        health_calls = 0
+
+        async def slow_health(request: httpx.Request) -> httpx.Response:
+            nonlocal health_calls
+            if request.url.path == "/health":
+                health_calls += 1
+                await asyncio.sleep(0.03)
+                return httpx.Response(200, json={"status": "ok", "capabilities": {"llm": True, "embed": True, "rerank": False}})
+            return httpx.Response(404)
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(slow_health)) as client:
+            adapter = _HttpEverosAdapter("http://everos.test", client=client)
+            c1, c2 = await asyncio.gather(adapter._capabilities(), adapter._capabilities())
+
+        assert health_calls == 1
+        assert c1 == c2 == {"llm": True, "embed": True, "rerank": False}
+
+    async def test_probe_once_seeds_adapter_caps_avoiding_redundant_health_check(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from raven_everos.backend import ServiceState
+
+        health_calls_on_adapter = 0
+        mock = _MockEverOS()
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            nonlocal health_calls_on_adapter
+            if request.url.path == "/health":
+                health_calls_on_adapter += 1
+            return mock.handler(request)
+
+        monkeypatch.setattr(
+            httpx,
+            "get",
+            lambda url, timeout=1.0: httpx.Response(
+                200,
+                json={"status": "ok", "capabilities": {"llm": True, "embed": True, "rerank": False}},
+            ),
+        )
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            b = EverosBackend(
+                _ctx(tmp_path, base_url="http://localhost:18791"),
+                adapter=_HttpEverosAdapter("http://localhost:18791", client=client),
+            )
+            b._state = ServiceState.UNRESPONSIVE
+            b._adapter._caps = {"llm": True, "embed": True, "rerank": True}
+            await b._probe_once()
+            assert b._state is ServiceState.READY
+            assert b._adapter._caps == {"llm": True, "embed": True, "rerank": False}
+            caps = await b._adapter._capabilities()
+            assert caps == {"llm": True, "embed": True, "rerank": False}
+            assert health_calls_on_adapter == 0
+            if b._probe_executor is not None:
+                b._probe_executor.shutdown(wait=False)
+
+    async def test_http_adapter_configures_keepalive_and_windows_ipv4_loopback(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        import sys as _sys
+
+        monkeypatch.setattr(_sys, "platform", "win32")
+        local_adapter = _HttpEverosAdapter("http://localhost:18791")
+        remote_adapter = _HttpEverosAdapter("http://10.0.0.5:18791")
+        try:
+            assert local_adapter._base_url == "http://localhost:18791"
+            local_pool = local_adapter._client._transport._pool
+            remote_pool = remote_adapter._client._transport._pool
+            assert local_pool._keepalive_expiry >= 30.0
+            assert remote_pool._keepalive_expiry >= 30.0
+            assert local_pool._local_address == "0.0.0.0"
+            assert remote_pool._local_address is None
+        finally:
+            await local_adapter.aclose()
+            await remote_adapter.aclose()
+

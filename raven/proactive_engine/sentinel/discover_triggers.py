@@ -52,6 +52,7 @@ class DiscoverTriggerStore:
     def __init__(self, store_path: Path) -> None:
         self.store_path = store_path
         self.lock_path = store_path.with_suffix(store_path.suffix + ".lock")
+        self._empty_stat: tuple[int, int, int] | None = None
 
     @contextmanager
     def _locked(self) -> Iterator[None]:
@@ -131,16 +132,32 @@ class DiscoverTriggerStore:
             triggers = self._read()
             triggers.append(trigger)
             self._write(triggers)
+        self._empty_stat = None
         return trigger
+
+    def _stat_token(self) -> tuple[int, int, int] | None:
+        try:
+            st = self.store_path.stat()
+        except OSError:
+            return None
+        return (st.st_ino, st.st_mtime_ns, st.st_size)
 
     def consume_all(self) -> list[DiscoverTrigger]:
         """Atomically drain all queued triggers. fcntl serializes
         concurrent consumers so each trigger fires exactly once."""
+        token = self._stat_token()
+        if token is None:
+            self._empty_stat = None
+            return []
+        if self._empty_stat == token:
+            return []
         with self._locked():
             triggers = self._read()
             if not triggers:
+                self._empty_stat = self._stat_token()
                 return []
             self._write([])
+            self._empty_stat = self._stat_token()
         return triggers
 
 

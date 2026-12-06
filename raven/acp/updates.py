@@ -50,6 +50,7 @@ KNOWN_EVENT_TYPES = frozenset(
         "thinking.delta",
         "tool.start",
         "tool.complete",
+        "tool.streaming",
         "message.start",
         "message.injected",
         "turn.started",
@@ -192,6 +193,22 @@ def _text_chunk(kind: str, text: str, meta: dict[str, Any] | None = None) -> dic
     return update
 
 
+def _tool_streaming(payload: dict[str, Any], meta: dict[str, Any] | None = None) -> dict[str, Any]:
+    merged_meta: dict[str, Any] = dict(meta) if meta else {}
+    merged_meta["raven.toolStreaming"] = True
+    name = payload.get("name")
+    if isinstance(name, str) and name:
+        merged_meta["raven.toolName"] = name
+    size = payload.get("bytes")
+    if isinstance(size, int) and size >= 0:
+        merged_meta["raven.toolArgBytes"] = size
+    update: dict[str, Any] = {"sessionUpdate": "session_info_update", "_meta": merged_meta}
+    updated_at = payload.get("updated_at")
+    if isinstance(updated_at, str) and updated_at:
+        update["updatedAt"] = updated_at
+    return update
+
+
 def _meta_for(payload: dict[str, Any]) -> dict[str, Any] | None:
     """The ``_meta`` an event's raven-specific fields belong in, or ``None``.
 
@@ -249,6 +266,9 @@ def translate(event: Any, *, cwd: str | None = None, session_cost: float | None 
 
     if kind == "tool.complete":
         return Translated(updates=(_tool_call_update(payload, meta),))
+
+    if kind == "tool.streaming":
+        return Translated(updates=(_tool_streaming(payload, meta),))
 
     if kind == "notice":
         return _notice(payload, meta)

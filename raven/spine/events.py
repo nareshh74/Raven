@@ -246,7 +246,17 @@ class EpisodeStart:
     conversation_id: str | None = None
 
 
-RunnerEvent = ToolEvent | Text | MediaOut | StreamDelta | Reasoning | Notice | EpisodeStart
+@dataclass(frozen=True)
+class ToolStreaming:
+    """Throttled liveness signal emitted while tool-call arguments stream."""
+
+    name: str = ""
+    bytes_received: int = 0
+    source: Source | None = None
+    conversation_id: str | None = None
+
+
+RunnerEvent = ToolEvent | Text | MediaOut | StreamDelta | Reasoning | Notice | EpisodeStart | ToolStreaming
 # Same union, named for its delivery role: what the hub routes and an Outlet renders.
 Deliverable = RunnerEvent
 TurnEvent = TurnStarted | TurnFailed | TurnEnded | RunnerEvent

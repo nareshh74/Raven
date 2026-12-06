@@ -253,3 +253,68 @@ def test_discovery_uses_the_already_loaded_provider_snapshot(monkeypatch):
     )
     assert result["ok"] is True
     assert result["model_ids"] == ["renamed"]
+
+
+@pytest.mark.asyncio
+async def test_copilot_decision_credentials_cached_within_ttl(monkeypatch):
+    from raven.providers.litellm_provider import LiteLLMProvider
+    from litellm.llms.github_copilot import authenticator, common_utils
+
+    calls = 0
+
+    def fake_auth():
+        nonlocal calls
+        calls += 1
+        return SimpleNamespace(
+            get_api_key=lambda: f"tok-{calls}",
+            get_api_base=lambda: "https://upstream.invalid",
+        )
+
+    monkeypatch.setattr(authenticator, "Authenticator", fake_auth)
+    monkeypatch.setattr(common_utils, "get_copilot_default_headers", lambda token: {
+        "Authorization": f"Bearer {token}", "X-Client-Route": "native",
+    })
+    provider = object.__new__(LiteLLMProvider)
+    provider._provider_name = "github_copilot"
+    provider.api_key = None
+    provider.api_base = None
+    provider.extra_headers = {}
+
+    base1, h1 = await provider.decision_credentials()
+    base2, h2 = await provider.decision_credentials()
+    assert calls == 1
+    assert base1 == base2 == "https://upstream.invalid"
+    assert h1["Authorization"] == h2["Authorization"] == "Bearer tok-1"
+
+
+@pytest.mark.asyncio
+async def test_decision_transport_keeps_connections_warm_and_avoids_built_thread_hop(monkeypatch):
+    import asyncio as _asyncio
+    from raven.config.schema import Config
+    from raven.providers.binding import ModelBinding
+    from raven.providers.lazy import LazyProvider
+    from raven.providers.pool import ProviderPool
+
+    class FakeRealProvider:
+        tls_verify = True
+
+        async def decision_credentials(self):
+            return "https://api.example.test", {"Authorization": "Bearer k"}
+
+    real = FakeRealProvider()
+    lazy = LazyProvider(lambda: real, "m", None)
+    assert lazy._built() is real
+
+    pool = ProviderPool(Config())
+    binding = ModelBinding(lazy, "m", provider_name="custom", pool=pool)
+
+    async def forbid_to_thread(*args, **kwargs):
+        raise AssertionError("already-built LazyProvider must not hop to a thread")
+
+    monkeypatch.setattr(_asyncio, "to_thread", forbid_to_thread)
+    transport = await pool.decision_transport(binding)
+    try:
+        assert transport.client._transport._pool._keepalive_expiry >= 30.0
+    finally:
+        await pool.aclose()
+

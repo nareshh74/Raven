@@ -92,6 +92,76 @@ _SOFT_DEADLINE_INSTRUCTION = (
     "from the findings gathered so far."
 )
 _PARTIAL_PROGRESS_MAX_CHARS = 500
+_WRAP_UP_MAX_CHARS = 120_000
+_WRAP_UP_KEEP_RECENT_TOOLS = 6
+_WRAP_UP_OLD_TOOL_CHARS = 1_200
+_WRAP_UP_TIGHT_TOOL_CHARS = 300
+
+
+def _message_text_chars(msg: Mapping[str, Any]) -> int:
+    content = msg.get("content")
+    if isinstance(content, str):
+        return len(content)
+    if isinstance(content, list):
+        total = 0
+        for part in content:
+            if isinstance(part, Mapping):
+                text = part.get("text")
+                if isinstance(text, str):
+                    total += len(text)
+        return total
+    return 0
+
+
+def _truncate_tool_text(text: str, limit: int) -> str:
+    if len(text) <= limit:
+        return text
+    omitted = len(text) - limit
+    head = max(limit // 2, 1)
+    tail = max(limit - head, 0)
+    marker = f"\n...[truncated {omitted} chars for wrap-up]...\n"
+    return f"{text[:head]}{marker}{text[-tail:]}" if tail else f"{text[:head]}{marker}"
+
+
+def _compact_wrap_up_messages(
+    messages: Sequence[dict[str, Any]],
+    *,
+    max_total_chars: int = _WRAP_UP_MAX_CHARS,
+    keep_recent_tools: int = _WRAP_UP_KEEP_RECENT_TOOLS,
+    old_tool_chars: int = _WRAP_UP_OLD_TOOL_CHARS,
+) -> list[dict[str, Any]]:
+    """Compact bulky older tool outputs for wrap-up without mutating transcript history."""
+    if sum(_message_text_chars(m) for m in messages) <= max_total_chars:
+        return list(messages)
+    tool_indices = [
+        i for i, m in enumerate(messages) if m.get("role") == "tool" and isinstance(m.get("content"), str)
+    ]
+    if not tool_indices:
+        return list(messages)
+    recent_set = set(tool_indices[-keep_recent_tools:]) if keep_recent_tools > 0 else set()
+    compacted = list(messages)
+    for cap in (old_tool_chars, _WRAP_UP_TIGHT_TOOL_CHARS):
+        for idx in tool_indices:
+            if idx in recent_set:
+                continue
+            content = compacted[idx].get("content")
+            if isinstance(content, str) and len(content) > cap:
+                updated = dict(compacted[idx])
+                updated["content"] = _truncate_tool_text(content, cap)
+                compacted[idx] = updated
+        if sum(_message_text_chars(m) for m in compacted) <= max_total_chars:
+            return compacted
+    if recent_set:
+        per_recent = max(4_000, max_total_chars // max(1, len(recent_set) + 2))
+        for idx in tool_indices:
+            if idx not in recent_set:
+                continue
+            content = compacted[idx].get("content")
+            if isinstance(content, str) and len(content) > per_recent:
+                updated = dict(compacted[idx])
+                updated["content"] = _truncate_tool_text(content, per_recent)
+                compacted[idx] = updated
+    return compacted
 
 
 def _soft_deadline_delay(limit: float | None, *, min_limit: float = _SOFT_DEADLINE_MIN_LIMIT_S) -> float | None:
@@ -466,6 +536,13 @@ class RavenLoopBackend:
                 limit = charter_mod.narrowed_timeout(self.timeout)
                 deadline = asyncio.timeout(limit)
                 soft_delay = _soft_deadline_delay(limit, min_limit=self._min_soft_deadline_s)
+                deadline_origin = time.monotonic()
+                hard_deadline_at = (
+                    deadline_origin + limit
+                    if limit is not None and math.isfinite(limit) and limit > 0
+                    else None
+                )
+                soft_deadline_at = deadline_origin + soft_delay if soft_delay is not None else None
                 soft_handle: asyncio.TimerHandle | None = None
                 if soft_delay is not None:
                     soft_handle = asyncio.get_running_loop().call_later(soft_delay, soft_deadline.set)
@@ -487,6 +564,8 @@ class RavenLoopBackend:
                             media=media,
                             report=report,
                             soft_deadline=soft_deadline,
+                            soft_deadline_at=soft_deadline_at,
+                            hard_deadline_at=hard_deadline_at,
                             authored_task=authored_task,
                         )
                     if deadline.expired():
@@ -543,6 +622,8 @@ class RavenLoopBackend:
         media: Sequence[Media] = (),
         report: TurnReport | None = None,
         soft_deadline: asyncio.Event | None = None,
+        soft_deadline_at: float | None = None,
+        hard_deadline_at: float | None = None,
         authored_task: str | None = None,
     ) -> str:
         # The spawn's snapshot wins over the pair this backend was built with;
@@ -841,105 +922,120 @@ class RavenLoopBackend:
             tool_defs = await asyncio.to_thread(tools.get_definitions)
             deadline = (time.monotonic() + self.llm_deadline_seconds
                         if self.llm_deadline_seconds is not None else None)
-            async with llm_deadline(deadline):
-                if on_delta is None:
-                    response = await provider.chat_with_retry(
-                        messages=messages,
-                        tools=tool_defs,
-                        model=model,
-                    )
-                    if response.finish_reason == "error" and not response.has_tool_calls:
-                        # The ladder was chat_with_retry's own, so an error here is
-                        # one it already gave up on. Raised rather than returned: the
-                        # error text would otherwise be the run's answer and the
-                        # record would read completed (see SubagentNoAnswerError).
-                        await activity.note_provider_usage(
-                            response.usage,
-                            model=str(model or ""),
-                            session_key=session_key,
-                            task_id=task_id,
-                        )
-                        verdict = response.error_classification
-                        raise SubagentNoAnswerError(
-                            "sub-agent's model call failed"
-                            + (f" ({verdict.category})" if verdict is not None else "")
-                            + ": "
-                            + (response.content or "")[:200]
-                        )
-                else:
-                    # A spawned run keeps the retry ladder; only a caller that asked
-                    # to watch the reply form gives it up (a stream that already
-                    # rendered deltas cannot be retried without duplicating them).
-                    # The ladder has to be handed over for that to be true: left to
-                    # the signature's defaults this call reconnected once and waited
-                    # never, so one dropped stream ended a run with an hour behind it.
-                    # The generation settings are passed on so this run answers under
-                    # the same budget as the same instance's spawns -- chat_stream's
-                    # signature would otherwise cap it at its own literal 4096.
-                    response = await stream_llm_call(
-                        provider,
-                        messages=messages,
-                        tools=tool_defs,
-                        model=model,
-                        on_token_delta=on_delta,
-                        retry_delays=self.retry_delays,
-                        retry_after_output=self.retry_after_output,
-                        **generation_kwargs(provider),
-                    )
-                    reply_streamed = True
-                    if response.finish_reason == "error" and not response.has_tool_calls:
-                        # An error reply has two sources: a stream that died before
-                        # anything deliverable arrived (still retryable), or one that
-                        # died after rendering, whose retry ``stream_llm_call`` has
-                        # already spent so the same words are not drawn twice. Either
-                        # way its text is a diagnostic, not the answer. The failed
-                        # call's tokens were still spent -- a cut mid-thought is 11-15k
-                        # reasoning tokens -- so they are billed before the reply is
-                        # replaced.
-                        await activity.note_provider_usage(
-                            response.usage,
-                            model=str(model or ""),
-                            session_key=session_key,
-                            task_id=task_id,
-                        )
-                        verdict = response.error_classification
-                        if verdict is None and (classify := getattr(provider, "classify_error", None)) is not None:
-                            verdict = classify(content=response.content or None)
-                        if verdict is None or not verdict.retryable:
-                            # A refusal the repo has already decided not to retry -- an
-                            # oversized or unsupported image -- is refused the same way
-                            # a minute later, so asking the same bytes again is waste and
-                            # calling it transport is wrong. The run fails on it.
-                            raise SubagentNoAnswerError(
-                                "sub-agent's model call failed"
-                                + (f" ({verdict.category})" if verdict is not None else "")
-                                + ": "
-                                + (response.content or "")[:200]
-                            )
-                        # Retryable, and nothing of it was rendered: asking again through
-                        # the waited-for call repeats nothing and gets the retry ladder a
-                        # watched reply gave up.
-                        logger.warning(
-                            "Subagent [{}] streamed reply ended in transport ({}); asking again without the stream",
-                            task_id,
-                            (response.content or "")[:160],
-                        )
+            clamped_to_soft = False
+            if soft_deadline_at is not None and (deadline is None or soft_deadline_at < deadline):
+                deadline = soft_deadline_at
+                clamped_to_soft = True
+            try:
+                async with llm_deadline(deadline):
+                    if on_delta is None:
                         response = await provider.chat_with_retry(
                             messages=messages,
-                            tools=await asyncio.to_thread(tools.get_definitions),
+                            tools=tool_defs,
                             model=model,
                         )
-                        reply_streamed = False
                         if response.finish_reason == "error" and not response.has_tool_calls:
+                            # The ladder was chat_with_retry's own, so an error here is
+                            # one it already gave up on. Raised rather than returned: the
+                            # error text would otherwise be the run's answer and the
+                            # record would read completed (see SubagentNoAnswerError).
                             await activity.note_provider_usage(
                                 response.usage,
                                 model=str(model or ""),
                                 session_key=session_key,
                                 task_id=task_id,
                             )
+                            verdict = response.error_classification
                             raise SubagentNoAnswerError(
-                                "sub-agent's model call failed in transport twice: " + (response.content or "")[:200]
+                                "sub-agent's model call failed"
+                                + (f" ({verdict.category})" if verdict is not None else "")
+                                + ": "
+                                + (response.content or "")[:200]
                             )
+                    else:
+                        # A spawned run keeps the retry ladder; only a caller that asked
+                        # to watch the reply form gives it up (a stream that already
+                        # rendered deltas cannot be retried without duplicating them).
+                        # The ladder has to be handed over for that to be true: left to
+                        # the signature's defaults this call reconnected once and waited
+                        # never, so one dropped stream ended a run with an hour behind it.
+                        # The generation settings are passed on so this run answers under
+                        # the same budget as the same instance's spawns -- chat_stream's
+                        # signature would otherwise cap it at its own literal 4096.
+                        async def _note_tool_streaming(_info: dict[str, Any]) -> None:
+                            activity.note_alive(activity.current())
+
+                        response = await stream_llm_call(
+                            provider,
+                            messages=messages,
+                            tools=tool_defs,
+                            model=model,
+                            on_token_delta=on_delta,
+                            on_tool_call_delta=_note_tool_streaming,
+                            retry_delays=self.retry_delays,
+                            retry_after_output=self.retry_after_output,
+                            **generation_kwargs(provider),
+                        )
+                        reply_streamed = True
+                        if response.finish_reason == "error" and not response.has_tool_calls:
+                            # An error reply has two sources: a stream that died before
+                            # anything deliverable arrived (still retryable), or one that
+                            # died after rendering, whose retry ``stream_llm_call`` has
+                            # already spent so the same words are not drawn twice. Either
+                            # way its text is a diagnostic, not the answer. The failed
+                            # call's tokens were still spent -- a cut mid-thought is 11-15k
+                            # reasoning tokens -- so they are billed before the reply is
+                            # replaced.
+                            await activity.note_provider_usage(
+                                response.usage,
+                                model=str(model or ""),
+                                session_key=session_key,
+                                task_id=task_id,
+                            )
+                            verdict = response.error_classification
+                            if verdict is None and (classify := getattr(provider, "classify_error", None)) is not None:
+                                verdict = classify(content=response.content or None)
+                            if verdict is None or not verdict.retryable:
+                                # A refusal the repo has already decided not to retry -- an
+                                # oversized or unsupported image -- is refused the same way
+                                # a minute later, so asking the same bytes again is waste and
+                                # calling it transport is wrong. The run fails on it.
+                                raise SubagentNoAnswerError(
+                                    "sub-agent's model call failed"
+                                    + (f" ({verdict.category})" if verdict is not None else "")
+                                    + ": "
+                                    + (response.content or "")[:200]
+                                )
+                            # Retryable, and nothing of it was rendered: asking again through
+                            # the waited-for call repeats nothing and gets the retry ladder a
+                            # watched reply gave up.
+                            logger.warning(
+                                "Subagent [{}] streamed reply ended in transport ({}); asking again without the stream",
+                                task_id,
+                                (response.content or "")[:160],
+                            )
+                            response = await provider.chat_with_retry(
+                                messages=messages,
+                                tools=await asyncio.to_thread(tools.get_definitions),
+                                model=model,
+                            )
+                            reply_streamed = False
+                            if response.finish_reason == "error" and not response.has_tool_calls:
+                                await activity.note_provider_usage(
+                                    response.usage,
+                                    model=str(model or ""),
+                                    session_key=session_key,
+                                    task_id=task_id,
+                                )
+                                raise SubagentNoAnswerError(
+                                    "sub-agent's model call failed in transport twice: " + (response.content or "")[:200]
+                                )
+            except LLMDeadlineExceeded:
+                if clamped_to_soft or (soft_deadline is not None and soft_deadline.is_set()):
+                    if soft_deadline is not None:
+                        soft_deadline.set()
+                    break
+                raise
             # Per iteration, because that is how the cost accrues: this loop calls
             # the model once per round and the run's cost is their sum, unlike an
             # ACP agent's one cumulative report for the whole turn. Both arms
@@ -1173,12 +1269,18 @@ class RavenLoopBackend:
                     max_iterations,
                 )
                 reason = "You have used the whole tool budget for this task."
-            deadline = (time.monotonic() + self.llm_deadline_seconds
+            now = time.monotonic()
+            deadline = (now + self.llm_deadline_seconds
                         if self.llm_deadline_seconds is not None else None)
+            if hard_deadline_at is not None:
+                remaining_hard = max(0.0, hard_deadline_at - now)
+                wrap_cap = hard_deadline_at - min(1.0, remaining_hard * 0.1)
+                deadline = wrap_cap if deadline is None else min(deadline, wrap_cap)
+            wrap_up_messages = _compact_wrap_up_messages(messages)
             async with llm_deadline(deadline):
                 wrap_up = await provider.chat_with_retry(
                     messages=[
-                        *messages,
+                        *wrap_up_messages,
                         {
                             "role": "user",
                             "content": (

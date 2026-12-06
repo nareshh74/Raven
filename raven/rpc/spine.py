@@ -19,6 +19,7 @@ into the sink.
 """
 
 from collections.abc import Awaitable, Callable
+from datetime import datetime, timezone
 from typing import Any
 
 from raven.agent.spine_runner import AgentTurnRunner
@@ -42,6 +43,7 @@ from raven.spine import (
     Text,
     ToolEvent,
     ToolPhase,
+    ToolStreaming,
     TurnEnded,
     TurnFailed,
     TurnOutcome,
@@ -533,6 +535,21 @@ class RpcOutlet:
             # text + tools into one collapsible episode.
             await self._emitter.emit(
                 self._subscription(cid), {"type": "episode.start", "payload": {"index": out.index}}
+            )
+        elif isinstance(out, ToolStreaming):
+            await self._emitter.emit(
+                self._subscription(cid),
+                {
+                    "type": "tool.streaming",
+                    "payload": self._tagged(
+                        {
+                            "name": out.name,
+                            "bytes": out.bytes_received,
+                            "updated_at": datetime.now(timezone.utc).isoformat(),
+                        },
+                        cid,
+                    ),
+                },
             )
         elif isinstance(out, MediaOut):
             # Paths, not bytes: both ends of this wire are on one machine (the
