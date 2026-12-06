@@ -12,12 +12,12 @@ from __future__ import annotations
 
 import asyncio
 import json
+import threading
 import time
 import uuid
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
-import threading
 from pathlib import Path
 from typing import Any, TypeVar
 
@@ -361,40 +361,92 @@ class InstanceRegistry:
         absence of the key on a row written before reassignment existed is a
         different fact from an explicit null (a stateless attempt).
         """
-        agent = canonical_agent_name(agent)
-        handle = f"{run_id}/{node_id}"
+        await self.upsert_dag_nodes(
+            [
+                dict(
+                    session_key=session_key,
+                    run_id=run_id,
+                    node_id=node_id,
+                    agent=agent,
+                    status=status,
+                    reason=reason,
+                    selected_routes=selected_routes,
+                    route_evidence=route_evidence,
+                    attempt_agents=attempt_agents,
+                    instance=instance,
+                    instance_auto=instance_auto,
+                )
+            ]
+        )
+
+    async def upsert_dag_nodes(self, updates: list[dict[str, Any]]) -> None:
+        """Apply many ``upsert_dag_node`` updates under one lock hold and ONE flush.
+
+        Each item holds ``upsert_dag_node``'s arguments as keywords. One whole-file
+        rewrite instead of N keeps the lock hold O(1) disk replaces.
+        """
+        if not updates:
+            return
 
         def _op() -> None:
             with write_transaction(self._path):
-                records = self._load()
-                key = (session_key, agent, handle)
-                now = int(time.time() * 1000)
-                existing = records.get(key) or {}
-                records[key] = {
-                    "kind": "dag-node",
-                    "sessionKey": session_key,
-                    "agent": agent,
-                    "handle": handle,
-                    "runId": run_id,
-                    "nodeId": node_id,
-                    "status": status,
-                    **({"reason": reason} if reason is not None else {}),
-                    **({"selectedRoutes": list(selected_routes)} if selected_routes is not None else {}),
-                    **({"routeEvidence": route_evidence} if route_evidence is not None else {}),
-                    **_attempt_history(attempt_agents, instance, instance_auto),
-                    "createdAtMs": existing.get("createdAtMs", now),
-                    "updatedAtMs": now,
-                }
+                live = self._load()
+                # Stage on a copy (rows are replaced, never mutated) and publish only
+                # once every row merged: a bad row leaves the live cache untouched.
+                staged = dict(live)
+                for u in updates:
+                    self._apply_dag_node_locked(staged, **u)
+                self._records = staged
                 try:
                     self._flush()
                 except OSError as e:  # noqa: BLE001 - persistence is best-effort
-                    logger.warning(
-                        "subagent instance registry write failed (dag node state live in-process, "
-                        "will not survive restart): {}",
-                        e,
-                    )
+                    # Disk failure: drop the staged rows so a later unrelated write
+                    # cannot persist a batch the caller saw fail; the cache then still
+                    # matches the untouched file.
+                    self._records = live
+                    logger.warning("subagent instance registry write failed (dag node batch dropped): {}", e)
+                except BaseException:
+                    self._records = live  # failed flush: drop the staged rows
+                    raise
 
         await self._run_io(_op)
+
+    @staticmethod
+    def _apply_dag_node_locked(
+        records: dict,
+        *,
+        session_key: str,
+        run_id: str,
+        node_id: str,
+        agent: str,
+        status: str,
+        reason: str | None = None,
+        selected_routes: list[str] | None = None,
+        route_evidence: str | None = None,
+        attempt_agents: list[str] | None = None,
+        instance: str | None = None,
+        instance_auto: bool = False,
+    ) -> None:
+        agent = canonical_agent_name(agent)
+        handle = f"{run_id}/{node_id}"
+        key = (session_key, agent, handle)
+        now = int(time.time() * 1000)
+        existing = records.get(key) or {}
+        records[key] = {
+            "kind": "dag-node",
+            "sessionKey": session_key,
+            "agent": agent,
+            "handle": handle,
+            "runId": run_id,
+            "nodeId": node_id,
+            "status": status,
+            **({"reason": reason} if reason is not None else {}),
+            **({"selectedRoutes": list(selected_routes)} if selected_routes is not None else {}),
+            **({"routeEvidence": route_evidence} if route_evidence is not None else {}),
+            **_attempt_history(attempt_agents, instance, instance_auto),
+            "createdAtMs": existing.get("createdAtMs", now),
+            "updatedAtMs": now,
+        }
 
     async def move_dag_node(
         self,

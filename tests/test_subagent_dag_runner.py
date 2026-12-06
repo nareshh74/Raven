@@ -18189,3 +18189,191 @@ async def test_the_report_omits_an_empty_node_line(tmp_path: Path) -> None:
     assert "in progress (a replan" not in report
     assert "not started (a replan" not in report
     assert "carried into it without stopping" in report, "the replan paragraph says what a replan does"
+
+
+def _slow_flush_registry(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, list[int]]:
+    reg_path = tmp_path / "subagent_instances.json"
+    monkeypatch.setattr(instances_mod, "_registry", instances_mod.InstanceRegistry(path=reg_path))
+    real_replace = instances_mod.atomic_replace
+    flush_calls: list[int] = []
+
+    def slow_replace(path: Path, data: str, *args: Any, **kwargs: Any) -> None:
+        flush_calls.append(1)
+        time.sleep(0.45)
+        real_replace(path, data, *args, **kwargs)
+
+    monkeypatch.setattr(instances_mod, "atomic_replace", slow_replace)
+    return reg_path, flush_calls
+
+
+def _capture_runner_warnings() -> tuple[list[str], Any]:
+    from loguru import logger as loguru_logger
+
+    from raven.agent.subagent import dag_runner as runner_mod
+
+    warnings: list[str] = []
+    sink_id = loguru_logger.add(
+        lambda msg: warnings.append(str(msg)),
+        level="WARNING",
+        filter=lambda record: record["name"] == runner_mod.__name__,
+    )
+    return warnings, lambda: loguru_logger.remove(sink_id)
+
+
+def _persisted(reg_path: Path, run_id: str) -> dict[str, str]:
+    on_disk = json.loads(reg_path.read_text(encoding="utf-8"))["instances"]
+    return {row["nodeId"]: row["status"] for row in on_disk if row.get("runId") == run_id}
+
+
+async def test_concurrent_write_node_status_persists_all_rows_under_slow_flush(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from raven.agent.subagent.dag_runner import _write_node_status
+
+    reg_path, flush_calls = _slow_flush_registry(tmp_path, monkeypatch)
+    warnings, stop = _capture_runner_warnings()
+    nodes = [("n1", "completed"), ("n2", "completed"), ("n3", "skipped"),
+             ("n4", "completed"), ("n5", "skipped"), ("n6", "completed")]
+    try:
+        await asyncio.gather(*(_write_node_status("web:sess1", "run-burst", nid, "alpha", st) for nid, st in nodes))
+    finally:
+        stop()
+
+    assert len(flush_calls) >= 6, "the slow-flush hook must actually have run for each write"
+    assert warnings == []
+    assert _persisted(reg_path, "run-burst") == dict(nodes)
+
+
+async def test_finalize_batch_of_30_nodes_flushes_once_within_timeout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from raven.agent.subagent import dag_runner as runner_mod
+    from raven.agent.subagent.dag_runner import BranchState, _finalize
+
+    reg_path, flush_calls = _slow_flush_registry(tmp_path, monkeypatch)
+    nodes = [
+        {"id": f"n{i}", "subagent": "alpha", "node_summary": f"n{i}", "prompt_template": "do"} for i in range(30)
+    ]
+    spec = parse_dag_spec({"task_summary": "t", "nodes": nodes})
+    store = DagRunStore(
+        LocalFileBackend(), str(tmp_path / "runs"), "20260101T000000Z-000000aa", str(tmp_path / "nodes"), str(tmp_path)
+    )
+    for n in spec.nodes:
+        await store.write_text(store.output_path(n.id), "out")
+    warnings, stop = _capture_runner_warnings()
+    start = time.monotonic()
+    try:
+        await _finalize(
+            spec,
+            {n.id: n for n in spec.nodes},
+            {n.id: "completed" for n in spec.nodes},
+            {},
+            {n.id: store.output_path(n.id) for n in spec.nodes},
+            set(),
+            {n.id: [] for n in spec.nodes},
+            {},
+            {},
+            {},
+            store,
+            "web:sess1",
+            branch=BranchState(guards={}, skippable=frozenset()),
+        )
+    finally:
+        stop()
+    elapsed = time.monotonic() - start
+
+    assert elapsed < runner_mod._REGISTRY_WRITE_TIMEOUT_S / 2
+    assert warnings == []
+    assert len(flush_calls) == 1, "_finalize writes every node row in one flush"
+    assert _persisted(reg_path, store.run_id) == {f"n{i}": "completed" for i in range(30)}
+
+
+async def test_upsert_dag_nodes_rolls_back_cache_when_flush_raises(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    reg = instances_mod.InstanceRegistry(path=tmp_path / "subagent_instances.json")
+    await reg.upsert_dag_node("s", "run-1", "keep", "alpha", "completed")
+    before = dict(reg._load())
+
+    def boom() -> None:
+        raise RuntimeError("flush failed")
+
+    monkeypatch.setattr(reg, "_flush", boom)
+    updates = [dict(session_key="s", run_id="run-1", node_id=f"n{i}", agent="alpha", status="completed") for i in range(3)]
+    with pytest.raises(RuntimeError):
+        await reg.upsert_dag_nodes(updates)
+
+    assert reg._load() == before, "a failed flush must leave no staged rows in the live cache"
+
+
+async def test_upsert_dag_nodes_rolls_back_cache_on_oserror(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    reg = instances_mod.InstanceRegistry(path=tmp_path / "subagent_instances.json")
+    await reg.upsert_dag_node("s", "run-1", "keep", "alpha", "completed")
+    before = dict(reg._load())
+
+    def denied() -> None:
+        raise PermissionError("locked")
+
+    real_flush = reg._flush
+    monkeypatch.setattr(reg, "_flush", denied)
+    updates = [dict(session_key="s", run_id="run-1", node_id=f"n{i}", agent="alpha", status="completed") for i in range(3)]
+    await reg.upsert_dag_nodes(updates)  # OSError stays best-effort: no raise
+
+    assert reg._load() == before, "failed batch rows must not stay visible in memory"
+    monkeypatch.setattr(reg, "_flush", real_flush)
+    await reg.upsert_dag_node("s", "run-1", "other", "alpha", "completed")
+    handles = {k[2] for k in reg._load()}
+    assert handles == {"run-1/keep", "run-1/other"}, "a later write must not persist the failed batch"
+    assert {k[2] for k in instances_mod.InstanceRegistry(path=tmp_path / "subagent_instances.json")._load()} == handles
+
+
+async def test_upsert_dag_nodes_bad_row_leaves_cache_untouched(tmp_path: Path) -> None:
+    reg = instances_mod.InstanceRegistry(path=tmp_path / "subagent_instances.json")
+    before = dict(reg._load())
+    good = dict(session_key="s", run_id="run-1", node_id="a", agent="alpha", status="completed")
+    with pytest.raises(TypeError):
+        await reg.upsert_dag_nodes([good, dict(good, node_id="b", bogus=1)])
+    assert reg._load() == before
+
+
+async def test_write_node_status_times_out_on_held_lock_then_recovers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import threading
+
+    from raven.agent.subagent import dag_runner as runner_mod
+    from raven.agent.subagent.dag_runner import _write_node_status
+
+    reg_path = tmp_path / "subagent_instances.json"
+    reg = instances_mod.InstanceRegistry(path=reg_path)
+    monkeypatch.setattr(instances_mod, "_registry", reg)
+    monkeypatch.setattr(runner_mod, "_REGISTRY_WRITE_TIMEOUT_S", 0.15)
+
+    held, release = threading.Event(), threading.Event()
+
+    def hold() -> None:
+        with reg._state_lock:
+            held.set()
+            release.wait(10)
+
+    holder = threading.Thread(target=hold, daemon=True)
+    holder.start()
+    assert held.wait(5)
+
+    warnings, stop = _capture_runner_warnings()
+    try:
+        await asyncio.wait_for(_write_node_status("web:sess1", "run-held", "n1", "alpha", "completed"), timeout=3.0)
+    finally:
+        release.set()
+        holder.join(5)
+    assert any("DAG registry write failed for node n1 (status=completed)" in w for w in warnings)
+    assert any("TimeoutError" in w for w in warnings)
+
+    monkeypatch.setattr(runner_mod, "_REGISTRY_WRITE_TIMEOUT_S", 5.0)
+    try:
+        await asyncio.wait_for(_write_node_status("web:sess1", "run-held", "n2", "alpha", "completed"), timeout=3.0)
+    finally:
+        stop()
+    assert _persisted(reg_path, "run-held")["n2"] == "completed"
