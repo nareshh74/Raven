@@ -1302,6 +1302,7 @@ class TurnPathMixin:
         model: str | None,
         on_token_delta: Callable[[str], Awaitable[None]] | None = None,
         on_reasoning_delta: Callable[[str], Awaitable[None]] | None = None,
+        on_tool_call_delta: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
         *,
         hand_back_partial: bool = False,
         **generation: Any,
@@ -1338,6 +1339,7 @@ class TurnPathMixin:
                 model=model,
                 on_token_delta=on_token_delta,
                 on_reasoning_delta=on_reasoning_delta,
+                on_tool_call_delta=on_tool_call_delta,
                 max_reconnects=self._MAX_STREAM_RECONNECTS,
                 retry_delays=tuple(limits.llm_error_retry_delays),
                 retry_after_output=bool(limits.llm_retry_after_output),
@@ -1631,6 +1633,7 @@ class TurnPathMixin:
         injected_skill_ids: list[str] | None = None,
         on_token_delta: Callable[[str], Awaitable[None]] | None = None,
         on_reasoning_delta: Callable[[str], Awaitable[None]] | None = None,
+        on_tool_call_delta: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
         on_tool_event: Callable[[str, dict], Awaitable[None]] | None = None,
         on_episode_start: Callable[[int], Awaitable[None]] | None = None,
         on_notice: Callable[[NoticeKind, str], Awaitable[None]] | None = None,
@@ -2446,7 +2449,11 @@ class TurnPathMixin:
                                 # continuation (``ReplyKind.NETWORK_CUT``) follows it. The
                                 # wrap-up and the watch-work judgement call the same method
                                 # and have nothing to follow them.
-                                stream_call=functools.partial(self._llm_call_stream, hand_back_partial=True),
+                                stream_call=functools.partial(
+                                    self._llm_call_stream,
+                                    hand_back_partial=True,
+                                    on_tool_call_delta=None if unstreamed else on_tool_call_delta,
+                                ),
                                 # Spliced here rather than inside the module: the gates are
                                 # the shell's own, and which sink a delta reaches is not a
                                 # strategy decision. The module reads the field it is handed,
@@ -3975,6 +3982,7 @@ class TurnPathMixin:
         on_progress: Callable[[str], Awaitable[None]] | None = None,
         on_token_delta: Callable[[str], Awaitable[None]] | None = None,
         on_reasoning_delta: Callable[[str], Awaitable[None]] | None = None,
+        on_tool_call_delta: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
         on_tool_event: Callable[[str, dict], Awaitable[None]] | None = None,
         on_episode_start: Callable[[int], Awaitable[None]] | None = None,
         on_notice: Callable[[NoticeKind, str], Awaitable[None]] | None = None,
@@ -4465,6 +4473,7 @@ class TurnPathMixin:
                 injected_skill_ids=self._collect_injected_skill_ids(selected_skills),
                 on_token_delta=_tap_token if on_token_delta is not None else None,
                 on_reasoning_delta=_tap_reasoning if on_reasoning_delta is not None else None,
+                on_tool_call_delta=on_tool_call_delta,
                 on_tool_event=on_tool_event,
                 on_episode_start=_tap_episode,
                 on_notice=on_notice,
@@ -5763,6 +5772,7 @@ class TurnPathMixin:
             Text,
             ToolEvent,
             ToolPhase,
+            ToolStreaming,
             Usage,
         )
         from raven.spine.message import Media
@@ -5878,6 +5888,14 @@ class TurnPathMixin:
         async def on_reasoning(text: str) -> None:
             if text:
                 await emit(Reasoning(content=text))
+
+        async def on_tool_streaming(info: dict[str, Any]) -> None:
+            await emit(
+                ToolStreaming(
+                    name=str(info.get("name") or ""),
+                    bytes_received=int(info.get("bytes") or 0),
+                )
+            )
 
         async def on_episode(index: int) -> None:
             await emit(EpisodeStart(index=index))
@@ -6006,6 +6024,7 @@ class TurnPathMixin:
                         on_progress=on_progress,
                         on_token_delta=on_token if stream else None,
                         on_reasoning_delta=on_reasoning if stream else None,
+                        on_tool_call_delta=on_tool_streaming if stream else None,
                         on_tool_event=on_tool,
                         on_episode_start=on_episode if stream else None,
                         on_notice=on_notice,

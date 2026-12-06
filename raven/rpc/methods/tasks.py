@@ -101,15 +101,19 @@ async def tasks_list(
     raw_id = params.get("id")
     task_id = str(raw_id) if want is not None and raw_id else None
 
-    tasks: list[dict[str, Any]] = []
-    if want in (None, "spawn"):
-        live = _live_spawn_handles(agent_loop_factory, session_key)
-        tasks.extend(spawn_rows(session_dir, task_id if want == "spawn" else None, live=live))
-    if want in (None, "dag"):
-        live_runs = _live_dag_run_ids(agent_loop_factory)
-        tasks.extend(dag_rows(session_dir, session_key, task_id if want == "dag" else None, live_runs=live_runs))
+    live = _live_spawn_handles(agent_loop_factory, session_key) if want in (None, "spawn") else set()
+    live_runs = _live_dag_run_ids(agent_loop_factory) if want in (None, "dag") else set()
 
-    tasks.sort(key=_sort_key, reverse=True)
+    def _scan_tasks() -> list[dict[str, Any]]:
+        found: list[dict[str, Any]] = []
+        if want in (None, "spawn"):
+            found.extend(spawn_rows(session_dir, task_id if want == "spawn" else None, live=live))
+        if want in (None, "dag"):
+            found.extend(dag_rows(session_dir, session_key, task_id if want == "dag" else None, live_runs=live_runs))
+        found.sort(key=_sort_key, reverse=True)
+        return found
+
+    tasks = await asyncio.to_thread(_scan_tasks)
     return {"tasks": tasks}
 
 

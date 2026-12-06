@@ -203,15 +203,33 @@ class LiteLLMProvider(LiteLLMShape):
         base, headers = await super().decision_credentials()
         if self._provider_name == "github_copilot":
             import asyncio
-            from litellm.llms.github_copilot.authenticator import Authenticator
+            import time
+            from litellm.llms.github_copilot.authenticator import Authenticator, CopilotCachedKey
             from litellm.llms.github_copilot.common_utils import get_copilot_default_headers
 
-            def credentials():
-                auth = Authenticator()
-                token = auth.get_api_key()
-                return auth.get_api_base(), token
+            now_mono = time.monotonic()
+            cached = getattr(self, "_copilot_decision_creds", None)
+            if cached is not None and now_mono < cached[2]:
+                resolved_base, token = cached[0], cached[1]
+            else:
+                def credentials() -> tuple[str | None, str, float]:
+                    auth = Authenticator()
+                    token_val = auth.get_api_key()
+                    base_val = auth.get_api_base()
+                    ttl = 60.0
+                    unsaved_fn = getattr(auth, "_unsaved_api_key", None)
+                    read_fn = getattr(auth, "_read_api_key_file", None)
+                    key_obj = unsaved_fn() if callable(unsaved_fn) else None
+                    if key_obj is None and callable(read_fn):
+                        key_obj = read_fn(CopilotCachedKey)
+                    expires_at = getattr(key_obj, "expires_at", None)
+                    if isinstance(expires_at, (int, float)):
+                        ttl = min(300.0, max(0.0, float(expires_at) - time.time() - 60.0))
+                    return base_val, token_val, ttl
 
-            resolved_base, token = await asyncio.to_thread(credentials)
+                resolved_base, token, ttl = await asyncio.to_thread(credentials)
+                if ttl > 0:
+                    self._copilot_decision_creds = (resolved_base, token, time.monotonic() + ttl)
             base = self.api_base or resolved_base
             headers = {**get_copilot_default_headers(token), **self.extra_headers}
         elif self._provider_name == "gemini" and self.api_key:

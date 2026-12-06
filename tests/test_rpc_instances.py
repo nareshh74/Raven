@@ -2847,3 +2847,41 @@ async def test_a_move_never_overwrites_a_newer_row_under_the_successor(_isolated
     assert len(rows) == 1, rows
     assert rows[0]["handle"] == "run-B/r1"
     assert rows[0]["status"] == "completed", "the newer outcome under the successor survives the move"
+
+
+async def test_instances_list_offloads_blocking_io_from_event_loop(
+    _isolated_registry: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    import time
+
+    from raven.rpc.methods import instances as instances_mod
+
+    await _isolated_registry.upsert_spawn("s1", "alpha", "h1", "acp", "idle")
+    monkeypatch.setattr(instances_mod, "_session_dir", lambda _factory, _key: tmp_path)
+
+    def _slow_title(_session_dir: Path, _agent: str, _handle: str) -> str:
+        time.sleep(0.12)
+        return "slow title"
+
+    monkeypatch.setattr(instances_mod, "instance_title", _slow_title)
+
+    ticks = 0
+    stop = False
+
+    async def _ticker() -> None:
+        nonlocal ticks
+        while not stop:
+            ticks += 1
+            await asyncio.sleep(0.01)
+
+    ticker = asyncio.create_task(_ticker())
+    try:
+        result = await instances_list({"session_key": "s1"})
+    finally:
+        stop = True
+        await ticker
+
+    assert result["instances"][0]["title"] == "slow title"
+    assert ticks >= 3, f"event loop stalled during instances_list (ticks={ticks})"

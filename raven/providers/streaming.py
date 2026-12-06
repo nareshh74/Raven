@@ -323,6 +323,9 @@ async def _answer_to_error_delta(
     )
 
 
+_TOOL_CALL_ACTIVITY_INTERVAL_S = 15.0
+
+
 async def stream_llm_call(
     provider: "LLMProvider | Any",
     *,
@@ -331,6 +334,7 @@ async def stream_llm_call(
     model: str | None,
     on_token_delta: Callable[[str], Awaitable[None]] | None = None,
     on_reasoning_delta: Callable[[str], Awaitable[None]] | None = None,
+    on_tool_call_delta: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
     max_reconnects: int = 1,
     retry_delays: Sequence[float] = (),
     retry_after_output: bool = False,
@@ -435,11 +439,13 @@ async def stream_llm_call(
             longer exists.
             """
             nonlocal final_usage, thinking_blocks, record, upstream_finish_reason, upstream_truncation_reason
-            nonlocal think_t0, reasoning_ms, content_released
+            nonlocal think_t0, reasoning_ms, content_released, tool_stream_last_at, tool_stream_bytes
             content_buf.clear()
             content_released = False
             reasoning_buf.clear()
             tool_call_slots.clear()
+            tool_stream_last_at = None
+            tool_stream_bytes = 0
             final_usage = None
             thinking_blocks = None
             record = None
@@ -453,6 +459,8 @@ async def stream_llm_call(
 
         final_usage: dict[str, Any] | None = None
         thinking_blocks: list[dict[str, Any]] | None = None
+        tool_stream_last_at: float | None = None
+        tool_stream_bytes = 0
         # The transport facts of the stream currently open. Latest wins: the provider
         # sends them once when the stream opens, and again with the retained chunks
         # attached when the stream turns out to have delivered nothing.
@@ -547,6 +555,29 @@ async def stream_llm_call(
                                 tool_call_slots,
                                 delta.tool_call_delta,
                             )
+                            if on_tool_call_delta is not None:
+                                now = time.monotonic()
+                                incoming_frags = (
+                                    delta.tool_call_delta.get("tool_calls") or []
+                                    if isinstance(delta.tool_call_delta, dict)
+                                    else []
+                                )
+                                tool_stream_bytes += sum(
+                                    len((frag.get("function") or {}).get("arguments") or "")
+                                    for frag in incoming_frags
+                                    if isinstance(frag, dict)
+                                )
+                                if tool_stream_last_at is None:
+                                    tool_stream_last_at = now
+                                elif now - tool_stream_last_at >= _TOOL_CALL_ACTIVITY_INTERVAL_S:
+                                    tool_stream_last_at = now
+                                    active_name = ""
+                                    for slot in reversed(tool_call_slots):
+                                        fn = slot.get("function")
+                                        if isinstance(fn, dict) and fn.get("name"):
+                                            active_name = str(fn["name"])
+                                            break
+                                    await on_tool_call_delta({"name": active_name, "bytes": tool_stream_bytes})
                         if delta.usage is not None:
                             final_usage = merge_usage(final_usage, delta.usage)
                         if getattr(delta, "thinking_blocks", None):

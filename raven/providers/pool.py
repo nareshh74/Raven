@@ -256,7 +256,8 @@ class ProviderPool:
 
         provider = binding.provider
         if hasattr(provider, "_built"):
-            provider = await asyncio.to_thread(provider._built)
+            built = getattr(provider, "_provider", None)
+            provider = built if built is not None else await asyncio.to_thread(provider._built)
         if hasattr(provider, "_pick"):
             provider = provider._pick(binding.model)
         if getattr(provider, "_inners", None):
@@ -283,7 +284,7 @@ class ProviderPool:
                 verify=verify,
                 follow_redirects=False,
                 timeout=httpx.Timeout(connect=10.0, read=60.0, write=10.0, pool=10.0),
-                limits=httpx.Limits(max_connections=4, max_keepalive_connections=4),
+                limits=httpx.Limits(max_connections=4, max_keepalive_connections=4, keepalive_expiry=60.0),
             )
             self._decision_clients[verify] = client
         capability = self.decision_capability(binding, config=config)

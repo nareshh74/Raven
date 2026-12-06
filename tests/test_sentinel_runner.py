@@ -453,6 +453,70 @@ async def test_trigger_loop_not_started_when_store_is_none(tmp_path):
         await runner.stop()
 
 
+@pytest.mark.asyncio
+async def test_discover_trigger_consume_all_skips_lock_when_absent_or_empty_and_offloads_poll(
+    tmp_path, monkeypatch
+):
+    import time
+    from contextlib import contextmanager
+
+    from raven.proactive_engine.sentinel.discover_triggers import DiscoverTriggerStore
+
+    store = DiscoverTriggerStore(tmp_path / "discover_triggers.json")
+    lock_calls = 0
+    real_locked = store._locked
+
+    @contextmanager
+    def _counting_locked():
+        nonlocal lock_calls
+        lock_calls += 1
+        with real_locked():
+            yield
+
+    monkeypatch.setattr(store, "_locked", _counting_locked)
+
+    assert store.consume_all() == []
+    assert lock_calls == 0
+
+    store.add("feishu", "ou_1")
+    lock_calls = 0
+    drained = store.consume_all()
+    assert len(drained) == 1
+    assert lock_calls == 1
+
+    # Subsequent empty polls must not re-acquire the cross-process OS file lock.
+    assert store.consume_all() == []
+    assert store.consume_all() == []
+    assert lock_calls == 1
+
+    # Runner poll must not block the asyncio event loop while consume_all runs.
+    runner, _ = _build_runner(_decision("skip"), tmp_path=tmp_path)
+    runner._discover_trigger_store = store
+
+    def _slow_consume():
+        time.sleep(0.12)
+        return []
+
+    monkeypatch.setattr(store, "consume_all", _slow_consume)
+    ticks = 0
+    stop = False
+
+    async def _ticker():
+        nonlocal ticks
+        while not stop:
+            ticks += 1
+            await asyncio.sleep(0.01)
+
+    ticker = asyncio.create_task(_ticker())
+    try:
+        await runner._maybe_consume_discover_triggers()
+    finally:
+        stop = True
+        await ticker
+
+    assert ticks >= 3, f"event loop stalled during discover trigger poll (ticks={ticks})"
+
+
 # ---------------------------------------------------------------------------
 # Engagement tracking — on_user_inbound accept/dismiss handler
 

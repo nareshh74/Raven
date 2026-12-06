@@ -19,6 +19,7 @@ import hashlib
 import json
 import os
 import re
+import threading
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -92,6 +93,7 @@ class TraceStore:
         self.archive_dir = self.logs_dir / "archive"
         self.max_bytes = max_bytes or int(os.environ.get("TRACE_LOG_MAX_BYTES", DEFAULT_MAX_BYTES))
         self._verified_blobs: dict[str, tuple[int, int, int]] = {}
+        self._lock = threading.RLock()
 
     # -- paths -------------------------------------------------------------
 
@@ -167,9 +169,10 @@ class TraceStore:
 
     def append(self, kind: str, record: dict[str, Any]) -> None:
         text = f"{to_json_text(record)}\n"
-        path = self._rotate_if_needed(kind, text)
-        with path.open("a", encoding="utf-8") as fh:
-            fh.write(text)
+        with self._lock:
+            path = self._rotate_if_needed(kind, text)
+            with path.open("a", encoding="utf-8") as fh:
+                fh.write(text)
 
     def append_event(self, record: dict[str, Any]) -> None:
         try:
@@ -193,10 +196,12 @@ class TraceStore:
         return (stat_result.st_ino, stat_result.st_mtime_ns, stat_result.st_size)
 
     def _remember_blob(self, blob: Path) -> None:
-        if len(self._verified_blobs) >= _VERIFIED_BLOBS_MAX:
-            for stale in list(self._verified_blobs)[: _VERIFIED_BLOBS_MAX // 4]:
-                del self._verified_blobs[stale]
-        self._verified_blobs[blob.name] = self._blob_token(blob)
+        token = self._blob_token(blob)
+        with self._lock:
+            if len(self._verified_blobs) >= _VERIFIED_BLOBS_MAX:
+                for stale in list(self._verified_blobs)[: _VERIFIED_BLOBS_MAX // 4]:
+                    del self._verified_blobs[stale]
+            self._verified_blobs[blob.name] = token
 
     def _blob_is_intact(self, blob: Path, sha1: str) -> bool:
         """True when ``blob`` still holds the bytes its name claims.
@@ -209,8 +214,9 @@ class TraceStore:
         artifact path invalidates the entry rather than hiding behind it.
         """
         token = self._blob_token(blob)
-        if self._verified_blobs.get(blob.name) == token:
-            return True
+        with self._lock:
+            if self._verified_blobs.get(blob.name) == token:
+                return True
         digest = hashlib.sha1()
         with blob.open("rb") as handle:
             head = handle.read(4)
@@ -227,7 +233,8 @@ class TraceStore:
                     digest.update(chunk)
         if digest.hexdigest() != sha1:
             return False
-        self._verified_blobs[blob.name] = token
+        with self._lock:
+            self._verified_blobs[blob.name] = token
         return True
 
     def _publish_blob(self, blob: Path, payload: bytes, sha1: str) -> None:
@@ -286,18 +293,25 @@ class TraceStore:
         per process, not per span, and none at all when the cached
         (inode, mtime, size) still matches.
         """
-        payload = compress_bytes(text.encode("utf-8"))
         blob = self._blob_path(sha1, extension)
+        payload: bytes | None = None
+
+        def _compressed() -> bytes:
+            nonlocal payload
+            if payload is None:
+                payload = compress_bytes(text.encode("utf-8"))
+            return payload
+
         try:
             if not blob.exists():
-                self._publish_blob(blob, payload, sha1)
+                self._publish_blob(blob, _compressed(), sha1)
             if blob.exists() and not self._blob_is_intact(blob, sha1):
-                self._repair_blob(blob, payload, sha1)
+                self._repair_blob(blob, _compressed(), sha1)
             os.link(blob, file_path)
         except FileExistsError:
             pass
         except OSError:
-            file_path.write_bytes(payload)
+            file_path.write_bytes(_compressed())
 
     def persist_artifact(
         self,
@@ -355,10 +369,14 @@ class TraceStore:
                 text = artifact_v2.message_text(item)
                 sha1 = artifact_v2.message_sha1(item)
                 blob = artifact_v2.message_path(self.artifacts_dir, sha1)
-                payload = compress_bytes(text.encode("utf-8"))
-                if not blob.exists() and not self._is_packed(sha1):
-                    self._publish_blob(blob, payload, sha1)
+                payload: bytes | None = None
+                if not blob.exists():
+                    if not self._is_packed(sha1):
+                        payload = compress_bytes(text.encode("utf-8"))
+                        self._publish_blob(blob, payload, sha1)
                 if blob.exists() and not self._blob_is_intact(blob, sha1):
+                    if payload is None:
+                        payload = compress_bytes(text.encode("utf-8"))
                     self._repair_blob(blob, payload, sha1)
                 refs.append(artifact_v2.make_ref(sha1))
             except OSError:

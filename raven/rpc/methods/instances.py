@@ -26,6 +26,7 @@ background task with no turn to cancel reaches it over the wire through
 
 from __future__ import annotations
 
+import asyncio
 from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -122,7 +123,24 @@ def _row_identity(row: dict[str, Any]) -> tuple[Any, Any]:
     return (canonical_agent_name(agent) if isinstance(agent, str) else agent, row.get("handle"))
 
 
-def _named_instance(node: dict[str, Any], session_dir: Path | None) -> set[tuple[str, str]]:
+def _cached_graph_of(
+    session_dir: Path,
+    run_id: str,
+    cache: dict[str, dict[str, Any]] | None,
+) -> dict[str, Any]:
+    if cache is not None and run_id in cache:
+        return cache[run_id]
+    graph = _graph_of(session_dir, run_id)
+    if cache is not None:
+        cache[run_id] = graph
+    return graph
+
+
+def _named_instance(
+    node: dict[str, Any],
+    session_dir: Path | None,
+    graph_cache: dict[str, dict[str, Any]] | None = None,
+) -> set[tuple[str, str]]:
     """The ``(agent, handle)`` pair the graph named for this node, when it named one.
 
     Read from ``graph.json`` rather than the registry: the node's current row
@@ -135,7 +153,7 @@ def _named_instance(node: dict[str, Any], session_dir: Path | None) -> set[tuple
     run_id, node_id = node.get("runId"), node.get("nodeId")
     if session_dir is None or not isinstance(run_id, str) or not isinstance(node_id, str):
         return set()
-    graph = _graph_of(session_dir, run_id)
+    graph = _cached_graph_of(session_dir, run_id, graph_cache)
     for entry in graph.get("nodes") or []:
         if isinstance(entry, dict) and entry.get("id") == node_id:
             instance = entry.get("instance")
@@ -146,7 +164,12 @@ def _named_instance(node: dict[str, Any], session_dir: Path | None) -> set[tuple
     return set()
 
 
-def _collapse_dag_rows(rows: list[dict[str, Any]], session_dir: Path | None = None) -> list[dict[str, Any]]:
+def _collapse_dag_rows(
+    rows: list[dict[str, Any]],
+    session_dir: Path | None = None,
+    *,
+    graph_cache: dict[str, dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
     """One row per invocation: a stateful DAG node's two rows become one.
 
     Such a node owns both a ``dag-node`` row, which carries its status, and an
@@ -225,7 +248,7 @@ def _collapse_dag_rows(rows: list[dict[str, Any]], session_dir: Path | None = No
     # named. A minted old handle stays folded -- it exists only because this
     # node ran on it.
     for key, candidates in linked.items():
-        named = _named_instance(by_node[key], session_dir)
+        named = _named_instance(by_node[key], session_dir, graph_cache)
         if not named:
             continue
         current = current_by_key[key]
@@ -258,7 +281,11 @@ def _reported(*, row: dict[str, Any], node: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _mark_titles(rows: list[dict[str, Any]], session_dir: Path | None) -> list[dict[str, Any]]:
+def _mark_titles(
+    rows: list[dict[str, Any]],
+    session_dir: Path | None,
+    graph_cache: dict[str, dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
     """Say what each row was dispatched for, and what dispatched it.
 
     Answered here rather than left to each front end, for the reason
@@ -273,12 +300,13 @@ def _mark_titles(rows: list[dict[str, Any]], session_dir: Path | None) -> list[d
     """
     if session_dir is None:
         return rows
+    cache = graph_cache if graph_cache is not None else {}
     out: list[dict[str, Any]] = []
     for row in rows:
         run_id, node_id = row.get("runId"), row.get("nodeId")
         title, run_title = "", ""
         if isinstance(run_id, str) and isinstance(node_id, str):
-            graph = _graph_of(session_dir, run_id)
+            graph = _cached_graph_of(session_dir, run_id, cache)
             run_title = str(graph.get("task_summary") or "")
             for node in graph.get("nodes") or []:
                 if isinstance(node, dict) and node.get("id") == node_id:
@@ -366,29 +394,42 @@ async def instances_list(
     handoff = getattr(loop, "_direct_handoff", None)
     session_key = str(params.get("session_key") or "")
 
-    reconciled = reconcile_instance_rows(
-        get_registry().list_instances(session_key),
-        live_handles=(lambda key: manager.live_handles(key) if manager is not None else set()),
-        # Every graph tool, not just the registered one -- see
-        # ``raven.agent.subagent.dag_live``.
-        active_run_ids=(lambda: live_run_ids(loop)),
-    )
-    # A hidden agent's transport binds the handle under its own name when a
-    # routing entry sends a task there; that row is the entry's affinity memory,
-    # not a second instance, and the entry's own row already shows the handle.
+    # Capture live runtime state on the event loop before offloading registry
+    # lock waits and per-row disk reads to a worker thread.
+    live_handles_snapshot = manager.live_handles(session_key) if manager is not None else set()
+    active_runs_snapshot = live_run_ids(loop)
     table = getattr(manager, "registry", None)
     hidden = {row.name for row in table.rows() if getattr(row, "hidden", False)} if table is not None else set()
-    reconciled = [row for row in reconciled if row.get("agent") not in hidden]
     session_dir = _session_dir(agent_loop_factory, session_key)
+    pending_handoff_count = handoff.pending_count(session_key) if handoff is not None else 0
+
+    def _collect_rows() -> list[dict[str, Any]]:
+        reconciled = reconcile_instance_rows(
+            get_registry().list_instances(session_key),
+            live_handles=(lambda key: live_handles_snapshot if key == session_key else set()),
+            # Every graph tool, not just the registered one -- see
+            # ``raven.agent.subagent.dag_live``.
+            active_run_ids=(lambda: active_runs_snapshot),
+        )
+        # A hidden agent's transport binds the handle under its own name when a
+        # routing entry sends a task there; that row is the entry's affinity memory,
+        # not a second instance, and the entry's own row already shows the handle.
+        reconciled = [row for row in reconciled if row.get("agent") not in hidden]
+        graph_cache: dict[str, dict[str, Any]] = {}
+        collapsed = _collapse_dag_rows(
+            _drop_nodes_that_never_ran(reconciled),
+            session_dir,
+            graph_cache=graph_cache,
+        )
+        return _mark_titles(collapsed, session_dir, graph_cache=graph_cache)
+
+    titled = await asyncio.to_thread(_collect_rows)
     return {
         "instances": _mark_turn_start(
-            _mark_titles(
-                _mark_resumable(_collapse_dag_rows(_drop_nodes_that_never_ran(reconciled), session_dir), manager),
-                session_dir,
-            ),
+            _mark_resumable(titled, manager),
             session_key,
         ),
-        "pending_handoff_count": handoff.pending_count(session_key) if handoff is not None else 0,
+        "pending_handoff_count": pending_handoff_count,
     }
 
 

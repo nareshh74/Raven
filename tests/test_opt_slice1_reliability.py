@@ -212,6 +212,192 @@ async def test_raven_loop_cancels_soft_deadline_timer_on_fast_completion(
     assert handles and handles[-1].cancelled()
 
 
+async def test_raven_loop_clamps_inflight_llm_call_to_soft_deadline_and_wraps_up(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An in-loop LLM call running past soft_deadline is cancelled in time for wrap-up."""
+
+    class _LateStallProvider:
+        def __init__(self) -> None:
+            self.calls: list[dict] = []
+
+        async def chat_with_retry(self, messages, tools=None, model=None, **kwargs):
+            self.calls.append({"tools": tools, "messages": list(messages)})
+            if tools:
+                await asyncio.sleep(5.0)
+                return LLMResponse(content="too late", tool_calls=[], finish_reason="stop")
+            return LLMResponse(content="wrapped-up-on-time", tool_calls=[], finish_reason="stop")
+
+    provider = _LateStallProvider()
+    backend = raven_loop.RavenLoopBackend(
+        provider=provider,
+        model="stub",
+        agent_home=tmp_path,
+        timeout=1.0,
+        max_iterations=10,
+        llm_deadline_seconds=300.0,
+    )
+    backend._min_soft_deadline_s = 0.0
+    monkeypatch.setattr(raven_loop, "reap_execution", AsyncMock(return_value=""))
+
+    with activity.collecting() as did:
+        out = await backend.run("gather findings", task_id="clamp-1", workspace=tmp_path, executor=None)
+
+    assert out == "wrapped-up-on-time"
+    assert did.reported_early is False
+    assert len(provider.calls) == 2
+    assert provider.calls[0]["tools"]
+    assert not provider.calls[1]["tools"]
+    assert "Approaching execution timeout" in provider.calls[1]["messages"][-1]["content"]
+
+
+async def test_raven_loop_wrap_up_compacts_bulky_old_tool_results_and_clamps_deadline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Wrap-up compacts stale bulky tool outputs without mutating history and clamps deadline to hard budget."""
+    import time as time_mod
+    from raven.providers.deadline import current_deadline
+
+    big_file = tmp_path / "big.txt"
+    big_file.write_text("X" * 24_000, encoding="utf-8")
+
+    wrap_deadlines: list[float | None] = []
+    wrap_messages: list[list[dict]] = []
+
+    class _BulkyHistoryProvider:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def chat_with_retry(self, messages, tools=None, model=None, **kwargs):
+            self.calls += 1
+            if tools:
+                return LLMResponse(
+                    content=f"step {self.calls} note",
+                    tool_calls=[
+                        ToolCallRequest(
+                            id=f"tc-{self.calls}",
+                            name="read_file",
+                            arguments={"path": str(big_file)},
+                        )
+                    ],
+                    finish_reason="tool_calls",
+                )
+            d = current_deadline()
+            wrap_deadlines.append(d.remaining() if d is not None else None)
+            wrap_messages.append([dict(m) for m in messages])
+            return LLMResponse(content="compact-wrap-up", tool_calls=[], finish_reason="stop")
+
+    provider = _BulkyHistoryProvider()
+    backend = raven_loop.RavenLoopBackend(
+        provider=provider,
+        model="stub",
+        agent_home=tmp_path,
+        timeout=6.0,
+        max_iterations=8,
+        llm_deadline_seconds=300.0,
+    )
+    monkeypatch.setattr(raven_loop, "reap_execution", AsyncMock(return_value=""))
+
+    recorded_history: list[list[dict]] = []
+    started = time_mod.monotonic()
+    with activity.collecting():
+        out = await backend.run(
+            "read everything",
+            task_id="compact-1",
+            workspace=tmp_path,
+            executor=None,
+            on_messages=lambda msgs: recorded_history.append([dict(m) for m in msgs]),
+        )
+
+    assert "compact-wrap-up" in out
+    assert len(wrap_messages) == 1
+    sent = wrap_messages[0]
+    raw_tool_chars = sum(
+        len(m.get("content", "")) for m in recorded_history[-1] if m.get("role") == "tool" and isinstance(m.get("content"), str)
+    )
+    sent_tool_chars = sum(
+        len(m.get("content", "")) for m in sent if m.get("role") == "tool" and isinstance(m.get("content"), str)
+    )
+    assert raw_tool_chars > 140_000, "test fixture should build >140KB of tool output"
+    assert sent_tool_chars < raw_tool_chars, "wrap-up must compact oversized stale tool results"
+    assert any("truncated" in str(m.get("content", "")) for m in sent if m.get("role") == "tool")
+    # Deadline must be clamped to remaining hard budget (~6s), not 300s.
+    assert wrap_deadlines[0] is not None
+    assert wrap_deadlines[0] <= max(6.0 - (time_mod.monotonic() - started) + 1.0, 6.0)
+    assert wrap_deadlines[0] < 30.0
+
+
+async def test_raven_loop_stream_tool_call_delta_notes_activity_alive(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """In-process streamed tool_call_delta heartbeats refresh RunActivity.last_event_ms."""
+    from raven.contracts.llm_provider import ChatDelta
+    from raven.providers import streaming as streaming_mod
+    from raven.providers.base import LLMProvider
+
+    now = [1000.0]
+    monkeypatch.setattr(streaming_mod.time, "monotonic", lambda: now[0])
+
+    alive_marks: list[int] = []
+    real_note_alive = activity.note_alive
+
+    def _spy_note_alive(run_act):
+        alive_marks.append(1)
+        real_note_alive(run_act)
+
+    monkeypatch.setattr(activity, "note_alive", _spy_note_alive)
+
+    class _StreamingToolProvider:
+        classify_error = LLMProvider.classify_error
+
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def chat_stream(self, messages, tools=None, model=None, **kwargs):
+            self.calls += 1
+            if self.calls == 1:
+                alive_marks.clear()
+                yield ChatDelta(
+                    content="",
+                    tool_call_delta={
+                        "tool_calls": [{"index": 0, "id": "tc-s1", "function": {"name": "list_dir", "arguments": "{"}}]
+                    },
+                )
+                now[0] += 16.0
+                yield ChatDelta(
+                    content="",
+                    tool_call_delta={"tool_calls": [{"index": 0, "function": {"arguments": '"path":"."}'}}]},
+                    finish_reason="tool_calls",
+                )
+                return
+            yield ChatDelta(content="streamed done", finish_reason="stop")
+
+    backend = raven_loop.RavenLoopBackend(
+        provider=_StreamingToolProvider(),
+        model="stub",
+        agent_home=tmp_path,
+        timeout=30.0,
+        max_iterations=5,
+    )
+    deltas: list[str] = []
+
+    async def _on_delta(chunk: str) -> None:
+        deltas.append(chunk)
+
+    with activity.collecting() as did:
+        out = await backend.run(
+            "stream tool",
+            task_id="stream-alive-1",
+            workspace=tmp_path,
+            executor=None,
+            on_delta=_on_delta,
+        )
+
+    assert out == "streamed done"
+    assert alive_marks, "tool_call_delta heartbeat should invoke activity.note_alive"
+    assert did.last_event_ms is not None
+
+
 async def test_cli_agent_local_timeout_preserves_bounded_stdout_and_stderr_tails(tmp_path: Path) -> None:
     script = tmp_path / "slow_cli.py"
     script.write_text(

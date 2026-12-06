@@ -1470,3 +1470,71 @@ async def test_llm_call_stream_retries_after_output_only_when_asked() -> None:
     )
     assert fresh.calls == 1, "off, the call is not made again after the first mid-stream error"
     assert (handed_back.content, handed_back.finish_reason) == ("half an ", STREAM_CUT)
+
+
+async def test_stream_llm_call_emits_throttled_tool_call_activity_and_keeps_retry(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Long tool_call_delta streams fire throttled liveness callbacks without marking output rendered."""
+    from raven.providers import streaming as streaming_mod
+
+    now = [100.0]
+    monkeypatch.setattr(streaming_mod.time, "monotonic", lambda: now[0])
+
+    class _SlowToolStream:
+        classify_error = LLMProvider.classify_error
+
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def chat_stream(self, **_kwargs: Any):
+            self.calls += 1
+            yield ChatDelta(
+                content="",
+                tool_call_delta={
+                    "tool_calls": [{"index": 0, "id": "tc1", "function": {"name": "write_file", "arguments": "{"}}]
+                },
+            )
+            now[0] += 5.0
+            yield ChatDelta(
+                content="",
+                tool_call_delta={"tool_calls": [{"index": 0, "function": {"arguments": '"path":"a.html"'}}]},
+            )
+            now[0] += 11.0
+            yield ChatDelta(
+                content="",
+                tool_call_delta={"tool_calls": [{"index": 0, "function": {"arguments": ',"content":"<html>"'}}]},
+            )
+            if self.calls == 1:
+                raise _ApiError("APIError: OpenrouterException - Network connection lost.")
+            now[0] += 16.0
+            yield ChatDelta(
+                content="",
+                tool_call_delta={"tool_calls": [{"index": 0, "function": {"arguments": "}"}}]},
+                finish_reason="tool_calls",
+            )
+
+    heartbeats: list[dict[str, Any]] = []
+
+    async def _on_tool_delta(info: dict[str, Any]) -> None:
+        heartbeats.append(dict(info))
+
+    provider = _SlowToolStream()
+    response = await streaming_mod.stream_llm_call(
+        provider,
+        messages=[],
+        tools=None,
+        model="m",
+        on_tool_call_delta=_on_tool_delta,
+        max_reconnects=1,
+        retry_delays=(),
+    )
+
+    assert provider.calls == 2, "tool_call_delta heartbeats must not mark output rendered or block stream retry"
+    assert len(response.tool_calls) == 1
+    assert response.tool_calls[0].name == "write_file"
+    # Attempt 1 suppresses +0s/+5s and emits at +16s; attempt 2 resets and emits at +16s and +32s.
+    assert len(heartbeats) == 3
+    assert all(h["name"] == "write_file" for h in heartbeats)
+    assert heartbeats[0]["bytes"] > 1
+    assert heartbeats[1]["bytes"] == heartbeats[0]["bytes"]
+    assert heartbeats[2]["bytes"] == heartbeats[1]["bytes"] + 1
+

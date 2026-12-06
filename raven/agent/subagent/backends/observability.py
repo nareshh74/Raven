@@ -468,11 +468,9 @@ class LiveSteps:
     async def finish(self, events: list[dict[str, Any]], *, elapsed_ms: int) -> None:
         """Settle every step, writing only those whose last record says otherwise.
 
-        A run can end with up to 400 steps still to write, a span and its
-        artifacts each; written in one go they held the event loop for a quarter
-        of a second, and every other conversation on the gateway with it. The
-        trace store is not safe to write from a second thread, so the writing
-        stays on the loop and yields between batches.
+        Batches are offloaded to a worker thread so artifact compression and
+        filesystem writes never stall the event loop, while preserving batch
+        cancellation boundaries between ``to_thread`` calls.
 
         The run's count goes on first: a run cut short while its steps are still
         going to disk is then left alone by a backfill, instead of getting a
@@ -486,15 +484,23 @@ class LiveSteps:
             logger.debug("tracing: record_steps failed", exc_info=True)
             identity, steps, due = {}, [], []
         self._span.set(**{STEPS_KEY: len(steps)})
-        for index, (step, mark) in enumerate(due):
-            if index and index % _STEP_BATCH == 0:
-                await asyncio.sleep(0)
-            try:
+
+        def _write_batch(batch: list[tuple[_Step, tuple[Any, ...]]]) -> list[tuple[str, tuple[Any, ...]]]:
+            written: list[tuple[str, tuple[Any, ...]]] = []
+            for step, mark in batch:
                 _write_step(self._span, identity, step)
+                written.append((step[0], mark))
+            return written
+
+        for start in range(0, len(due), _STEP_BATCH):
+            batch = due[start : start + _STEP_BATCH]
+            try:
+                written = await asyncio.to_thread(_write_batch, batch)
             except Exception:  # noqa: BLE001 — an audit trail must not take down the run
                 logger.debug("tracing: record_steps failed", exc_info=True)
                 return
-            self._written[step[0]] = mark
+            for span_id, mark in written:
+                self._written[span_id] = mark
 
     def _flush(self) -> None:
         self._pending = None

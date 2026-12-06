@@ -367,3 +367,34 @@ def test_a_writer_holding_the_active_log_across_rotation_keeps_its_span(tmp_path
     held.close()
 
     assert {span["spanId"] for span in iter_spans(tmp_path)} == {"s1", "s2", "late"}
+
+
+def test_store_skips_recompression_for_already_intact_blobs(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from raven.tracing import store as store_mod
+
+    store = TraceStore(tmp_path)
+    calls = 0
+    real_compress = store_mod.compress_bytes
+
+    def _counting_compress(data: bytes) -> bytes:
+        nonlocal calls
+        calls += 1
+        return real_compress(data)
+
+    monkeypatch.setattr(store_mod, "compress_bytes", _counting_compress)
+
+    payload = {"role": "system", "content": "x" * 2048}
+    store.persist_artifact("llm.input", {"traceId": "t1"}, payload)
+    assert calls == 1
+    store.persist_artifact("llm.input", {"traceId": "t2"}, payload)
+    assert calls == 1, "re-compressed an existing intact blob"
+
+    msgs = [{"role": "user", "content": "hello"}, {"role": "assistant", "content": "world"}]
+    calls = 0
+    store.address_items(msgs)
+    assert calls == 2
+    store.address_items(msgs)
+    assert calls == 2, "re-compressed already-addressed intact message blobs"

@@ -1152,6 +1152,7 @@ class TestTerminationIsExactlyOnce:
         "thinking.delta": {"text": "x"},
         "tool.start": {"tool_call_id": "t", "name": "exec", "arguments": {"command": "ls"}},
         "tool.complete": {"tool_call_id": "t", "result_preview": "ok"},
+        "tool.streaming": {"name": "write_file", "bytes": 4096, "updated_at": "2026-12-06T00:00:00+00:00"},
         "message.start": {"turn_id": "t"},
         "message.injected": {"turn_id": "t", "content": "only Q4"},
         "turn.started": {"turn_id": "t"},
@@ -2168,3 +2169,53 @@ class TestOnlyTheTurnThisPromptStartedCanSettleIt:
         session = translator.get("acp:s1")
         assert session is not None and session.turn is not None
         assert len(session.turn.deferred) <= MAX_DEFERRED_ENDINGS
+
+
+class TestToolStreamingLiveness:
+    def test_tool_streaming_translates_to_schema_valid_session_info_update(self):
+        from tests.acp_schema import validate_def
+
+        result = translate(
+            {
+                "type": "tool.streaming",
+                "payload": {
+                    "name": "write_file",
+                    "bytes": 4096,
+                    "updated_at": "2026-12-06T00:00:00+00:00",
+                },
+            }
+        )
+
+        assert result.stop is None
+        assert result.latch is None
+        assert len(result.updates) == 1
+        update = result.updates[0]
+        assert update["sessionUpdate"] == "session_info_update"
+        assert update["updatedAt"] == "2026-12-06T00:00:00+00:00"
+        assert update["_meta"]["raven.toolStreaming"] is True
+        assert update["_meta"]["raven.toolName"] == "write_file"
+        assert update["_meta"]["raven.toolArgBytes"] == 4096
+        validate_def("SessionNotification", {"sessionId": "acp:s1", "update": update})
+
+    def test_session_info_update_renews_acp_client_idle_lease_without_opening_tool(self):
+        from unittest.mock import MagicMock
+
+        from raven.acp_client.client import AcpClient
+
+        client = AcpClient(name="test", endpoint=MagicMock())
+        client._session_last_activity["acp:s1"] = 1.0
+        update = translate(
+            {
+                "type": "tool.streaming",
+                "payload": {"name": "write_file", "bytes": 8192, "updated_at": "2026-12-06T00:00:00+00:00"},
+            }
+        ).updates[0]
+
+        client._note_session_frame(
+            "acp:s1",
+            {"method": "session/update", "params": {"sessionId": "acp:s1", "update": update}},
+        )
+
+        assert client._session_last_activity["acp:s1"] > 1.0
+        assert not client._session_open_tools.get("acp:s1")
+

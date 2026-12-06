@@ -461,3 +461,75 @@ class TestAttemptHistoryOnAStatusWrite:
         assert row["attemptAgents"] == ["alpha", "beta"]
         assert row["nodeInstance"] is None
         assert row["nodeInstanceAuto"] is False
+
+
+class TestRegistryWriteCoalescingAndNonBlockingReads:
+    @pytest.mark.asyncio
+    async def test_flush_writes_compact_json_without_indentation(self, tmp_path: Path) -> None:
+        path = tmp_path / "reg.json"
+        registry = InstanceRegistry(path)
+        await registry.upsert_spawn("s1", "Raven-Research", "h1", "running")
+
+        raw = path.read_text(encoding="utf-8")
+        assert "\n" not in raw, "registry flush should write compact JSON without indent=2 whitespace"
+        assert json.loads(raw)["instances"][0]["handle"] == "h1"
+
+    @pytest.mark.asyncio
+    async def test_concurrent_writes_coalesce_into_fewer_flushes(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import asyncio
+        import time
+
+        path = tmp_path / "reg.json"
+        registry = InstanceRegistry(path)
+        real_replace = instances_mod.atomic_replace
+        flushes = 0
+
+        def slow_replace(target: Path, data: str, **kw: object) -> None:
+            nonlocal flushes
+            flushes += 1
+            time.sleep(0.05)
+            real_replace(target, data, **kw)  # type: ignore[arg-type]
+
+        monkeypatch.setattr(instances_mod, "atomic_replace", slow_replace)
+
+        await asyncio.gather(
+            *[registry.upsert_spawn("s1", "Raven-Research", f"h{i}", "running") for i in range(8)]
+        )
+
+        handles = sorted(str(r["handle"]) for r in registry.list_instances("s1"))
+        assert handles == [f"h{i}" for i in range(8)]
+        assert flushes <= 3, f"expected concurrent writes to coalesce, got {flushes} full-file flushes"
+
+    @pytest.mark.asyncio
+    async def test_list_instances_does_not_block_during_slow_flush(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import asyncio
+        import threading
+
+        path = tmp_path / "reg.json"
+        _write(path, [_row("s1", "seed")])
+        registry = InstanceRegistry(path)
+        assert [r["handle"] for r in registry.list_instances("s1")] == ["seed"]
+
+        entered = threading.Event()
+        release = threading.Event()
+        real_replace = instances_mod.atomic_replace
+
+        def blocked_replace(target: Path, data: str, **kw: object) -> None:
+            entered.set()
+            release.wait(timeout=5.0)
+            real_replace(target, data, **kw)  # type: ignore[arg-type]
+
+        monkeypatch.setattr(instances_mod, "atomic_replace", blocked_replace)
+
+        write_task = asyncio.create_task(registry.upsert_spawn("s1", "Raven-Research", "new-one", "running"))
+        try:
+            assert await asyncio.to_thread(entered.wait, 2.0), "writer never entered atomic_replace"
+            listed = await asyncio.wait_for(asyncio.to_thread(registry.list_instances, "s1"), timeout=0.3)
+            assert any(r["handle"] == "seed" for r in listed)
+        finally:
+            release.set()
+            await write_task

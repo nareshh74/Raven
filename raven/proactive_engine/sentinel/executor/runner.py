@@ -700,7 +700,7 @@ class SentinelRunner:
         if self._discover_trigger_store is None:
             return
         try:
-            triggers = self._discover_trigger_store.consume_all()
+            triggers = await asyncio.to_thread(self._discover_trigger_store.consume_all)
         except Exception as exc:  # noqa: BLE001
             logger.warning(
                 "DiscoverTriggerStore.consume_all raised: {}: {}",
