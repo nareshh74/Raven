@@ -339,7 +339,7 @@ async def test_semantic_outer_timeout_is_two_seconds(monkeypatch):
                current_message="Design a complete project release workflow including checklist and deployment strategy.")
     base = SkillActivationPlan("v2", 0, (), ())
     assert await engine.plan_turn_semantic(base, engine.resolve_input(ctx.current_message, "tui", ctx), ctx) is base
-    assert waits == [2.0]
+    assert waits == [pytest.approx(2.25, abs=0.05)] and waits[0] <= 2.25  # 2.0 inner + 0.25 margin, minus clock ticks
 
 
 def test_v2_compaction_restore_marks_read_and_emits_telemetry(monkeypatch):
@@ -702,3 +702,91 @@ async def test_organ_glue_reads_token_budget_context_length():
     assert "CONTEXT_OVERFLOW" in messages[-1]["content"]
 
 
+
+
+def _real_binding(seconds, delay):
+    """Real ModelBinding + real DecisionModel; only the provider ``chat`` call is stubbed."""
+    from raven.config.raven import DecisionModelConfig
+    from raven.providers.binding import ModelBinding
+
+    async def chat(*args, **kwargs):
+        await asyncio.sleep(delay)
+        return SimpleNamespace(content='{"selected":["0"]}')
+
+    cfg = DecisionModelConfig(timeout_seconds=seconds) if seconds is not None else None
+    return ModelBinding(SimpleNamespace(chat=chat), "alias", decision_config=cfg)
+
+
+async def _run_semantic(binding):
+    from loguru import logger
+
+    from raven.agent import decision_model
+    from raven.skills.protocol import SkillActivationPlan
+
+    decision_model._CIRCUITS.clear()
+    logs = []
+    sink = logger.add(lambda m: logs.append(dict(m.record["extra"])), level="WARNING")
+    try:
+        skills = [_skill(f"s{i}", triggers=()) for i in range(3)]
+        engine = _engine()
+        ctx = _ctx(skills, use_for_skills=True, decision_binding=binding,
+                   current_message="Design a project release workflow with a comprehensive checklist and rollout strategy.")
+        resolution = engine.resolve_input(ctx.current_message, "tui", ctx)
+        base = SkillActivationPlan("v2", 0, (), (), semantic_candidate_ids=tuple(s.id for s in skills))
+        out = await engine.plan_turn_semantic(base, resolution, ctx)
+    finally:
+        logger.remove(sink)
+    fallbacks = [e for e in logs if e.get("event") == "decision_model.fallback"]
+    return base, out, fallbacks
+
+
+@pytest.mark.asyncio
+async def test_semantic_above_default_timeout_routes_past_old_clamp():
+    base, out, fallbacks = await _run_semantic(_real_binding(4.0, 2.1))
+    assert out is not base and out.deltas[-1].injection_source == "decision_model"
+    assert not fallbacks
+
+
+@pytest.mark.asyncio
+async def test_semantic_tighter_timeout_fires_inner_deadline_and_fails_open():
+    base, out, fallbacks = await _run_semantic(_real_binding(0.5, 1.0))
+    assert out is base
+    assert [(e["reason"], e["use_case"], e["protocol"]) for e in fallbacks] == [("timeout", "skills", "chat")]
+
+
+@pytest.mark.asyncio
+async def test_semantic_pre_decision_delay_shares_deadline_inner_fires_first(monkeypatch):
+    from raven.agent import decision_model
+
+    real = decision_model._decide
+
+    async def slow_pre_decision(*args, **kwargs):
+        await asyncio.sleep(0.35)  # pre-decision work eats part of the shared 0.6s budget
+        return await real(*args, **kwargs)
+
+    monkeypatch.setattr(decision_model, "_decide", slow_pre_decision)
+    base, out, fallbacks = await _run_semantic(_real_binding(0.6, 0.8))
+    assert out is base
+    assert [(e["reason"], e["use_case"], e["protocol"]) for e in fallbacks] == [("timeout", "skills", "chat")]  # inner event, not outer
+    assert fallbacks[0]["latency_ms"] < 850
+
+
+@pytest.mark.asyncio
+async def test_semantic_outer_backstop_emits_structured_fields(monkeypatch):
+    from raven.agent import decision_model
+
+    async def stuck(*args, **kwargs):
+        await asyncio.sleep(10)  # never reaches DecisionModel, so only the outer guard can fire
+
+    monkeypatch.setattr(decision_model, "_decide", stuck)
+    base, out, fallbacks = await _run_semantic(_real_binding(0.5, 5.0))
+    assert out is base
+    assert len(fallbacks) == 1
+    assert fallbacks[0]["use_case"] == "skills" and fallbacks[0]["reason"] == "timeout"
+    assert fallbacks[0]["latency_ms"] >= 500
+
+
+@pytest.mark.asyncio
+async def test_semantic_default_timeout_when_unset():
+    base, out, fallbacks = await _run_semantic(_real_binding(None, 0.0))
+    assert out is not base and not fallbacks
