@@ -129,12 +129,14 @@ def _scrub(text) -> str:
 async def _decide(
     binding: ModelBinding, query: str, candidates: Sequence[tuple[str, str]],
     use_case: Literal["skills", "specialists"], max_choices: int, timeout: float,
-    live_config: LiveConfig | None, info: dict | None = None,
+    live_config: LiveConfig | None, info: dict | None = None, deadline: float | None = None,
 ) -> list[str] | None:
     """Run one decision and record it as a ``decision.route`` span."""
     info = {} if info is None else info
     with trace.span("decision.route", kind="decision", use_case=use_case) as span:
-        result = await _decide_core(binding, query, candidates, use_case, max_choices, timeout, live_config, info)
+        result = await _decide_core(
+            binding, query, candidates, use_case, max_choices, timeout, live_config, info, deadline,
+        )
         span.set({f"decision.{k}": v for k, v in info.items() if v is not None})
     return result
 
@@ -142,7 +144,7 @@ async def _decide(
 async def _decide_core(
     binding: ModelBinding, query: str, candidates: Sequence[tuple[str, str]],
     use_case: Literal["skills", "specialists"], max_choices: int, timeout: float,
-    live_config: LiveConfig | None, info: dict,
+    live_config: LiveConfig | None, info: dict, shared_deadline: float | None = None,
 ) -> list[str] | None:
     started = time.monotonic()
     cfg = decision_settings(live_config) if live_config else binding.decision_config
@@ -187,6 +189,8 @@ async def _decide_core(
     cap = cfg.timeout_seconds if cfg and cfg.timeout_seconds is not None else (2.0 if use_case == "skills" else 4.0)
     default_timeout = 2.0 if use_case == "skills" else 4.0
     deadline = started + (cap if timeout == default_timeout else min(timeout, cap))
+    if shared_deadline is not None:  # caller's monotonic deadline: pre-decision work must not extend it
+        deadline = min(deadline, shared_deadline)
     request = DecisionRequest(
         use_case, query, f"Select at most {max_choices} relevant options for this {use_case} request.",
         tuple(DecisionCandidate(str(i), target, desc) for i, (target, desc) in enumerate(candidates)),
@@ -237,11 +241,12 @@ async def _decide_core(
 async def select_skills_with_decision_model(
     binding: ModelBinding, query: str, candidates: Sequence[tuple[str, str]], *,
     max_skills: int = 3, timeout: float = 2.0, live_config: LiveConfig | None = None,
+    deadline: float | None = None,
 ) -> list[str] | None:
     unique = list(dict((sid, desc) for sid, desc in candidates if sid).items())
     if not unique or max_skills <= 0:
         return []
-    return await _decide(binding, query, unique, "skills", max_skills, timeout, live_config)
+    return await _decide(binding, query, unique, "skills", max_skills, timeout, live_config, None, deadline)
 
 
 async def select_specialist_with_decision_model(

@@ -806,12 +806,17 @@ class V2SkillEngine:
                 probing = True
         from raven.agent.decision_model import select_skills_with_decision_model
 
+        configured = getattr(getattr(binding, "decision_config", None), "timeout_seconds", None)
+        timeout = float(configured) if isinstance(configured, (int, float)) and configured > 0 else 2.0
+        started = time.monotonic()
+        inner_deadline = started + timeout
         try:
+            # Outer guard sits above the inner deadline so decision_model logs its own fallback first.
             selected = await asyncio.wait_for(
                 select_skills_with_decision_model(
                     binding, message, [(d.cid, d.description) for d in candidates],
-                    max_skills=min(remaining, 6), timeout=2.0,
-                ), timeout=2.0,
+                    max_skills=min(remaining, 6), timeout=timeout, deadline=inner_deadline,
+                ), timeout=max(0.0, inner_deadline - time.monotonic()) + 0.25,
             )
             if selected is None:
                 raise RuntimeError("decision model unavailable")
@@ -821,6 +826,14 @@ class V2SkillEngine:
                     self._semantic_probe = False
             raise
         except Exception as exc:
+            if isinstance(exc, TimeoutError):
+                # Outer backstop fired before decision_model could log its own fallback.
+                from loguru import logger
+
+                elapsed = round((time.monotonic() - started) * 1000, 2)
+                logger.bind(event="decision_model.fallback", latency_ms=elapsed, reason="timeout", use_case="skills",
+                            fallback_target="bm25_rrf").warning(
+                    "decision_model.fallback use_case=skills latency_ms={} reason=timeout", elapsed)
             with self._semantic_lock:
                 self._semantic_failures += 1
                 if probing:
