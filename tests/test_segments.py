@@ -590,7 +590,8 @@ class TestRecallHasATurnBudget:
         from raven.context_engine.segments import memory as memory_segment
         from raven_everos import backend as everos_backend
 
-        assert everos_backend._RECALL_TIMEOUT_S < memory_segment._RECALL_BUDGET_S
+        assert everos_backend._RECALL_TIMEOUT_S < memory_segment._BOUNDED_RECALL_BUDGET_S
+        assert memory_segment._RECALL_BUDGET_S == 5.0  # unmarked backends keep the old budget
 
 
 class TestCollectToolNames:

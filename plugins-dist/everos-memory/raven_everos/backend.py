@@ -244,7 +244,12 @@ def _add_batches(payload_messages: list[dict[str, Any]]) -> list[list[dict[str, 
 # sized by what the caller loses when they run out: a read that overruns costs
 # the turn its recalled memory, a write that overruns costs that turn's memory
 # permanently, and neither is worth a minute of the user's time.
-_RECALL_TIMEOUT_S: float = 4.0
+_RECALL_TIMEOUT_S: float = 6.0
+# Strictly shorter than the outer deadline so a stalled TCP connect raises
+# httpx.ConnectTimeout (immediate demotion) before wait_for cancels it.
+_RECALL_CONNECT_TIMEOUT_S: float = min(2.0, _RECALL_TIMEOUT_S / 2)
+# /get audit reads keep their pre-recall-change 4s; not tied to the recall deadline.
+_AUDIT_READ_TIMEOUT_S: float = 4.0
 _RECALL_BREAKER_DELAYS_S = (10.0, 30.0, 60.0, 300.0)
 _STORE_TIMEOUT_S: float = 10.0
 # ...and an append is not flat work: EverOS may carve a boundary out of any
@@ -420,7 +425,7 @@ class _HttpEverosAdapter:
         self._api_key = api_key
         self._owns_client = client is None
         self._client = client or httpx.AsyncClient(
-            timeout=httpx.Timeout(timeout_s),
+            timeout=httpx.Timeout(timeout_s, connect=min(timeout_s, _RECALL_CONNECT_TIMEOUT_S)),
         )
         self._caps: dict[str, bool] | None = None
 
@@ -433,6 +438,20 @@ class _HttpEverosAdapter:
         if self._api_key:
             return {"Authorization": f"Bearer {self._api_key}"}
         return {}
+
+    def _capped_timeout(self, cap: float) -> httpx.Timeout:
+        """Per-phase ``min(configured, cap)``; connect is also capped by the recall connect cap."""
+        cfg = self._client.timeout
+
+        def phase(v: float | None, c: float) -> float:
+            return c if v is None else min(v, c)
+
+        return httpx.Timeout(
+            connect=phase(cfg.connect, min(cap, _RECALL_CONNECT_TIMEOUT_S)),
+            read=phase(cfg.read, cap),
+            write=phase(cfg.write, cap),
+            pool=phase(cfg.pool, cap),
+        )
 
     async def _capabilities(self) -> dict[str, bool]:
         """What the server built, from ``/health``, cached for this adapter.
@@ -465,10 +484,12 @@ class _HttpEverosAdapter:
             r = await self._client.get(
                 f"{self._base_url}/health",
                 headers=self._headers(),
-                timeout=HEALTH_TIMEOUT_S,
+                timeout=self._capped_timeout(HEALTH_TIMEOUT_S),
             )
             r.raise_for_status()
             payload = r.json()
+        except (httpx.ConnectError, httpx.ConnectTimeout):
+            raise  # unreachable daemon: let recall()'s breaker demote on strike 1
         except Exception as exc:
             logger.warning("everos health probe failed (%s); leaving search parameters untouched", _format_exc(exc))
             return {}
@@ -526,7 +547,7 @@ class _HttpEverosAdapter:
             body["agent_id"] = agent_id
         body.update(await self._search_tuning(agent_id=agent_id))
         url = f"{self._base_url}/api/v2/memory/search"
-        r = await self._client.post(url, json=body, headers=self._headers())
+        r = await self._client.post(url, json=body, headers=self._headers(), timeout=self._capped_timeout(_RECALL_TIMEOUT_S))
         r.raise_for_status()
         payload = r.json() or {}
         # Server returns ``{request_id, data: {episodes, profiles, ...}}``.
@@ -605,7 +626,7 @@ class _HttpEverosAdapter:
                     "page_size": _SESSION_PAGE_SIZE,
                 },
                 headers=self._headers(),
-                timeout=_RECALL_TIMEOUT_S,
+                timeout=_AUDIT_READ_TIMEOUT_S,
             )
             r.raise_for_status()
             data = (r.json() or {}).get("data") or {}
@@ -678,6 +699,10 @@ def _owner_override(metadata: dict[str, Any] | None, key: str) -> str:
 class EverosBackend:
     """raven_everos's :class:`MemoryBackend` implementation."""
 
+    # recall() enforces its own deadline and breaker, so callers may let it
+    # finish past their own timeout instead of cancelling it mid-flight.
+    has_bounded_recall_deadline: bool = True
+
     def __init__(
         self,
         ctx: PluginContext,
@@ -748,6 +773,7 @@ class EverosBackend:
         self._last_probe_at: float = 0.0
         self._last_respawn_at = 0.0
         self._recall_failures = 0
+        self._consecutive_recall_timeouts = 0
         self._recall_retry_at = 0.0
         self._recall_canary = False
         self._store_failures = 0
@@ -1607,7 +1633,17 @@ class EverosBackend:
                     self._recall_failures += 1
                     self._recall_retry_at = time.monotonic() + delay
                     self._recall_generation += 1
-                self._demote_from_exception(e)
+                # One slow recall (embed / LanceDB prune) is throttled by the
+                # breaker above; only repeated timeouts mean the service is hung.
+                # Connect timeouts mean the daemon is unreachable: demote at once.
+                # Only read-side timeouts count, separately from 429/5xx backoff.
+                is_timeout = isinstance(e, (httpx.TimeoutException, asyncio.TimeoutError)) and not isinstance(
+                    e, httpx.ConnectTimeout
+                )
+                self._consecutive_recall_timeouts = self._consecutive_recall_timeouts + 1 if is_timeout else 0
+                transient = is_timeout and self._consecutive_recall_timeouts < 2
+                if not transient:
+                    self._demote_from_exception(e)
             self._logger.warning(
                 "EverosBackend.recall failed (%s); state=%s; returning empty",
                 _format_exc(e),
@@ -1617,6 +1653,8 @@ class EverosBackend:
         finally:
             if canary:
                 self._recall_canary = False
+        # Any success proves the service responsive, even a stale-generation one.
+        self._consecutive_recall_timeouts = 0
         if canary and generation == self._recall_generation:
             self._recall_failures = 0
             self._recall_retry_at = 0.0
