@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import html
+import os
 import re
 import time
 import unicodedata
@@ -28,6 +30,10 @@ from raven.channels.contract import Capabilities, RetryDeliveryError
 from raven.channels.errors import retryable_http, transient_network
 from raven.channels.transcribe import transcribe_audio, transcription_marker
 from raven.config.paths import get_media_dir
+from raven.gateway.leases import CredentialLease, TelegramOffsetStore
+from raven.home import get_lane_dir
+from raven.spine import TurnFailed
+from raven.spine.scheduler import SchedulerDrainingError
 from raven.utils.messages import split_message
 
 MAX_MESSAGE_LEN = 4000
@@ -186,6 +192,10 @@ def _markdown_to_html(text: str) -> str:
     return text
 
 
+class _DrainStop(Exception):
+    """Scheduler rejected an inbound update while draining; stop polling cleanly."""
+
+
 class TelegramChannel(ChannelBase):
     """Telegram bot over long polling — no webhook / public IP needed."""
 
@@ -213,6 +223,26 @@ class TelegramChannel(ChannelBase):
         self._thread_of: dict[tuple[str, int], int] = {}
         self._bot_id: int | None = None
         self._bot_username: str | None = None
+        self._credential_lease: CredentialLease | None = None
+        self._offset_store: TelegramOffsetStore | None = None
+        self._polling_task: asyncio.Task | None = None
+        self._get_updates_task: asyncio.Task | None = None
+        self._app_stopped = False
+        self._app_shutdown = False
+        self._resume_gen = 0
+        self._stop_deadline: float | None = None
+        self._stop_deadline_event = asyncio.Event()
+        self._teardown_incomplete = False
+        self._dangling_tasks: set[asyncio.Task] = set()
+        self._poll_error: BaseException | None = None
+        self._group_deliveries: set[asyncio.Task] = set()
+        self._deferred_update = False
+        self._drain_rejected = False
+        self._completions: set[asyncio.Task] = set()
+        self._write_tasks: set[asyncio.Task] = set()
+        self._completion_errors: list[BaseException] = []
+        self._inflight_update_ids: set[int] = set()
+        self._state_lock = asyncio.Lock()  # guards inflight set vs durable completion
 
     # ── access ────────────────────────────────────────────────────────
 
@@ -235,11 +265,32 @@ class TelegramChannel(ChannelBase):
     # ── lifecycle ─────────────────────────────────────────────────────
 
     async def start(self) -> None:
+        if os.environ.get("RAVEN_GATEWAY_ROLE", "active") != "active":
+            raise RuntimeError("Only an active gateway may poll Telegram")
         if not self.config.token:
             logger.error("Telegram bot token not configured")
             return
+        if self._credential_lease is not None:
+            if self._polling_task is not None and not self._polling_task.done() and not self._teardown_incomplete:
+                raise RuntimeError("Telegram is already started")
+            await self.resume_ingress()
+            await asyncio.shield(self._polling_task)
+            return
+        lease = CredentialLease("telegram", self.config.token)
+        lease.acquire()
+        self._credential_lease = lease
+        self._offset_store = TelegramOffsetStore(get_lane_dir(), self.config.token)
+        try:
+            await self._start_owned()
+        except BaseException:
+            await self.stop()
+            raise
+
+    async def _start_owned(self) -> None:
         self._running = True
         self._stop_event = asyncio.Event()  # fresh per start (restart-safe)
+        self._stop_deadline = None
+        self._stop_deadline_event = asyncio.Event()
 
         request = _TelegramRequest(
             connection_pool_size=16,
@@ -249,7 +300,7 @@ class TelegramChannel(ChannelBase):
             proxy=self.config.proxy or None,
         )
         self._app = Application.builder().token(self.config.token).request(request).get_updates_request(request).build()
-        self._app.add_error_handler(self._on_error)
+        self._app.add_error_handler(self._polling_error)
         self._app.add_handler(CommandHandler("start", self._on_start))
         self._app.add_handler(CommandHandler("help", self._on_help))
         for cmd in ("new", "stop", "restart"):
@@ -274,27 +325,383 @@ class TelegramChannel(ChannelBase):
         except Exception as e:
             logger.warning("Failed to register bot commands: {}", e)
 
-        await self._app.updater.start_polling(allowed_updates=["message"], drop_pending_updates=True)
-        await self._stop_event.wait()
+        self._polling_task = asyncio.create_task(self._poll_updates(self._resume_gen))
+        await asyncio.shield(self._polling_task)
 
-    async def stop(self) -> None:
-        self._running = False
-        self._stop_event.set()
-        # Cancel AND await the helper tasks so none die unobserved after stop.
-        pending = [self._typing.pop(c) for c in list(self._typing)]
-        pending += list(self._group_tasks.values())
-        self._group_tasks.clear()
-        self._group_buffers.clear()
-        for task in pending:
-            task.cancel()
+    async def _polling_error(self, update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
+        self._poll_error = context.error
+        await self._on_error(update, context)
+
+    async def _poll_updates(self, generation: int | None = None) -> None:
+        if generation is None:
+            generation = self._resume_gen
+        # PTB's Updater acknowledges on enqueue, before handlers finish. Own the
+        # cursor so the next request only acknowledges a checkpointed batch.
+        offset = await asyncio.to_thread(self._offset_store.read)
+        # Replay work acknowledged by a previous run/slot that never reached a drained state.
+        self._poll_failed = False
+        try:
+            await self._replay_and_poll(offset, generation)
+        except _DrainStop:
+            # Orderly drain: rejected + unconfirmed updates stay staged for the next owner.
+            self._poll_failed = True
+            logger.info("Telegram polling stopped: scheduler draining; updates left staged")
+        except Exception:
+            self._poll_failed = True  # unconfirmed staged updates must survive demotion
+            raise
+        finally:
+            # A stopping live poller runs the bounded album drain itself, so stop()/rollback
+            # never wait on a poller wedged in an unbounded drain.
+            if self._stop_deadline is not None:
+                with contextlib.suppress(TimeoutError, RuntimeError):
+                    await self._drain_groups(self._stop_deadline)
+
+    async def _process_durably(self, update: Update, store) -> None:
+        """Run one update; mark it complete only once its work was actually accepted.
+
+        Album items are only buffered by the handler, so their completion is deferred to
+        the flush that publishes them (see ``_flush_group``).
+        """
+        self._poll_error = None
+        self._deferred_update = False
+        self._drain_rejected = False
+        await self._app.process_update(update)
+        if self._drain_rejected:
+            raise _DrainStop
+        if self._poll_error is not None:
+            raise RuntimeError("Telegram update failed; kept staged") from self._poll_error
+        if not self._deferred_update:
+            await asyncio.to_thread(store.complete, update.update_id)
+
+    def _complete_when_done(self, update_ids: list[int], handle) -> None:
+        """Remove staged copies only once the submitted turn finished successfully."""
+        self._inflight_update_ids.update(update_ids)
+
+        async def _wait() -> None:
+            ok = False
+            try:
+                outcome = await handle.result()
+                ok = not (outcome is None or isinstance(outcome, TurnFailed))
+            finally:
+                # cancelled/failed turns stay staged; successful ones complete in ONE
+                # shielded atomic write, atomically with leaving the in-flight set.
+                write = self._schedule_write(update_ids, complete=ok)
+                await asyncio.shield(write)
+
+        task = asyncio.create_task(_wait())
+        self._completions.add(task)
+        task.add_done_callback(lambda t: self._completion_finished(t, self._completions))
+
+    def _completion_finished(self, task: asyncio.Task, tasks: set[asyncio.Task]) -> None:
+        if task.cancelled():
+            self._completion_errors.append(asyncio.CancelledError())
+        elif (error := task.exception()) is not None:
+            self._completion_errors.append(error)
+        tasks.discard(task)
+
+    def _schedule_write(self, update_ids: list[int], *, complete: bool = True) -> asyncio.Task:
+        async def finish() -> None:
+            async with self._state_lock:
+                try:
+                    if complete:
+                        await asyncio.to_thread(self._offset_store.complete_many, update_ids)
+                finally:
+                    self._inflight_update_ids.difference_update(update_ids)
+
+        task = asyncio.create_task(finish())
+        self._write_tasks.add(task)
+        task.add_done_callback(lambda t: self._completion_finished(t, self._write_tasks))
+        return task
+
+    async def _drain_groups(self, deadline: float | None = None) -> None:
+        errors: list[BaseException] = []
+        loop = asyncio.get_running_loop()
+        while self._group_deliveries:
+            tasks = set(self._group_deliveries)
+            effective = deadline if deadline is not None else self._stop_deadline
+            if effective is None:
+                # No deadline yet: wake the instant stop() assigns one.
+                wake = asyncio.create_task(self._stop_deadline_event.wait())
+                try:
+                    done, _ = await asyncio.wait(tasks | {wake}, return_when=asyncio.FIRST_COMPLETED)
+                finally:
+                    wake.cancel()
+                    with contextlib.suppress(BaseException):
+                        await wake
+                done &= tasks
+                pending = set() if done else None
+                if pending is None:
+                    continue  # woken by stop(): re-read the deadline
+            else:
+                done, pending = await asyncio.wait(tasks, timeout=max(0.0, effective - loop.time()))
+            if pending:
+                # Timed-out victims leave the live sets, so a later replacement poller
+                # never mistakes their cancellation for an album failure.
+                self._group_deliveries.difference_update(pending)
+                for key, task in list(self._group_tasks.items()):
+                    if task in pending:
+                        del self._group_tasks[key]
+                        # Un-popped buffer would be duplicated by rollback replay.
+                        self._group_buffers.pop(key, None)
+                self._track_dangling(pending)
+                raise TimeoutError("Telegram stop exceeded shared demote deadline")
+            self._group_deliveries.difference_update(done)
+            errors.extend(
+                asyncio.CancelledError() if t.cancelled() else t.exception()
+                for t in done if t.cancelled() or t.exception() is not None
+            )
+        if errors:
+            self._completion_errors.extend(errors)
+            raise RuntimeError("Telegram album delivery failed") from errors[0]
+
+    def _is_promotion_superseded(self, generation: int) -> bool:
+        """True after a failed promotion/suspend bumped the generation (not on orderly stop)."""
+        return generation != self._resume_gen
+
+    def _poll_current(self, generation: int) -> bool:
+        return (generation == self._resume_gen
+                and os.environ.get("RAVEN_GATEWAY_ROLE", "active") == "active")
+
+    def _poll_valid(self, generation: int) -> bool:
+        return not self._stop_event.is_set() and self._poll_current(generation)
+
+    async def _replay_and_poll(self, offset: int | None, generation: int) -> None:
+        store = self._offset_store
+        done = await asyncio.to_thread(store.completed)
+        replayed_max = None
+        for update_id, payload in await asyncio.to_thread(store.staged):
+            if self._is_promotion_superseded(generation):
+                return
+            replayed_max = update_id
+            if update_id in done:
+                await asyncio.to_thread(store.unstage, update_id)
+                continue
+            async with self._state_lock:
+                if update_id in self._inflight_update_ids:
+                    continue  # same adapter resumed after a refused demote: turn still running
+                # Fresh durable state: a turn may have completed since the snapshot.
+                if (await asyncio.to_thread(store.is_completed, update_id)
+                        or not await asyncio.to_thread(store.is_staged, update_id)):
+                    await asyncio.to_thread(store.unstage, update_id)
+                    continue
+                replayed = Update.de_json(payload, self._app.bot)
+                if replayed is None:
+                    await asyncio.to_thread(store.complete, update_id)
+                elif self._is_promotion_superseded(generation):
+                    return
+                else:
+                    await self._process_durably(replayed, store)
+        await self._drain_groups(self._stop_deadline)
+        if replayed_max is not None:
+            offset = max(offset or 0, replayed_max + 1)
+            await asyncio.to_thread(store.write, offset)
+        while self._poll_valid(generation):
+            poll = asyncio.create_task(self._app.bot.get_updates(
+                offset=offset, timeout=10, allowed_updates=["message"],
+            ))
+            self._get_updates_task = poll
+            try:
+                updates = await poll
+            except asyncio.CancelledError:
+                if not self._poll_valid(generation):
+                    break
+                raise
+            except NetworkError as exc:
+                logger.warning("Telegram polling network error: {}", exc)
+                try:
+                    await asyncio.wait_for(self._stop_event.wait(), timeout=1)
+                except asyncio.TimeoutError:
+                    pass
+                continue
+            finally:
+                if self._get_updates_task is poll:
+                    self._get_updates_task = None
+                if not poll.done():
+                    poll.cancel()
+                    with contextlib.suppress(BaseException):
+                        await poll
+            if generation != self._resume_gen:
+                break  # superseded/suspended: unprocessed updates stay unacknowledged
+            done = await asyncio.to_thread(store.completed)
+            for update in updates:
+                if self._is_promotion_superseded(generation):
+                    break
+                if offset is not None and update.update_id < offset:
+                    continue
+                if update.update_id in done:
+                    offset = update.update_id + 1  # finished before a mid-batch failure
+                    continue
+                # Durable before the cursor may advance past it.
+                await asyncio.to_thread(store.stage, update.update_id, update.to_dict())
+                if self._is_promotion_superseded(generation):
+                    break  # failed promotion bumped the generation while staging
+                await self._process_durably(update, store)
+                offset = update.update_id + 1
+            await self._drain_groups(self._stop_deadline)
+            if updates and offset is not None:
+                await asyncio.to_thread(store.write, offset)
+
+    def _cancel_idle_poll(self) -> None:
+        poll = self._get_updates_task
+        if poll is not None and not poll.done():
+            poll.cancel()
+
+    @staticmethod
+    def _remaining(deadline: float) -> float:
+        remaining = deadline - asyncio.get_running_loop().time()
+        if remaining <= 0:
+            raise TimeoutError("Telegram stop exceeded shared demote deadline")
+        return remaining
+
+    async def _await_bounded(self, awaitable, deadline: float) -> None:
+        task = asyncio.ensure_future(awaitable)
+        try:
+            done, pending = await asyncio.wait({task}, timeout=max(0, deadline - asyncio.get_running_loop().time()))
+        except BaseException:
+            pending = {task} if not task.done() else set()
+            self._track_dangling(pending)
+            raise
         if pending:
-            await asyncio.gather(*pending, return_exceptions=True)
-        if self._app:
-            logger.info("Stopping Telegram bot...")
-            await self._app.updater.stop()
-            await self._app.stop()
-            await self._app.shutdown()
+            self._track_dangling(pending)
+            raise TimeoutError("Telegram stop exceeded shared demote deadline")
+        await task
+
+    def _track_dangling(self, tasks) -> None:
+        for task in tasks:
+            self._dangling_tasks.add(task)
+            task.add_done_callback(self._dangling_finished)
+            task.cancel()
+        if tasks and self._credential_lease is not None:
+            self._teardown_incomplete = True
+
+    def _dangling_finished(self, task) -> None:
+        self._dangling_tasks.discard(task)
+        if not task.cancelled():
+            task.exception()
+
+    def _resume_still_valid(self, generation: int) -> None:
+        """Abort a stale/late resume: superseded, or the gateway left the active role.
+
+        Raises CancelledError (not an error) so the manager's failed-start cleanup,
+        which would stop the adapter and release the held lease, does not run."""
+        if generation != self._resume_gen or os.environ.get("RAVEN_GATEWAY_ROLE", "active") != "active":
+            raise asyncio.CancelledError("Telegram resume aborted: gateway is no longer active")
+
+    async def resume_ingress(self) -> None:
+        if self._credential_lease is None or self._app is None:
+            raise RuntimeError("Telegram has no owned application to resume")
+        self._resume_gen += 1
+        generation = self._resume_gen
+        if self._dangling_tasks:
+            # asyncio.wait never cancels/awaits-through: a cancelled resume returns at once.
+            await asyncio.wait(tuple(self._dangling_tasks))
+        self._stop_deadline = None
+        self._stop_deadline_event = asyncio.Event()
+        if self._polling_task is not None and not self._polling_task.done():
+            await asyncio.shield(self._polling_task)
+        self._resume_still_valid(generation)
+        if self._app_stopped or self._app_shutdown or not getattr(self._app, "running", False):
+            await self._app.initialize()
+            self._app_shutdown = False
+            self._resume_still_valid(generation)
+            await self._app.start()
+        self._resume_still_valid(generation)
+        self._running = True
+        self._stop_event = asyncio.Event()
+        self._polling_task = asyncio.create_task(self._poll_updates(generation))
+        self._app_stopped = False
+        self._teardown_incomplete = False
+
+    async def pause_ingress(self, *, deadline: float | None = None) -> None:
+        """Finish the current batch without closing the bot used for outbound replies."""
+        if deadline is not None:
+            self._stop_deadline = deadline
+            self._stop_deadline_event.set()
+        self._stop_event.set()
+        self._cancel_idle_poll()
+        polling = self._polling_task
+        if polling is not None:
+            # Keep the reference until the poller exits: a cancelled demote must not let
+            # retry cleanup release the lease while the poller still runs.
+            if deadline is None:
+                await asyncio.shield(polling)
+            else:
+                await self._await_bounded(asyncio.shield(polling), deadline)
+            self._polling_task = None
+
+    async def flush_completions(self, grace: float = 5.0, *, deadline: float | None = None) -> None:
+        """Join all owed acknowledgments within one deadline; refuse release on failure."""
+        loop = asyncio.get_running_loop()
+        if deadline is None:
+            deadline = loop.time() + grace
+        while True:
+            tasks = {*self._completions, *self._write_tasks, *self._group_deliveries}
+            if self._polling_task is not None:
+                tasks.add(self._polling_task)
+            failed = [t for t in tasks if t.done() and (
+                t.cancelled() or t.exception() is not None)]
+            waiting = {t for t in tasks if not t.done()}
+            if not waiting:
+                break
+            if loop.time() >= deadline:
+                raise RuntimeError(
+                    "failed to flush Telegram durable acknowledgments before lease release")
+            await asyncio.wait(waiting, timeout=max(0, deadline - loop.time()),
+                               return_when=asyncio.FIRST_COMPLETED)
+        if failed or self._completion_errors:
+            raise RuntimeError(
+                "failed to flush Telegram durable acknowledgments before lease release")
+
+    async def stop(self, *, flush_deadline: float | None = None) -> None:
+        self._running = False
+        loop = asyncio.get_running_loop()
+        deadline = flush_deadline if flush_deadline is not None else loop.time() + 5.0
+        self._stop_deadline = deadline
+        self._stop_deadline_event.set()
+        self._stop_event.set()
+        self._cancel_idle_poll()
+        try:
+            if self._dangling_tasks:
+                await self._await_bounded(asyncio.gather(*tuple(self._dangling_tasks), return_exceptions=True), deadline)
+            if self._polling_task is not None and not (
+                self._polling_task.done()
+                and (self._polling_task.cancelled() or self._polling_task.exception() is not None)
+            ):
+                await self._await_bounded(self.pause_ingress(), deadline)
+            await self._drain_groups(deadline)
+            await self.flush_completions(deadline=deadline)
+            pending = list(self._typing.values())
+            pending += list(self._group_tasks.values())
+            pending += list(self._completions)
+            for task in pending:
+                task.cancel()
+            if pending:
+                await self._await_bounded(asyncio.gather(*pending, return_exceptions=True), deadline)
+            self._typing.clear()
+            self._group_tasks.clear()
+            self._group_buffers.clear()
+            if self._app:
+                logger.info("Stopping Telegram bot...")
+                if self._app.updater.running:
+                    await self._await_bounded(self._app.updater.stop(), deadline)
+                if self._app.running:
+                    await self._await_bounded(self._app.stop(), deadline)
+                    self._app_stopped = True
+                await self._await_bounded(self._app.shutdown(), deadline)
+                self._app_shutdown = True  # keep _app: rollback re-initializes it under the held lease
+            if loop.time() > deadline:
+                raise TimeoutError("Telegram stop exceeded shared demote deadline")
             self._app = None
+            self._app_shutdown = False
+            if self._credential_lease is not None:
+                self._credential_lease.release()
+                self._credential_lease = None
+            self._app_stopped = False
+            self._teardown_incomplete = False
+        except BaseException:
+            if self._credential_lease is not None:
+                self._teardown_incomplete = True
+            raise
 
     # ── outbound ──────────────────────────────────────────────────────
 
@@ -401,13 +808,20 @@ class TelegramChannel(ChannelBase):
         if not update.message or not update.effective_user:
             return
         self._remember_thread(update.message)
-        await self.intake.publish(
-            sender_id=self._sender_id(update.effective_user),
-            chat_id=str(update.message.chat_id),
-            content=update.message.text,
-            metadata=self._metadata(update.message, update.effective_user),
-            session_key=self._topic_session_key(update.message),
-        )
+        try:
+            handle = await self.intake.publish(
+                sender_id=self._sender_id(update.effective_user),
+                chat_id=str(update.message.chat_id),
+                content=update.message.text,
+                metadata=self._metadata(update.message, update.effective_user),
+                session_key=self._topic_session_key(update.message),
+            )
+        except SchedulerDrainingError:
+            self._drain_rejected = True  # stays staged for the promoted owner
+            return
+        if handle is not None and self._offset_store is not None:
+            self._deferred_update = True
+            self._complete_when_done([update.update_id], handle)
 
     # ── inbound ───────────────────────────────────────────────────────
 
@@ -448,18 +862,27 @@ class TelegramChannel(ChannelBase):
 
         group_id = getattr(message, "media_group_id", None)
         if group_id:
-            self._buffer_group(group_id, chat_id, user, content, media_paths, metadata, session_key)
+            self._deferred_update = True  # completes when the album flush publishes
+            self._buffer_group(group_id, chat_id, user, content, media_paths, metadata, session_key,
+                               update.update_id)
             return
 
         self._start_typing(chat_id)
-        await self.intake.publish(
-            sender_id=self._sender_id(user),
-            chat_id=chat_id,
-            content=content,
-            media=media_paths,
-            metadata=metadata,
-            session_key=session_key,
-        )
+        try:
+            handle = await self.intake.publish(
+                sender_id=self._sender_id(user),
+                chat_id=chat_id,
+                content=content,
+                media=media_paths,
+                metadata=metadata,
+                session_key=session_key,
+            )
+        except SchedulerDrainingError:
+            self._drain_rejected = True  # swallow: poll loop stops cleanly, update stays staged
+            return
+        if handle is not None and self._offset_store is not None:
+            self._deferred_update = True
+            self._complete_when_done([update.update_id], handle)
 
     @staticmethod
     def _pick_media(message):
@@ -488,11 +911,14 @@ class TelegramChannel(ChannelBase):
             logger.error("Failed to download media: {}", e)
             return None
 
-    def _buffer_group(self, group_id, chat_id, user, content, media, metadata, session_key) -> None:
+    def _buffer_group(self, group_id, chat_id, user, content, media, metadata, session_key,
+                      update_id=None) -> None:
         """Telegram splits an album into one update per item; collect them
         for a short window and forward as a single turn."""
         key = f"{chat_id}:{group_id}"
         buf = self._group_buffers.get(key)
+        if buf is not None and update_id is not None and update_id in buf["updates"]:
+            return  # replayed item already buffered
         if buf is None:
             buf = self._group_buffers[key] = {
                 "sender_id": self._sender_id(user),
@@ -501,34 +927,53 @@ class TelegramChannel(ChannelBase):
                 "media": [],
                 "metadata": metadata,
                 "session_key": session_key,
+                "updates": [],
             }
             self._start_typing(chat_id)
+        if update_id is not None:
+            buf["updates"].append(update_id)
         if content and content != "[empty message]":
             buf["contents"].append(content)
         buf["media"].extend(media)
         if key not in self._group_tasks:
-            self._group_tasks[key] = asyncio.create_task(self._flush_group(key))
+            task = asyncio.create_task(self._flush_group(key))
+            self._group_tasks[key] = task
+            self._group_deliveries.add(task)
 
     async def _flush_group(self, key: str) -> None:
         await asyncio.sleep(_ALBUM_WINDOW_S)
-        # Drop the task handle BEFORE draining the buffer: a straggler arriving
-        # while publish() awaits must be able to schedule a fresh flush. With
-        # the old order (buffer popped first, task popped in finally) the
-        # straggler rebuilt the buffer, saw the stale task key, scheduled
-        # nothing — and since an album's group_id never repeats, that buffer
-        # leaked and its items were silently lost.
-        self._group_tasks.pop(key, None)
         buf = self._group_buffers.pop(key, None)
         if not buf:
+            self._group_tasks.pop(key, None)
             return
-        await self.intake.publish(
-            sender_id=buf["sender_id"],
-            chat_id=buf["chat_id"],
-            content="\n".join(buf["contents"]) or "[empty message]",
-            media=list(dict.fromkeys(buf["media"])),
-            metadata=buf["metadata"],
-            session_key=buf["session_key"],
-        )
+        try:
+            try:
+                handle = await self.intake.publish(
+                    sender_id=buf["sender_id"],
+                    chat_id=buf["chat_id"],
+                    content="\n".join(buf["contents"]) or "[empty message]",
+                    media=list(dict.fromkeys(buf["media"])),
+                    metadata=buf["metadata"],
+                    session_key=buf["session_key"],
+                )
+            except SchedulerDrainingError:
+                # Album stays staged for the promoted owner; stop polling cleanly.
+                logger.info("Telegram album flush rejected: scheduler draining; updates left staged")
+                self._stop_event.set()
+                return
+            if self._offset_store is None:
+                return
+            if handle is None:
+                await asyncio.shield(self._schedule_write(buf["updates"]))
+            else:
+                self._complete_when_done(buf["updates"], handle)
+        finally:
+            self._group_tasks.pop(key, None)
+            # Stragglers buffered during publish need their own tracked delivery.
+            if key in self._group_buffers:
+                task = asyncio.create_task(self._flush_group(key))
+                self._group_tasks[key] = task
+                self._group_deliveries.add(task)
 
     # ── group addressing / metadata ───────────────────────────────────
 

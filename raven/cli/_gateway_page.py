@@ -18,6 +18,7 @@ declares nothing falls back to the channel name.
 from __future__ import annotations
 
 import asyncio
+import os
 from dataclasses import dataclass
 from typing import Any, Awaitable, Callable
 
@@ -40,6 +41,7 @@ class PageMount:
     # spine.
     submit: Callable[[Any], Any] | None = None
     scheduler: Any = None
+    gateway: Any = None
 
 
 # The credentials the last mount in this process held. A generation swap tears
@@ -77,6 +79,8 @@ async def _standalone_serve_owner() -> tuple[int, int] | None:
 
     from raven.cli.serve_commands import _pid_alive, _state_path
 
+    if os.environ.get("RAVEN_MANAGED_BY") == "raven-ctl":
+        return None
     try:
         data = json.loads(_state_path().read_text(encoding="utf-8"))
         pid, port = int(data["pid"]), int(data["port"])
@@ -102,7 +106,9 @@ async def _standalone_serve_owner() -> tuple[int, int] | None:
         return None
 
 
-async def mount_page(agent_loop: Any, preferred_port: int, *, linked_chat: Any = None) -> PageMount | None:
+async def mount_page(
+    agent_loop: Any, preferred_port: int, *, linked_chat: Any = None, pinned: bool = False
+) -> PageMount | None:
     """Serve the page on ``agent_loop``, on the `raven serve` port policy.
 
     Returns ``None`` when a live standalone `raven serve` already owns
@@ -157,13 +163,17 @@ async def mount_page(agent_loop: Any, preferred_port: int, *, linked_chat: Any =
     # come back on the port that tab is pointed at, and this mount is now what
     # `raven web` supervises -- reading the flag in only one of the two places
     # is how a restart would strand the page it was restarting for.
-    bound_port = await pick_port(preferred_port, strict=port_strict())
+    bound_port = await pick_port(preferred_port, strict=pinned or port_strict())
     ws_gateway.port = bound_port
 
     stack = await build_rpc_stack(
         ws_gateway.broadcast, agent_loop=agent_loop, credential_cards=True, linked_chat=linked_chat
     )
     ws_gateway.dispatcher = stack.dispatcher
+    ws_gateway.release_verified = os.environ.get(
+        "RAVEN_RELEASE_VERIFIED", "0" if os.environ.get("RAVEN_MANAGED_BY") == "raven-ctl" else "1",
+    ) == "1"
+    ws_gateway.subsystems_ready = stack.build_error is None
 
     dist = resolve_ui_dist()
     app = build_app(
@@ -226,6 +236,7 @@ async def mount_page(agent_loop: Any, preferred_port: int, *, linked_chat: Any =
         direct_targets=stack.direct_targets,
         submit=stack.turn_scheduler.submit if stack.turn_scheduler is not None else None,
         scheduler=stack.turn_scheduler,
+        gateway=ws_gateway,
     )
 
 

@@ -171,8 +171,10 @@ class LinkedChat:
         else:
             # Never merge across surfaces: an injected DM would inherit the UI reply address.
             try:
-                scheduler.submit(replace(req, conversation=cid, busy=BusyPolicy.APPEND))
-            except (RuntimeError, SchedulerDrainingError):
+                return scheduler.submit(replace(req, conversation=cid, busy=BusyPolicy.APPEND))
+            except SchedulerDrainingError:
+                raise  # caller keeps the update staged for the promoted owner
+            except RuntimeError:
                 await reply("Linked project is not accepting messages; please retry after maintenance.")
         return True
 

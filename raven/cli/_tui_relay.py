@@ -54,6 +54,207 @@ class AttachPlan:
     port: int
     token: str
     workdir: Path
+    host: str = "127.0.0.1"
+
+
+class _RestartingWebSocket:
+    """Keep the local transport alive across a bounded 1012 reconnect.
+
+    Only hello and live subscriptions are replayed. Mutating requests are never
+    replayed: an interrupted response does not prove the operation was unapplied.
+    """
+
+    def __init__(self, session, ws, plan: AttachPlan, *, budget: float = 10.0) -> None:
+        self._session, self._ws, self._plan = session, ws, plan
+        self._budget = budget
+        self._reconnect_deadline: float | None = None  # loop time; survives cancel of a pending reconnect
+        self._aborted = False  # reconnect budget spent: final cleanup must not get a fresh one
+        self._connection_lock = asyncio.Lock()
+        self._hello: dict | None = None
+        self._hello_completed = False
+        self._pending: dict[Any, dict] = {}
+        self._subscriptions: dict[str, dict] = {}
+        self._wire_ids: dict[str, str] = {}
+        self._buffer: list = []
+        self._closed = False
+        self._serial = 0
+
+    def _message(self, frame: dict):
+        from aiohttp import WSMessage, WSMsgType
+
+        return WSMessage(WSMsgType.TEXT, json.dumps(frame), "")
+
+    def _inbound(self, msg):
+        from aiohttp import WSMsgType
+
+        if msg.type != WSMsgType.TEXT:
+            return msg
+        try:
+            frame = json.loads(msg.data)
+        except ValueError:
+            return msg
+        if not isinstance(frame, dict):
+            return msg
+        request = self._pending.pop(frame.get("id"), None)
+        if request is not None:
+            result = frame.get("result")
+            if request.get("method") == "system.hello" and isinstance(result, dict):
+                self._hello_completed = True
+            if isinstance(result, dict) and isinstance(result.get("subscription_id"), str):
+                sub_id = result["subscription_id"]
+                self._subscriptions[sub_id] = request
+                self._wire_ids[sub_id] = sub_id
+        params = frame.get("params")
+        if isinstance(params, dict) and isinstance(params.get("subscription_id"), str):
+            reverse = {wire: logical for logical, wire in self._wire_ids.items()}
+            params["subscription_id"] = reverse.get(params["subscription_id"], params["subscription_id"])
+            return self._message(frame)
+        return msg
+
+    async def send_str(self, text: str) -> None:
+        frame = None
+        try:
+            frame = json.loads(text)
+        except ValueError:
+            pass
+        if isinstance(frame, dict):
+            if frame.get("method") == "system.hello":
+                self._hello = frame
+            params = frame.get("params")
+            if isinstance(params, dict) and frame.get("method", "").endswith(".unsubscribe"):
+                logical = params.get("subscription_id")
+                params["subscription_id"] = self._wire_ids.get(logical, logical)
+                self._subscriptions.pop(logical, None)
+                text = json.dumps(frame)
+        old = self._ws
+        try:
+            async with self._connection_lock:
+                await self._ws.send_str(text)
+        except (ConnectionError, RuntimeError):
+            if old.close_code != 1012:
+                raise
+            await self._restart(old)
+            async with self._connection_lock:
+                await self._ws.send_str(text)
+        if isinstance(frame, dict) and frame.get("id") is not None:
+            self._pending[frame["id"]] = frame
+
+    async def _exchange(self, frame: dict) -> dict:
+        from aiohttp import ClientConnectionError, WSMsgType
+
+        self._serial += 1
+        request_id = f"__raven_restart_{self._serial}"
+        await self._ws.send_json({**frame, "id": request_id})
+        while True:
+            msg = await self._ws.receive()
+            if msg.type != WSMsgType.TEXT:
+                raise ClientConnectionError("Gateway closed during reconnect handshake")
+            response = json.loads(msg.data)
+            if isinstance(response, dict) and response.get("id") == request_id:
+                if "error" in response:
+                    raise PermissionError("Gateway refused the reconnect handshake")
+                return response
+            self._buffer.append(msg)
+
+    @staticmethod
+    def _abort(ws) -> None:
+        """Drop the transport without a close handshake (a stalled peer cannot answer one)."""
+        response = getattr(ws, "_response", None)
+        connection = getattr(response, "connection", None)
+        transport = getattr(connection, "transport", None)
+        if transport is not None and hasattr(transport, "abort"):
+            transport.abort()
+        elif response is not None:
+            response.close()
+
+    async def _close_bounded(self, ws, deadline: float) -> None:
+        remaining = deadline - asyncio.get_running_loop().time()
+        if remaining > 0:
+            try:
+                await asyncio.wait_for(asyncio.shield(ws.close()), remaining)
+                return
+            except (asyncio.TimeoutError, Exception):
+                pass
+        self._abort(ws)
+
+    async def _restart(self, old) -> None:
+        import aiohttp
+
+        from raven.cli.serve_commands import _read_serve_record, _serve_host
+
+        async with self._connection_lock:
+            if self._ws is not old:
+                return
+            deadline = self._reconnect_deadline = asyncio.get_running_loop().time() + self._budget
+            try:
+                async with asyncio.timeout(self._budget):
+                    delay = 0.15
+                    while not self._closed:
+                        await asyncio.sleep(delay)
+                        record = await asyncio.to_thread(_read_serve_record)
+                        port, token = record[:2] if record is not None else (self._plan.port, self._plan.token)
+                        host = await asyncio.to_thread(_serve_host, port, token) if record is not None else self._plan.host
+                        candidate = None
+                        try:
+                            candidate = await self._session.ws_connect(
+                                f"http://127.0.0.1:{port}/rpc",
+                                headers={"X-Raven-Token": token, "Host": f"{host}:{port}"}, heartbeat=30,
+                            )
+                            self._ws = candidate
+                            if self._hello is not None:
+                                response = await self._exchange(self._hello)
+                                if not self._hello_completed:
+                                    self._buffer.append(self._message({**response, "id": self._hello["id"]}))
+                                self._pending.pop(self._hello.get("id"), None)
+                            for logical, frame in self._subscriptions.items():
+                                response = await self._exchange(frame)
+                                self._wire_ids[logical] = response["result"]["subscription_id"]
+                            for request_id in self._pending:
+                                self._buffer.append(self._message({
+                                    "jsonrpc": "2.0", "id": request_id,
+                                    "error": {"code": -32000, "message": "Gateway restarted; request outcome is unknown"},
+                                }))
+                            self._pending.clear()
+                            self._reconnect_deadline = None
+                            return
+                        except aiohttp.WSServerHandshakeError as exc:
+                            if 400 <= exc.status < 500:
+                                raise PermissionError("Gateway refused reconnect authentication") from exc
+                        except (aiohttp.ClientConnectionError, OSError):
+                            pass
+                        finally:
+                            if candidate is not None and self._ws is old:
+                                await self._close_bounded(candidate, deadline)
+                        if candidate is not None:
+                            await self._close_bounded(candidate, deadline)
+                        self._ws = old
+                        delay = min(delay * 2, 1.5)
+            except TimeoutError as exc:
+                self._aborted = True
+                self._abort(self._ws)  # budget is spent: no time left for a close handshake
+                raise ConnectionError("Gateway service restart exceeded the reconnect budget") from exc
+            raise ConnectionError("TUI relay closed during service restart")
+
+    async def __aiter__(self):
+        while not self._closed:
+            while self._buffer:
+                yield self._inbound(self._buffer.pop(0))
+            old = self._ws
+            async for msg in old:
+                yield self._inbound(msg)
+            if self._closed or old.close_code != 1012:
+                return
+            await self._restart(old)
+
+    async def close(self) -> None:
+        self._closed = True
+        if self._aborted:
+            self._abort(self._ws)
+            return
+        now = asyncio.get_running_loop().time()
+        # A reconnect cut short (child exit cancelled the pump) keeps its original deadline.
+        deadline = self._reconnect_deadline if self._reconnect_deadline is not None else now + self._budget
+        await self._close_bounded(self._ws, deadline)
 
 
 @dataclass
@@ -101,12 +302,13 @@ def plan_attach(workspace: str | None = None) -> AttachPlan | None:
         if not config.tui.attach_gateway:
             return None
 
-        from raven.cli.serve_commands import _gateway_hosted_page
+        from raven.cli.serve_commands import _gateway_hosted_page, _serve_host
 
         hosted = _gateway_hosted_page()
         if hosted is None:
             return None
         port, token = hosted
+        host = _serve_host(port, token)
 
         from raven.agent.workdir import validate_override
 
@@ -116,21 +318,21 @@ def plan_attach(workspace: str | None = None) -> AttachPlan | None:
             logger.info("tui: not attaching to the gateway ({}); running embedded", exc)
             return None
 
-        if not asyncio.run(_healthy(port)):
+        if not asyncio.run(_healthy(port) if host == "127.0.0.1" else _healthy(port, host=host)):
             return None
-        return AttachPlan(port=port, token=token, workdir=workdir)
+        return AttachPlan(port=port, token=token, workdir=workdir, host=host)
     except Exception:
         logger.exception("tui: gateway discovery failed; running embedded")
         return None
 
 
-async def _healthy(port: int) -> bool:
+async def _healthy(port: int, *, host: str = "127.0.0.1") -> bool:
     import aiohttp
 
     timeout = aiohttp.ClientTimeout(total=_HEALTH_TIMEOUT_S)
     try:
         async with aiohttp.ClientSession(timeout=timeout) as session:
-            async with session.get(f"http://127.0.0.1:{port}/health") as resp:
+            async with session.get(f"http://127.0.0.1:{port}/health", headers={"Host": f"{host}:{port}"}) as resp:
                 return resp.status == 200 and (await resp.json()).get("service") == "raven-serve"
     except (aiohttp.ClientError, asyncio.TimeoutError, ValueError):
         return False
@@ -436,7 +638,7 @@ def run_subprocess_attached(
             ws = await asyncio.wait_for(
                 session.ws_connect(
                     f"http://127.0.0.1:{plan.port}/rpc",
-                    headers={"X-Raven-Token": plan.token},
+                    headers={"X-Raven-Token": plan.token, "Host": f"{plan.host}:{plan.port}"},
                     heartbeat=30,
                 ),
                 timeout=_WS_CONNECT_TIMEOUT_S,
@@ -453,6 +655,7 @@ def run_subprocess_attached(
             return ok, False
 
         try:
+            ws = _RestartingWebSocket(session, ws, plan)
             return await _relay_until_done(conn, auth_token, ws, plan.workdir, _RPC_HANDSHAKE_TIMEOUT_S, proc_done)
         finally:
             try:

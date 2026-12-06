@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import sys
 from collections.abc import Awaitable, Callable, Iterable
 from importlib.metadata import PackageNotFoundError, distribution
@@ -18,6 +19,7 @@ from loguru import logger
 
 from raven.channels.contract import Channel, ChannelSpec
 from raven.config.schema import Config
+from raven.gateway.leases import CredentialLease
 from raven.providers.transcription import transcription_api_key
 
 
@@ -124,6 +126,8 @@ class ChannelManager:
         # Hot-started channels' run tasks, held so nothing collects them: the
         # loop keeps only a weak reference to a task nobody awaits.
         self._tasks: dict[str, asyncio.Task[None]] = {}
+        self._credential_leases: dict[str, CredentialLease] = {}
+        self._ingress_paused = False
         # One lock per channel name. Starting and stopping both rebuild the
         # entry under that name and both await inside it, and the page fires
         # either without waiting for the last one, so unserialised they
@@ -222,13 +226,29 @@ class ChannelManager:
         flag is cleared whatever ``stop()`` did with it.
         """
         try:
+            if self._ingress_paused or os.environ.get("RAVEN_GATEWAY_ROLE", "active") != "active":
+                raise RuntimeError("Only an active gateway may start channel ingress")
+            if name in {"discord", "slack"} and name not in self._credential_leases:
+                config = channel.config
+                token = getattr(config, "token", None) or getattr(config, "bot_token", None)
+                if token:
+                    lease = CredentialLease(name, token)
+                    lease.acquire()
+                    self._credential_leases[name] = lease
             await channel.start()
         except Exception as e:
             logger.error("Failed to start channel {}: {}", name, e)
             try:
                 await channel.stop()
+                self._release_credential(name)
             except Exception as stop_error:
                 logger.warning("Error stopping {} after a failed start: {}", name, stop_error)
+            if (
+                self.channels.get(name) is channel
+                and getattr(channel, "_credential_lease", None) is None
+                and name not in self._credential_leases
+            ):
+                del self.channels[name]
             mark_stopped = getattr(channel, "mark_stopped", None)
             if mark_stopped is not None:
                 mark_stopped()
@@ -236,6 +256,8 @@ class ChannelManager:
     async def start_all(self) -> None:
         """Start all channels (they run forever). Outbound delivery is the
         spine outlets', not this manager's."""
+        if self._ingress_paused or os.environ.get("RAVEN_GATEWAY_ROLE", "active") != "active":
+            return
         if not self.channels:
             logger.warning("No channels enabled")
             return
@@ -260,9 +282,106 @@ class ChannelManager:
         for name, channel in self.channels.items():
             try:
                 await channel.stop()
+                self._release_credential(name)
                 logger.info("Stopped {} channel", name)
             except Exception as e:
                 logger.error("Error stopping {}: {}", name, e)
+
+    def _release_credential(self, name: str) -> None:
+        lease = self._credential_leases.pop(name, None)
+        if lease is not None:
+            lease.release()
+
+    @property
+    def ingress_ready(self) -> bool:
+        if os.environ.get("RAVEN_GATEWAY_ROLE") == "standby":
+            return True
+        return not self._ingress_paused and all(
+            getattr(channel, "is_running", False)
+            and (name != "telegram" or (
+                channel._polling_task is not None and not channel._polling_task.done()
+            ))
+            for name, channel in self.channels.items()
+        )
+
+    async def pause_ingress(self, *, deadline: float | None = None) -> None:
+        """Stop receiving without retiring adapters or their outbound outlets."""
+        self._ingress_paused = True
+        for name, channel in self.channels.items():
+            async with self._lock(name):
+                pause = getattr(channel, "pause_ingress", None)
+                if pause is None:
+                    await channel.stop()
+                elif deadline is None:
+                    await pause()
+                else:
+                    await pause(deadline=deadline)
+                task = self._tasks.get(name)
+                if task is not None and not task.done():
+                    task.cancel()
+                    try:
+                        await task
+                    except asyncio.CancelledError:
+                        pass
+
+    async def release_ingress(self) -> None:
+        """Release credentials only after ingress stopped and work drained."""
+        deadline = asyncio.get_running_loop().time() + 5.0
+        for name, channel in self.channels.items():
+            flush = getattr(channel, "flush_completions", None)
+            if flush is not None:
+                await flush(deadline=deadline)
+            if getattr(channel, "pause_ingress", None) is not None:
+                if flush is not None:
+                    await channel.stop(flush_deadline=deadline)
+                else:
+                    await channel.stop()
+            self._release_credential(name)
+
+    async def resume_ingress(self) -> None:
+        self._ingress_paused = False
+        expected = dict(self.channels)
+        starts = []
+        for name, channel in expected.items():
+            task = asyncio.create_task(self._start_channel(name, channel))
+            self._tasks[name] = task
+            starts.append(task)
+            task.add_done_callback(lambda t, n=name: self._forget_task(n, t))
+        deadline = asyncio.get_running_loop().time() + 30
+        try:
+            while True:
+                if (any(self.channels.get(name) is not channel for name, channel in expected.items())
+                        or any(task.done() for task in starts)):
+                    raise RuntimeError("Channel ingress did not become ready during promotion")
+                if self.ingress_ready:
+                    return
+                if asyncio.get_running_loop().time() >= deadline:
+                    raise RuntimeError("Channel ingress did not become ready during promotion")
+                await asyncio.sleep(0.05)
+        except BaseException:
+            # A failed attempt must not leave recoveries running: reap them, and fence
+            # adapters so a late-finishing resume can never start polling.
+            self._ingress_paused = True
+            for channel in expected.values():
+                if hasattr(channel, "_resume_gen"):
+                    channel._resume_gen += 1
+            pending = [task for task in starts if not task.done()]
+            for task in pending:
+                task.cancel()
+            if pending:
+                await asyncio.wait(pending, timeout=0.25)
+            # Pollers already started must not keep polling under a failed promotion;
+            # suspend (bounded) without releasing held leases.
+            suspends = [asyncio.ensure_future(channel.pause_ingress())
+                        for channel in expected.values() if hasattr(channel, "_resume_gen")]
+            if suspends:
+                _, stuck = await asyncio.wait(suspends, timeout=0.25)
+                for task in stuck:
+                    task.cancel()
+                for task in suspends:
+                    if task.done() and not task.cancelled():
+                        task.exception()
+            raise
 
     async def start_one(self, name: str) -> str:
         """Build and start one channel that config now enables, without a restart.
@@ -296,12 +415,16 @@ class ChannelManager:
         # different thing and keeps its "already": the launch path is a task per
         # channel that only returns when the adapter stops, so a page write
         # arriving mid-launch must not tear down what is coming up.
+        if self._ingress_paused or os.environ.get("RAVEN_GATEWAY_ROLE", "active") != "active":
+            raise RuntimeError("Only an active gateway may start channel ingress")
         existing = self.channels.get(name)
         if existing is not None:
             task = self._tasks.get(name)
             if (task is not None and not task.done()) or getattr(existing, "is_running", False):
                 return "already"
-            await self._stop_one(name)
+            stopped = await self._stop_one(name)
+            if stopped == "stop_failed":
+                return "stop_failed"
         from raven.channels.registry import discover_specs
         from raven.config.admission import PluginConfigError
         from raven.config.loader import load_config
@@ -349,7 +472,7 @@ class ChannelManager:
 
     async def _stop_one(self, name: str) -> str:
         """``stop_one`` without the lock (see :meth:`_start_one`)."""
-        channel = self.channels.pop(name, None)
+        channel = self.channels.get(name)
         if channel is None:
             return "absent"
         # Taken with the adapter it belongs to, not after the await: the task
@@ -358,9 +481,13 @@ class ChannelManager:
         task = self._tasks.get(name)
         try:
             await channel.stop()
+            self._release_credential(name)
             logger.info("Stopped {} channel", name)
         except Exception as e:
             logger.error("Error stopping {}: {}", name, e)
+            return "stop_failed"
+        if self.channels.get(name) is channel:
+            del self.channels[name]
         if task is not None:
             self._forget_task(name, task)
             if not task.done():
@@ -382,7 +509,9 @@ class ChannelManager:
         start.
         """
         async with self._lock(name):
-            await self._stop_one(name)
+            stopped = await self._stop_one(name)
+            if stopped == "stop_failed":
+                return "stop_failed"
             return await self._start_one(name)
 
     def get_channel(self, name: str) -> Channel | None:

@@ -1,0 +1,36 @@
+[package]
+name = "raven-ctl"
+version = "0.1.0"
+edition = "2021"
+description = "Raven control-plane daemon and CLI: immutable releases, Blue/Green cutover, slot supervision."
+
+[lib]
+name = "raven_ctl"
+path = "src/lib.rs"
+
+[[bin]]
+name = "raven-ctl"
+path = "src/main.rs"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+hex = "0.4"
+getrandom = "0.4"
+tungstenite = { version = "0.29", default-features = false, features = ["handshake"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_JobObjects", "Win32_System_Power", "Win32_System_Threading"] }
+
+[target.'cfg(unix)'.dependencies]
+errno = "0.3"
+libc = "0.2"
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+lto = true
+strip = true
+opt-level = "s"

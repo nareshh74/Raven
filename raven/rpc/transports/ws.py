@@ -110,7 +110,18 @@ def _loopback_origin(origin: str) -> bool:
         hostname = urlsplit(origin).hostname
     except ValueError:
         return False
-    return hostname is not None and (hostname == "localhost" or is_loopback_ip(hostname))
+    return hostname is not None and (
+        hostname == "localhost"
+        or (
+            hostname.endswith(".localhost")
+            and len(hostname) > len(".localhost")
+            and all(
+                label and all(c.isalnum() or c in "-_" for c in label)
+                for label in hostname[: -len(".localhost")].split(".")
+            )
+        )
+        or is_loopback_ip(hostname)
+    )
 
 
 _COOKIE_MAX_AGE_S = 30 * 24 * 60 * 60
@@ -154,6 +165,10 @@ class WsGateway:
         # own -- the token it is compared against stays in serve.json (0600) --
         # and nothing is minted from it.
         self.boot_id = secrets.token_hex(16)
+        self.release_verified = False
+        self.subsystems_ready = False
+        self.lifecycle: Any = None
+        self.readiness: Any = None
         self._nonces: dict[str, float] = {}
         self._sockets: set[web.WebSocketResponse] = set()
         self.dispatcher: Any = None
@@ -270,6 +285,8 @@ class WsGateway:
     # ---- handlers ------------------------------------------------------------
 
     async def handle_health(self, request: web.Request) -> web.Response:
+        import os
+
         from raven.rpc.methods.system import SCHEMA_VERSION, SERVER_VERSION
         from raven.trajectory import policy as trajectory_policy
 
@@ -278,12 +295,28 @@ class WsGateway:
                 "ok": True,
                 "service": "raven-serve",
                 "boot_id": self.boot_id,
+                "pid": os.getpid(),
+                "role": self._role(),
+                "epoch": self.lifecycle.epoch if self.lifecycle is not None else 0,
                 "server_version": SERVER_VERSION,
                 "schema_version": SCHEMA_VERSION,
                 # Whether this process serves the trajectory view; on unless
                 # the trajectory policy's source was replaced with one that is off.
                 "trajectory_view": trajectory_policy.current().enabled(),
             }
+        )
+
+    def _role(self) -> str:
+        import os
+
+        return self.lifecycle.role if self.lifecycle is not None else os.environ.get("RAVEN_GATEWAY_ROLE", "active")
+
+    async def handle_readyz(self, request: web.Request) -> web.Response:
+        initialized = self.subsystems_ready and (self.readiness() if self.readiness is not None else True)
+        ready = self.release_verified and initialized and self._role() in {"active", "standby"}
+        return web.json_response(
+            {"ready": bool(ready), "boot_id": self.boot_id, "role": self._role()},
+            status=200 if ready else 503,
         )
 
     async def handle_auth_page(self, request: web.Request) -> web.Response:
@@ -853,6 +886,7 @@ def build_app(
     gateway.agent_loop_factory = agent_loop_factory
     app = web.Application()
     app.router.add_get("/health", gateway.handle_health)
+    app.router.add_get("/readyz", gateway.handle_readyz)
     app.router.add_get("/auth", gateway.handle_auth_page)
     app.router.add_post("/auth/exchange", gateway.handle_auth_exchange)
     app.router.add_post("/auth/nonce", gateway.handle_mint_nonce)
