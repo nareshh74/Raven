@@ -110,6 +110,56 @@ def _conversation() -> str:
     return current_turn().conversation_id
 
 
+def _preflight_skill_engine(value: Any) -> None:
+    if value not in ("shadow", "v2"):
+        return
+    from pathlib import Path
+    from raven.config.raven import SkillForgeConfig
+    from raven.core.plugin_stack import assemble_plugin_registry, plugin_discovery_sources
+    from raven.plugins.context import ServiceLocator
+    from raven.plugins.registry import PluginError
+
+    disabled: frozenset[str] = frozenset()
+    extra_dirs: tuple[Path, ...] = ()
+    sf_cfg = SkillForgeConfig(engine=value)
+    workspace = Path.cwd()
+    try:
+        raw = surface.read_raw()
+        _, raw_disabled = surface.lookup(raw, "plugins.disabled")
+        if isinstance(raw_disabled, list):
+            disabled = frozenset(str(x) for x in raw_disabled if isinstance(x, str))
+        _, raw_dirs = surface.lookup(raw, "plugins.dirs")
+        if isinstance(raw_dirs, list):
+            extra_dirs = tuple(Path(d).expanduser() for d in raw_dirs if isinstance(d, str) and d.strip())
+        _, raw_sf = surface.lookup(raw, "skillForge")
+        if isinstance(raw_sf, dict):
+            sf_cfg = SkillForgeConfig.model_validate({**raw_sf, "engine": value})
+    except (OSError, ValueError):
+        pass
+    sources = dict(plugin_discovery_sources())
+    if extra_dirs:
+        existing_extra = tuple(sources.pop("extra_dirs", ()) or ())
+        sources["extra_dirs"] = (*existing_extra, *extra_dirs)
+    try:
+        registry = assemble_plugin_registry(
+            **sources,
+            disabled=disabled,
+            skill_engine=value,
+        )
+        registry.build_skill_engine(
+            value,
+            config=sf_cfg.model_dump(),
+            services=ServiceLocator(workspace=workspace, user_id="default", agent_id="default"),
+        )
+    except PluginError as exc:
+        raise ValueError(
+            f"cannot set skillForge.engine to {value!r}: {exc}. "
+            "Install raven-skill-kernel into Raven's Python environment "
+            "(e.g. `uv pip install -e plugins-dist/raven-skill-kernel`) "
+            'or keep skillForge.engine = "legacy"; nothing was changed.'
+        ) from exc
+
+
 def _check_subagent_value(path: str, value: Any) -> None:
     """Refuse a value ``subagents.<name>.<field>`` cannot take, before anything is written."""
     field_name = path.rsplit(".", 1)[-1]
@@ -970,6 +1020,8 @@ class RavenConfigTool(Tool):
         if setting.effect is Effect.INERT:
             return f"{path} is not read by anything ({setting.note or EFFECT_TEXT[Effect.INERT]}); nothing was changed."
         value = surface.check_value(setting, value)
+        if path == "skillForge.engine":
+            await asyncio.to_thread(_preflight_skill_engine, value)
         if bound and setting.writer == "raw":
             instance = surface.instance_of(setting, path)
             present, _ = surface.lookup(await asyncio.to_thread(surface.read_raw), instance)
@@ -1013,6 +1065,8 @@ class RavenConfigTool(Tool):
                     "nothing was changed"
                 )
             value = raw if setting.secret else surface.check_value(setting, _parse_value(raw))
+            if path == "skillForge.engine":
+                await asyncio.to_thread(_preflight_skill_engine, value)
             plan.append((path, setting, bound, value))
         for name, fields in channels.items():
             self._channel_plan(name, fields)

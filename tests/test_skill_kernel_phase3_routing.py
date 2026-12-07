@@ -515,8 +515,10 @@ async def test_frozen_startup_budget_occupancy_and_non_full_class1_tracking():
         budget=SimpleNamespace(context_window=500, reserved_output=450),
         session_messages=[{"role": "user", "content": "x" * 200}],
     )
-    with pytest.raises(ValueError, match="exceed model context safety margin"):
-        await tight_builder.build(tight_ctx)
+    degraded_seg = await tight_builder.build(tight_ctx)
+    assert degraded_seg.meta.get("skill_startup_degraded") is True
+    assert degraded_seg.meta["active_full_skill_ids"] == []
+    assert degraded_seg.text == ""
 
 
 @pytest.mark.asyncio
@@ -669,8 +671,10 @@ async def test_frozen_startup_catalog_ignores_uncompacted_session_history_and_re
         ),
         session_messages=[],
     )
-    with pytest.raises(ValueError, match="exceed model context safety margin"):
-        await builder.build(tight_ctx)
+    degraded = await builder.build(tight_ctx)
+    assert degraded.meta.get("skill_startup_degraded") is True
+    assert degraded.meta["active_full_skill_ids"] == []
+    assert degraded.text == ""
 
 
 @pytest.mark.asyncio
@@ -790,3 +794,67 @@ async def test_semantic_outer_backstop_emits_structured_fields(monkeypatch):
 async def test_semantic_default_timeout_when_unset():
     base, out, fallbacks = await _run_semantic(_real_binding(None, 0.0))
     assert out is not base and not fallbacks
+
+
+def test_startup_catalog_ignores_existing_message_tokens():
+    skill = _skill("always_rule", always=True, content="Always-on rule body. " * 200)
+    engine = _engine()
+    snapshot = engine.build_startup_catalog(
+        _ctx([skill], context_window_tokens=100_000, reserved_output_tokens=4_000, existing_message_tokens=95_000)
+    )
+    assert snapshot.full_ids == ("local/always_rule",)
+    assert "Always-on rule body." in snapshot.text
+
+
+def test_plan_turn_fast_skips_anchor_for_system_full_and_keeps_tracker_read():
+    engine = _engine()
+    tracker = SkillReadTracker()
+    skill = _skill("always_rule", always=True, triggers=("release project",))
+    startup = engine.build_startup_catalog(_ctx([skill], tracker=tracker))
+    assert tracker.has_read("always_rule", session_key="test")
+    ctx = _ctx(
+        [skill],
+        system_full_ids=frozenset(startup.full_ids),
+        records=tracker.most_recent_records(session_key="test"),
+        resident_keys=tracker.resident_keys(session_key="test"),
+        resident_names=tracker.read_skills(session_key="test"),
+        current_message="Please release project now.",
+    )
+    plan = engine.plan_turn_fast(engine.resolve_input(ctx.current_message, "tui", ctx), ctx)
+    assert not any(d.mode == "anchor_reminder" for d in plan.deltas)
+    assert tracker.has_read("always_rule", session_key="test")
+
+
+def test_plan_turn_fast_filters_weak_and_caps_tail_anchor_reminders():
+    engine = _engine()
+    noisy = _skill("noisy", triggers=(), description="release notes")
+    strong_skills = [
+        _skill(f"tail{i}", triggers=("deploy cluster",), priority=i)
+        for i in range(5)
+    ]
+    all_skills = [noisy, *strong_skills]
+    tracker = SkillReadTracker()
+    for s in all_skills:
+        tracker.mark_read(s.name, canonical_id=s.id, content_digest=s.content_digest)
+
+    weak_ctx = _ctx(
+        all_skills,
+        records=tracker.most_recent_records(),
+        resident_keys=tracker.resident_keys(),
+        resident_names=tracker.read_skills(),
+        current_message="Check release",
+    )
+    weak_plan = engine.plan_turn_fast(engine.resolve_input(weak_ctx.current_message, "tui", weak_ctx), weak_ctx)
+    assert not any(d.skill_id == "local/noisy" and d.mode == "anchor_reminder" for d in weak_plan.deltas)
+
+    strong_ctx = _ctx(
+        all_skills,
+        records=tracker.most_recent_records(),
+        resident_keys=tracker.resident_keys(),
+        resident_names=tracker.read_skills(),
+        current_message="Please deploy cluster now.",
+    )
+    strong_plan = engine.plan_turn_fast(engine.resolve_input(strong_ctx.current_message, "tui", strong_ctx), strong_ctx)
+    anchors = [d for d in strong_plan.deltas if d.mode == "anchor_reminder"]
+    assert len(anchors) == 3
+    assert [d.skill_id for d in anchors] == ["local/tail4", "local/tail3", "local/tail2"]

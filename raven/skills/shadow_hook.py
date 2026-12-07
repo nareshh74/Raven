@@ -163,6 +163,33 @@ def _observe_sync(
         path_advisory_ids=_advisory_ids(ctx), v2_plan=v2_plan, legacy_ms=legacy_ms, v2_ms=v2_ms,
         timed_out=timed_out, error_class=error_class, log_path=None,
     )
+    try:
+        from raven.skills.telemetry import record_skill_turn
+
+        deltas = tuple(getattr(v2_plan, "deltas", ()) or ()) if v2_plan is not None else ()
+        full_deltas = [d for d in deltas if getattr(d, "mode", None) == "full_body"]
+        selected = (
+            (set(getattr(v2_plan, "auto_ids", ()) or ()) | set(getattr(v2_plan, "explicit_ids", ()) or ()) | set(getattr(v2_plan, "skipped_ids", ()) or ()))
+            if v2_plan is not None else set()
+        )
+        candidates = [
+            cid for cid in (getattr(v2_plan, "semantic_candidate_ids", ()) or ()) if cid not in selected
+        ] if v2_plan is not None else []
+        record_skill_turn(
+            engine="shadow",
+            full_injected=[str(d.skill_id) for d in full_deltas if getattr(d, "skill_id", None)],
+            full_sources={
+                str(d.skill_id): str(getattr(d, "injection_source", "") or "unknown")
+                for d in full_deltas if getattr(d, "skill_id", None)
+            },
+            anchor_count=sum(1 for d in deltas if getattr(d, "mode", None) == "anchor_reminder"),
+            candidate_count=len(candidates),
+            delta_tokens=sum(int(getattr(d, "token_cost", 0) or 0) for d in deltas),
+            degraded=bool(timed_out or error_class),
+            fail_open=bool(timed_out or error_class),
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("shadow skill.turn telemetry emit failed: {}", type(exc).__name__)
     if log_path:
         _enqueue_write(lambda: engine.write_record(rec, log_path))
 

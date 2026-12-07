@@ -2293,3 +2293,67 @@ async def test_the_memory_backend_is_still_written_where_no_settings_service_run
 
     assert calls.calls == [("settings.set", {"key": "memory.backend", "value": None})]
     assert "Pending" not in reply
+
+
+@pytest.mark.asyncio
+async def test_skill_engine_preflight_refuses_missing_plugin_and_allows_legacy_recovery(config_file, monkeypatch):
+    from raven.plugins.discover import PluginDiscovery
+    from raven.plugins.registry import PluginNegotiationError, PluginRegistry
+
+    before = config_file.read_text()
+    tool = RavenConfigTool()
+
+    monkeypatch.setattr(PluginDiscovery, "discover", lambda self: [])
+    for target in ("shadow", "v2"):
+        reply = await _run(tool, action="set", path="skillForge.engine", value=json.dumps(target))
+        assert "raven-skill-kernel" in reply
+        assert "uv pip install" in reply
+        assert config_file.read_text() == before
+
+    multi_reply = await _run(
+        tool,
+        action="set",
+        value=json.dumps({"skillForge.engine": "v2", "tools.exec.timeout": 90}),
+    )
+    assert "raven-skill-kernel" in multi_reply
+    assert config_file.read_text() == before
+
+    def _boom(self, engine):
+        raise PluginNegotiationError("broken plugin")
+
+    monkeypatch.setattr(PluginRegistry, "negotiate_skill_engine", _boom)
+    config_file.write_text(json.dumps({"skillForge": {"engine": "v2"}}))
+    legacy_reply = await _run(tool, action="set", path="skillForge.engine", value='"legacy"')
+    assert "Set skillForge.engine" in legacy_reply
+    assert json.loads(config_file.read_text())["skillForge"]["engine"] == "legacy"
+
+    unset_reply = await _run(tool, action="unset", path="skillForge.engine")
+    assert "engine" not in json.loads(config_file.read_text()).get("skillForge", {})
+    assert "legacy" in unset_reply
+
+
+@pytest.mark.asyncio
+async def test_skill_engine_preflight_allows_when_negotiation_succeeds(config_file, monkeypatch):
+    from raven.plugins.discover import PluginDiscovery
+    from raven.plugins.registry import PluginRegistry
+
+    monkeypatch.setattr(PluginDiscovery, "discover", lambda self: [])
+    monkeypatch.setattr(PluginRegistry, "negotiate_skill_engine", lambda self, engine: (lambda ctx: None))
+    monkeypatch.setattr(PluginRegistry, "build_skill_engine", lambda self, mode, *, config, services: object())
+    tool = RavenConfigTool()
+
+    reply = await _run(tool, action="set", path="skillForge.engine", value='"v2"')
+    assert "Set skillForge.engine" in reply
+    assert json.loads(config_file.read_text())["skillForge"]["engine"] == "v2"
+
+
+@pytest.mark.asyncio
+async def test_skill_forge_read_v2_knobs_are_writable_and_unread_remain_inert(config_file):
+    tool = RavenConfigTool()
+    reply = await _run(tool, action="set", path="skillForge.budgets.autoInjectMaxPerTurn", value="2")
+    assert "Set skillForge.budgets.autoInjectMaxPerTurn" in reply
+    assert json.loads(config_file.read_text())["skillForge"]["budgets"]["autoInjectMaxPerTurn"] == 2
+
+    inert_reply = await _run(tool, action="set", path="skillForge.safety.strictPluginNegotiation", value="false")
+    assert "not read by anything" in inert_reply
+    assert "safety" not in json.loads(config_file.read_text()).get("skillForge", {})
