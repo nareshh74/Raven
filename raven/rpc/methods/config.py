@@ -353,7 +353,12 @@ async def config_get(params: dict, *, agent_loop_factory: "AgentLoopFactory | No
         if isinstance(session_id, str) and session_id:
             loop = agent_loop_factory() if agent_loop_factory is not None else None
             if loop is not None:
-                meta = loop.sessions.get_or_create(session_id).metadata
+                peek_meta = getattr(loop.sessions, "peek_metadata", None)
+                meta = (
+                    (peek_meta(session_id) or {})
+                    if callable(peek_meta)
+                    else loop.sessions.get_or_create(session_id).metadata
+                )
                 mode = meta.get("autopilot_mode") or meta.get("autonomy_mode")
                 if mode in ("manual", "balanced", "auto"):
                     out[key] = mode

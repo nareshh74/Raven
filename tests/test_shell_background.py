@@ -752,3 +752,56 @@ def test_two_adoptions_in_one_millisecond_get_distinct_ids(home, monkeypatch):
     assert background_exec.status(first.task_id)["command"] == "first"
     assert background_exec.status(second.task_id)["command"] == "second"
     assert first.log_path != second.log_path
+
+
+def test_leads_its_own_group_handles_windows_without_os_kill_error(monkeypatch):
+    """Without os.getpgid (Windows), liveness uses pid_alive instead of os.kill(pid, 0)."""
+    monkeypatch.delattr(background_exec.os, "getpgid", raising=False)
+
+    def _win_kill(pid: int, sig: int) -> None:
+        raise OSError(22, "The parameter is incorrect")
+
+    monkeypatch.setattr(background_exec.os, "kill", _win_kill)
+
+    assert background_exec._leads_its_own_group(os.getpid()) is True
+    assert background_exec._leads_its_own_group(999_999_999) is False
+
+
+def test_session_filtered_running_retires_dead_records_from_other_sessions(home, monkeypatch):
+    """A session-scoped scan must still retire dead records from prior sessions."""
+    root = home / "background"
+    root.mkdir(parents=True)
+    stale_a = root / "bg-old-a.json"
+    stale_b = root / "bg-old-b.json"
+    live_other = root / "bg-live-other.json"
+    stale_a.write_text(
+        json.dumps({"task_id": "bg-old-a", "pid": 999_999_991, "session_key": "web:old"}),
+        encoding="utf-8",
+    )
+    stale_b.write_text(
+        json.dumps({"task_id": "bg-old-b", "pid": 999_999_992, "session_key": "web:old"}),
+        encoding="utf-8",
+    )
+    live_other.write_text(
+        json.dumps({"task_id": "bg-live-other", "pid": os.getpid(), "session_key": "web:other"}),
+        encoding="utf-8",
+    )
+    monkeypatch.setitem(background_exec._PROCS, "bg-live-other", SimpleNamespace(poll=lambda: None))
+    monkeypatch.setattr(background_exec, "_leads_its_own_group", lambda pid: False)
+
+    assert background_exec.running(session_key="web:current") == []
+    assert not stale_a.exists()
+    assert not stale_b.exists()
+    assert live_other.exists()
+
+    reads: list[Path] = []
+    orig_read = Path.read_text
+
+    def _counting_read(self: Path, *args, **kwargs):
+        reads.append(self)
+        return orig_read(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", _counting_read)
+    assert background_exec.running(session_key="web:current") == []
+    assert live_other not in reads
+

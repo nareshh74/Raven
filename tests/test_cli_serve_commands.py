@@ -3319,6 +3319,28 @@ class TestPageBehindSources:
         assert serve_commands.page_behind_sources(None) is False
         assert serve_commands.page_behind_sources(source) is False
 
+    def test_skipped_source_directories_are_pruned_before_descent(self, two_candidates, monkeypatch) -> None:
+        import os
+
+        _packaged, source = two_candidates
+        ui = source.parent
+        self._stamp(source / "index.html", 2_000.0)
+        self._stamp(ui / "src" / "main.tsx", 1_000.0)
+        skipped_dir = ui / "src" / "test"
+        self._stamp(skipped_dir / "nested" / "fixture.ts", 3_000.0)
+
+        visited: list[Path] = []
+        real_scandir = os.scandir
+
+        def spy_scandir(path="."):
+            visited.append(Path(path))
+            return real_scandir(path)
+
+        monkeypatch.setattr(os, "scandir", spy_scandir)
+        assert serve_commands.page_behind_sources(source) is False
+        assert visited, "expected os.scandir traversal"
+        assert not any(skipped_dir == p or skipped_dir in p.parents for p in visited)
+
     def test_the_resolver_warns_where_the_page_is_behind(self, two_candidates, monkeypatch) -> None:
         """Every path that serves or opens the page resolves it here once, and
         the terminal that resolver prints to is where the rebuild happens."""

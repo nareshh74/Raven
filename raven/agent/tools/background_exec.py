@@ -32,6 +32,7 @@ import os
 import shlex
 import signal
 import subprocess
+import threading
 import time
 from contextlib import suppress
 from dataclasses import dataclass
@@ -42,8 +43,12 @@ from loguru import logger
 from raven.agent import turn_clock
 from raven.contracts.tool import ToolOutput
 from raven.home import raven_home
+from raven.utils.pid import pid_alive
 
 _DIRNAME = "background"
+_RECORD_CACHE_LOCK = threading.Lock()
+_RECORD_CACHE: dict[Path, tuple[int, int, dict]] = {}
+_RECORD_CACHE_LIMIT = 1024
 
 _CONFIRM_S = 0.9
 """How long a launch waits to be contradicted before it calls the task running.
@@ -273,13 +278,7 @@ def _leads_its_own_group(pid: int) -> bool:
     the existence probe is all there is.
     """
     if not hasattr(os, "getpgid"):
-        try:
-            os.kill(pid, 0)
-        except ProcessLookupError:
-            return False
-        except PermissionError:
-            return True
-        return True
+        return pid_alive(pid)
     try:
         return os.getpgid(pid) == pid
     except (ProcessLookupError, PermissionError, OSError):
@@ -288,10 +287,13 @@ def _leads_its_own_group(pid: int) -> bool:
 
 def _retire(task_id: str) -> None:
     """Drop the record of a task whose process is gone. Its log stays readable."""
+    meta = _meta_path(task_id)
     try:
-        _meta_path(task_id).unlink()
+        meta.unlink()
     except OSError:
         pass
+    with _RECORD_CACHE_LOCK:
+        _RECORD_CACHE.pop(meta, None)
 
 
 def status(task_id: str) -> dict | None:
@@ -350,16 +352,48 @@ async def live_records(session_key: str | None = None, *, execution_id: str | No
     return await asyncio.to_thread(running, session_key, execution_id=execution_id)
 
 
+def _read_record_file(meta: Path) -> dict | None:
+    try:
+        st = meta.stat()
+    except OSError:
+        with _RECORD_CACHE_LOCK:
+            _RECORD_CACHE.pop(meta, None)
+        return None
+    stamp = (st.st_mtime_ns, st.st_size)
+    with _RECORD_CACHE_LOCK:
+        cached = _RECORD_CACHE.get(meta)
+        if cached is not None and cached[0] == stamp[0] and cached[1] == stamp[1]:
+            return dict(cached[2])
+    try:
+        data = json.loads(meta.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    with _RECORD_CACHE_LOCK:
+        if len(_RECORD_CACHE) >= _RECORD_CACHE_LIMIT:
+            _RECORD_CACHE.clear()
+        _RECORD_CACHE[meta] = (stamp[0], stamp[1], data)
+    return dict(data)
+
+
 def _read_records(session_key: str | None, execution_id: str | None) -> list[dict]:
+    root = _root()
+    if not root.exists():
+        return []
     out: list[dict] = []
-    for meta in sorted(_root().glob("bg-*.json")):
-        try:
-            data = json.loads(meta.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+    for meta in sorted(root.glob("bg-*.json")):
+        data = _read_record_file(meta)
+        if data is None:
             continue
-        if session_key is not None and data.get("session_key") != session_key:
-            continue
-        if execution_id is not None and data.get("execution_id") != execution_id:
+        if (session_key is not None and data.get("session_key") != session_key) or (
+            execution_id is not None and data.get("execution_id") != execution_id
+        ):
+            # Retire dead records from other sessions too so stale bg-*.json
+            # files do not accumulate and slow every session-scoped scan.
+            task_id = str(data.get("task_id") or "")
+            if task_id and task_id not in _PROCS and not _alive(task_id, int(data.get("pid") or -1)):
+                _retire(task_id)
             continue
         out.append(data)
     return out

@@ -178,3 +178,47 @@ async def test_foreign_channel_skip_logs_once_per_job(tmp_path: Path) -> None:
     skips = [ln for ln in lines if "not claiming job" in ln and job_id in ln]
     assert len(skips) == 1, f"expected exactly one skip log for {job_id}, got {skips}"
     assert "partition" in skips[0]
+
+
+async def test_process_due_runs_blocking_lock_off_event_loop(tmp_path: Path, monkeypatch) -> None:
+    import asyncio
+    import threading
+    from contextlib import contextmanager
+
+    store = tmp_path / "jobs.json"
+    _add_due_tui_job(CronService(store, allowed_channels={"tui"}))
+
+    fired: list[str] = []
+
+    async def on_job(job) -> None:
+        fired.append(job.id)
+
+    svc = CronService(store, allowed_channels={"tui"})
+    svc.on_job = on_job
+
+    entered = threading.Event()
+    release = threading.Event()
+    real_locked = svc._locked
+
+    @contextmanager
+    def blocking_locked():
+        entered.set()
+        assert release.wait(timeout=1.5), "event loop was blocked while waiting on cron lock"
+        with real_locked():
+            yield
+
+    monkeypatch.setattr(svc, "_locked", blocking_locked)
+
+    loop_ran = False
+
+    async def unblocker() -> None:
+        nonlocal loop_ran
+        while not entered.is_set():
+            await asyncio.sleep(0.01)
+        loop_ran = True
+        release.set()
+
+    await asyncio.wait_for(asyncio.gather(svc._process_due(), unblocker()), timeout=3.0)
+    assert loop_ran is True
+    assert len(fired) == 1
+

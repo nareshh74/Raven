@@ -777,3 +777,65 @@ async def test_recall_names_a_task_no_row_answers_for_as_unknown(workspace):
     _host_session(workspace, KEY, _spawn_board("never_ran"))
 
     assert "spawn:never_ran (Look into it): unknown" in await _recalled(workspace, None)
+
+
+async def test_boards_skips_full_row_reads_for_non_live_sessions(workspace, monkeypatch):
+    """Non-live sessions cannot have running tasks; tasks_boards should compute DAG node
+    counts from graph.json without reading every spawn meta.json or DAG manifest.json."""
+    from raven.rpc.methods import tasks as tasks_mod
+
+    _host_session(workspace, KEY, _board())
+    _host_session(workspace, "web:beta", _spawn_board())
+    await _claimed_run(_dir(workspace))
+    await _open_spawn(_dir(workspace, "web:beta"))
+
+    called: list[str] = []
+    real_spawn = tasks_mod.spawn_rows
+    real_dag = tasks_mod.dag_rows
+
+    def _spy_spawn(*args, **kwargs):
+        called.append("spawn")
+        return real_spawn(*args, **kwargs)
+
+    def _spy_dag(*args, **kwargs):
+        called.append("dag")
+        return real_dag(*args, **kwargs)
+
+    monkeypatch.setattr(tasks_mod, "spawn_rows", _spy_spawn)
+    monkeypatch.setattr(tasks_mod, "dag_rows", _spy_dag)
+
+    result = await tasks_boards({})
+    by_session = {c["session_key"]: c for c in result["cards"]}
+    assert called == []
+    assert by_session[KEY]["category"] == "idle"
+    assert by_session[KEY]["sub_agents"] == 2
+    assert by_session["web:beta"]["category"] == "idle"
+    assert by_session["web:beta"]["sub_agents"] == 1
+
+
+async def test_boards_coalesces_concurrent_inflight_polls(workspace, monkeypatch):
+    """Overlapping tasks.boards polls with the same arguments share one in-flight scan."""
+    import asyncio
+    import threading
+    import time
+
+    from raven.rpc.methods import tasks as tasks_mod
+
+    _host_session(workspace, KEY, _board())
+    real_scan = tasks_mod.scan_boards
+    calls = 0
+    lock = threading.Lock()
+
+    def _slow_scan(sessions_dir):
+        nonlocal calls
+        with lock:
+            calls += 1
+        time.sleep(0.08)
+        return real_scan(sessions_dir)
+
+    monkeypatch.setattr(tasks_mod, "scan_boards", _slow_scan)
+
+    r1, r2, r3 = await asyncio.gather(tasks_boards({}), tasks_boards({}), tasks_boards({}))
+    assert calls == 1
+    assert r1 == r2 == r3
+

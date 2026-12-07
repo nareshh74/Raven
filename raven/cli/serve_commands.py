@@ -133,24 +133,37 @@ def page_behind_sources(dist: Optional[Path]) -> bool:
     if dist is None or dist != _UI_DIR / "dist":
         return False
     try:
-        built = (dist / "index.html").stat().st_mtime
+        built = os.stat(dist / "index.html").st_mtime
     except OSError:
         return False
-    inputs = [
-        _UI_DIR.parent / "i18n" / "messages.json",
-        *(_UI_DIR.parent / "ui-shared").glob("*.json"),
-        *(_UI_DIR / name for name in _PAGE_BUILD_FILES),
-    ]
-    inputs.extend(
-        path
-        for path in (_UI_DIR / "src").rglob("*")
-        if path.is_file() and ".test." not in path.name and not _PAGE_SOURCE_SKIP.intersection(path.parts)
-    )
-    newest = 0.0
-    for path in inputs:
+    for path in (_UI_DIR.parent / "i18n" / "messages.json", *(_UI_DIR / name for name in _PAGE_BUILD_FILES)):
         with suppress(OSError):
-            newest = max(newest, path.stat().st_mtime)
-    return newest > built
+            if os.stat(path).st_mtime > built:
+                return True
+    with suppress(OSError):
+        with os.scandir(_UI_DIR.parent / "ui-shared") as it:
+            for entry in it:
+                if entry.name.endswith(".json"):
+                    with suppress(OSError):
+                        if entry.stat().st_mtime > built:
+                            return True
+    stack = [_UI_DIR / "src"]
+    while stack:
+        current = stack.pop()
+        with suppress(OSError):
+            with os.scandir(current) as it:
+                for entry in it:
+                    name = entry.name
+                    if name in _PAGE_SOURCE_SKIP:
+                        continue
+                    with suppress(OSError):
+                        if entry.is_dir(follow_symlinks=False):
+                            stack.append(Path(entry.path))
+                        elif ".test." not in name and entry.is_file(follow_symlinks=True):
+                            st = entry.stat(follow_symlinks=False) if not entry.is_symlink() else entry.stat()
+                            if st.st_mtime > built:
+                                return True
+    return False
 
 
 def _state_path() -> Path:

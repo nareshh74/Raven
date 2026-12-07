@@ -524,51 +524,63 @@ class CronService:
         delay_s = (min(times) - now) / 1000
         return min(max(delay_s, 0.0), _MAX_WAKE_INTERVAL_S)
 
+    def _prepare_due_job_ids(self) -> list[str]:
+        if not self._ledger_recovered:
+            self._ledger.recover_crashed()
+            self._ledger_recovered = True
+        return [job.id for job in self._load_store().jobs if job.state.next_run_at_ms is not None]
+
+    def _claim_due_job(
+        self, job_id: str, now: int, my_pid: int, woke: bool
+    ) -> tuple[str, CronJob | None, TickClaim | None]:
+        with self._locked():
+            self._store = None
+            store = self._load_store()
+            job = next((entry for entry in store.jobs if entry.id == job_id and entry.enabled), None)
+            if job is None or not self._may_claim(job, now)[0]:
+                return "skip", None, None
+            nominal = job.state.next_run_at_ms
+            if nominal is None or nominal > now:
+                return "skip", None, None
+            schedule_id = f"cron:{job.id}"
+            if job.schedule.kind == "at":
+                nominal = job.schedule.at_ms if job.schedule.at_ms is not None else nominal
+            cutoff = now - job.catchup_window_s * 1000
+            if woke or os.environ.get("RAVEN_LANE_DIR", "").strip() and nominal < cutoff:
+                nominal = self._catch_up(job, schedule_id, nominal, now, cutoff)
+                if nominal is None:
+                    self._advance_without_dispatch(job, now)
+                    return "skip", None, None
+            claim = self._ledger.claim(schedule_id, nominal)
+            if claim is None:
+                return "stop", None, None
+            if not isinstance(claim, TickClaim):
+                if claim == "CLAIMED" and job.state.claimed_by_pid and pid_alive(job.state.claimed_by_pid):
+                    return "skip", None, None
+                self._advance_without_dispatch(job, now)
+                return "skip", None, None
+            job.state.claimed_by_pid = my_pid
+            job.state.claimed_at_ms = now
+            self._skip_logged.discard(job.id)
+            self._save_store()
+            return "run", job, claim
+
     async def _process_due(self) -> None:
         """Sweep due jobs, committing each claim immediately before dispatch."""
         if not autonomous_schedules_enabled():
             return
-        if not self._ledger_recovered:
-            self._ledger.recover_crashed()
-            self._ledger_recovered = True
         woke = self._wake_gap.sample(self._now_ms())
         my_pid = os.getpid()
         now = self._now_ms()
-        job_ids = [job.id for job in self._load_store().jobs if job.state.next_run_at_ms is not None]
+        job_ids = await asyncio.to_thread(self._prepare_due_job_ids)
         for job_id in job_ids:
             if not autonomous_schedules_enabled():
                 return
-            with self._locked():
-                self._store = None
-                store = self._load_store()
-                job = next((entry for entry in store.jobs if entry.id == job_id and entry.enabled), None)
-                if job is None or not self._may_claim(job, now)[0]:
-                    continue
-                nominal = job.state.next_run_at_ms
-                if nominal is None or nominal > now:
-                    continue
-                schedule_id = f"cron:{job.id}"
-                if job.schedule.kind == "at":
-                    nominal = job.schedule.at_ms if job.schedule.at_ms is not None else nominal
-                cutoff = now - job.catchup_window_s * 1000
-                if woke or os.environ.get("RAVEN_LANE_DIR", "").strip() and nominal < cutoff:
-                    nominal = self._catch_up(job, schedule_id, nominal, now, cutoff)
-                    if nominal is None:
-                        self._advance_without_dispatch(job, now)
-                        continue
-                claim = self._ledger.claim(schedule_id, nominal)
-                if claim is None:
-                    return
-                if not isinstance(claim, TickClaim):
-                    if claim == "CLAIMED" and job.state.claimed_by_pid and pid_alive(job.state.claimed_by_pid):
-                        continue
-                    self._advance_without_dispatch(job, now)
-                    continue
-                job.state.claimed_by_pid = my_pid
-                job.state.claimed_at_ms = now
-                self._skip_logged.discard(job.id)
-                self._save_store()
-            await self._run_claimed(job, my_pid, claim)
+            action, job, claim = await asyncio.to_thread(self._claim_due_job, job_id, now, my_pid, woke)
+            if action == "stop":
+                return
+            if action == "run" and job is not None:
+                await self._run_claimed(job, my_pid, claim)
 
     def _catch_up(self, job: CronJob, schedule_id: str, nominal: int, now: int, cutoff: int) -> int | None:
         """Record expired occurrences and return at most the latest eligible tick."""
@@ -626,7 +638,7 @@ class CronService:
         left to observe it, so log before letting it propagate.
         """
         try:
-            self._writeback_locked(job, my_pid)
+            await asyncio.to_thread(self._writeback_locked, job, my_pid)
         except Exception:
             logger.exception("Cron: post-run writeback failed for job '{}' ({})", job.name, job.id)
             raise

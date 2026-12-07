@@ -3177,3 +3177,61 @@ def test_list_sessions_reports_empty_metadata_for_a_legacy_record(tmp_path: Path
     )
 
     assert SessionManager(tmp_path).list_sessions()[0]["metadata"] == {}
+
+
+def test_peek_metadata_reads_tail_without_loading_full_transcript(tmp_path: Path, monkeypatch):
+    """peek_metadata returns metadata from tail bytes without parsing the full transcript."""
+    from raven.session import manager as mgr_mod
+
+    manager = SessionManager(tmp_path)
+    session = manager.get_or_create("tui:meta_fast")
+    for idx in range(60):
+        session.add_message("user", f"msg-{idx} " + ("x" * 1500))
+        session.add_message("assistant", f"reply-{idx} " + ("y" * 1500))
+    session.metadata["title"] = "Fast Meta"
+    session.metadata["model"] = "gpt-5"
+    session.metadata["workdir"] = str(tmp_path)
+    manager.save(session)
+    manager.invalidate("tui:meta_fast")
+
+    def _forbid_full_load(*args, **kwargs):
+        raise AssertionError("peek_metadata must not call read_session_file")
+
+    monkeypatch.setattr(mgr_mod, "read_session_file", _forbid_full_load)
+
+    meta = manager.peek_metadata("tui:meta_fast")
+    assert meta is not None
+    assert meta["title"] == "Fast Meta"
+    assert meta["model"] == "gpt-5"
+    assert meta["workdir"] == str(tmp_path)
+    assert manager.peek_metadata("tui:does_not_exist") is None
+
+    # In-memory live session takes precedence over disk without hitting read_session_file.
+    live = Session(key="tui:live_only", metadata={"title": "In Memory"})
+    manager._cache["tui:live_only"] = live
+    assert manager.peek_metadata("tui:live_only") == {"title": "In Memory"}
+
+
+def test_scan_file_large_session_fast_path_matches_counts_and_takeback(tmp_path: Path):
+    """_scan_file on >=64KB sessions preserves exact counts, preview, metadata, and TakeBack."""
+    manager = SessionManager(tmp_path)
+    session = manager.get_or_create("tui:large_fast")
+    for idx in range(40):
+        session.add_message("user", f"user-{idx} " + ("a" * 2000))
+        session.add_message("assistant", f"reply-{idx} " + ("b" * 500))
+    session.add_message("user", "silent wake", origin="cron")
+    session.add_message("assistant", "NO_REPLY", silent=True)
+    session.metadata["title"] = "Large Fast"
+    manager.save(session)
+
+    path = manager.session_path("tui:large_fast")
+    assert path.stat().st_size >= 65536
+
+    meta, count, last_ts, first_user, latest_preview = SessionManager._scan_file(path)
+    assert meta is not None
+    assert meta["metadata"]["title"] == "Large Fast"
+    assert count == 82
+    assert first_user.startswith("user-0 ")
+    assert latest_preview.startswith("reply-39 ")
+    assert last_ts is not None
+

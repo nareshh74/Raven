@@ -275,3 +275,27 @@ def test_an_untitled_session_is_named_by_its_first_message(tmp_path, first_user,
     (card,) = _cards(tmp_path)
 
     assert card["session_title"] == expected
+
+
+def test_scan_reads_header_without_full_transcript_scan(tmp_path, monkeypatch):
+    """Task board discovery must not parse full transcripts via _scan_file."""
+    from raven.session.manager import SessionManager
+
+    overview._cache.clear()
+    _session(tmp_path, "titled", _group("g1", "idle"), meta={"title": "Titled Chat"}, first_user="ignored")
+    _session(tmp_path, "untitled", _group("g2", "idle"), meta={"title": ""}, first_user="first prompt text")
+    # Append a newer metadata record at the tail after bulk messages.
+    titled_jsonl = tmp_path / "web" / "titled.jsonl"
+    bulk = "\n".join(json.dumps({"role": "tool", "content": "x" * 2000}) for _ in range(25))
+    updated_meta = json.dumps({"_type": "metadata", "key": "web:titled", "metadata": {"title": "Renamed Tail"}})
+    titled_jsonl.write_text(titled_jsonl.read_text(encoding="utf-8") + bulk + "\n" + updated_meta + "\n", encoding="utf-8")
+
+    def _forbid_full_scan(*_args, **_kwargs):
+        raise AssertionError("overview.scan should not call SessionManager._scan_file")
+
+    monkeypatch.setattr(SessionManager, "_scan_file", staticmethod(_forbid_full_scan))
+
+    sessions = scan(tmp_path)
+    by_key = {s.key: s.title for s in sessions}
+    assert by_key == {"web:titled": "Renamed Tail", "web:untitled": "first prompt text"}
+

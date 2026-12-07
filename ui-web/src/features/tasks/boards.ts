@@ -111,12 +111,14 @@ let badgeTimer: ReturnType<typeof setInterval> | null = null
    and is dropped. */
 let asked = 0
 let cardsDrawn = 0
+let inFlightCount = 0
 const threadDrawn = new Map<string, number>()
 
 export async function refresh(): Promise<void> {
   const ask = sources.tasks?.boards
   if (!ask) return
   const mine = ++asked
+  inFlightCount += 1
   try {
     const got = await ask(store.get().showCompleted)
     if (mine < cardsDrawn) return
@@ -132,10 +134,17 @@ export async function refresh(): Promise<void> {
   } catch {
     if (mine > cardsDrawn) store.set((s) => ({ ...s, error: true }))
     return
+  } finally {
+    inFlightCount = Math.max(0, inFlightCount - 1)
   }
   /* The badge's poll wants the count alone: unfolded cards are read again
      only while the page that shows them is open. */
   if (open) await Promise.all(unfoldedSessions().map(readThread))
+}
+
+function pollRefresh(): void {
+  if (inFlightCount > 0) return
+  void refresh()
 }
 
 function unfoldedSessions(): string[] {
@@ -203,7 +212,7 @@ const hidden = (): boolean => typeof document !== 'undefined' && document.visibi
 function runPagePoll(): void {
   if (!open || pageTimer !== null || hidden()) return
   void refresh()
-  pageTimer = setInterval(() => void refresh(), PAGE_POLL_MS)
+  pageTimer = setInterval(pollRefresh, PAGE_POLL_MS)
 }
 
 function pausePagePoll(): void {
@@ -229,7 +238,7 @@ export function startBadge(): void {
   if (badgeTimer !== null) return
   if (!open) void refresh()
   badgeTimer = setInterval(() => {
-    if (!open) void refresh()
+    if (!open) pollRefresh()
   }, BADGE_POLL_MS)
 }
 
@@ -282,5 +291,6 @@ export function _resetForTests(): void {
     clearInterval(badgeTimer)
     badgeTimer = null
   }
+  inFlightCount = 0
   store.set(initialState())
 }

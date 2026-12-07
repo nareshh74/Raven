@@ -23,14 +23,14 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from raven.agent.subagent.instances import get_registry
-from raven.agent.subagent.task_rows import dag_rows, live_spawn_handles, spawn_rows
+from raven.agent.subagent.task_rows import dag_node_count, dag_rows, live_spawn_handles, spawn_rows
 from raven.agent.task_board.board import Board, UpdateRejectedError, board_to_dict
 from raven.agent.task_board.lineage import board_lineage
 from raven.agent.task_board.overview import Rows, Session
 from raven.agent.task_board.overview import answer as board_answer
 from raven.agent.task_board.overview import scan as scan_boards
 from raven.agent.task_board.store import load_board
-from raven.config.loader import load_config
+from raven.config.loader import load_config_cached
 from raven.rpc.errors import InvalidParamsError
 from raven.rpc.methods.session import _safe_invoke_factory
 from raven.rpc.methods.subagent import (
@@ -179,7 +179,34 @@ class _Running:
 
     def rows_of(self, session: Session) -> Rows:
         """One session's rows as ``tasks.list`` builds them, keyed ``(kind, id)``."""
-        rows = spawn_rows(session.session_dir, None, live=self.spawns.get(session.key, set()))
+        live_spawns = self.spawns.get(session.key, set())
+        linked_dags: set[str] = set()
+        for group in session.groups:
+            for step in group.steps:
+                for task in step.tasks:
+                    if task.kind == "dag":
+                        linked_dags.add(task.id)
+        if linked_dags and session.lineage:
+            linked_dags.update(run for run, placed in session.lineage.items() if placed in linked_dags)
+
+        # When this process has no live spawns or live DAG runs for the session,
+        # neither spawn_rows nor dag_rows can report status=="running". Overview
+        # only needs each linked DAG's node count from memoized graph.json.
+        if not live_spawns and not (self.runs & linked_dags):
+            summary: dict[tuple[str, str], dict[str, Any]] = {}
+            for run_id in linked_dags:
+                count = dag_node_count(session.session_dir, run_id)
+                if count is not None:
+                    summary[("dag", run_id)] = {
+                        "id": run_id,
+                        "kind": "dag",
+                        "status": "completed",
+                        "started_at": None,
+                        "nodes": [{} for _ in range(count)],
+                    }
+            return summary
+
+        rows = spawn_rows(session.session_dir, None, live=live_spawns)
         rows += dag_rows(
             session.session_dir,
             session.key,
@@ -188,6 +215,9 @@ class _Running:
             instance_rows=self.instances.get(session.key, []),
         )
         return {(row["kind"], row["id"]): row for row in rows}
+
+
+_BOARDS_INFLIGHT: dict[tuple[Path, bool, int], asyncio.Future[dict[str, Any]]] = {}
 
 
 async def tasks_boards(
@@ -203,12 +233,32 @@ async def tasks_boards(
     ``tasks.list`` builds it, so a card and the sidebar never disagree about
     whether something still runs.
     """
-    sessions_dir = manager_for(_safe_invoke_factory(agent_loop_factory), load_config()).sessions_dir
-    sessions = await asyncio.to_thread(scan_boards, sessions_dir)
-    running = _Running.capture(agent_loop_factory, [s.key for s in sessions if s.links])
-    return await asyncio.to_thread(
-        board_answer, sessions, running.rows_of, include_completed=bool(params.get("include_completed"))
-    )
+    sessions_dir = manager_for(_safe_invoke_factory(agent_loop_factory), load_config_cached()).sessions_dir
+    include_completed = bool(params.get("include_completed"))
+    flight_key = (sessions_dir, include_completed, id(agent_loop_factory))
+    existing = _BOARDS_INFLIGHT.get(flight_key)
+    if existing is not None and not existing.done():
+        return await asyncio.shield(existing)
+
+    loop = asyncio.get_running_loop()
+    fut: asyncio.Future[dict[str, Any]] = loop.create_future()
+    _BOARDS_INFLIGHT[flight_key] = fut
+    try:
+        sessions = await asyncio.to_thread(scan_boards, sessions_dir)
+        running = _Running.capture(agent_loop_factory, [s.key for s in sessions if s.links])
+        result = await asyncio.to_thread(
+            board_answer, sessions, running.rows_of, include_completed=include_completed
+        )
+        if not fut.done():
+            fut.set_result(result)
+        return result
+    except BaseException as exc:
+        if not fut.done():
+            fut.set_exception(exc)
+        raise
+    finally:
+        if _BOARDS_INFLIGHT.get(flight_key) is fut:
+            _BOARDS_INFLIGHT.pop(flight_key, None)
 
 
 async def tasks_set_group_status(
