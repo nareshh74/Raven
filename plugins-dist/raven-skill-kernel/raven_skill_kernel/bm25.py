@@ -51,7 +51,7 @@ def strip_quoted(text: str) -> str:
 
 def norm_path(raw: str, workspace: Path | None = None) -> str | None:
     p = (raw or "").strip().strip("\"'`()[]{}<>,;:")
-    if not p or "://" in p:
+    if not p or "://" in p or p.startswith(("//", "\\\\", "/\\", "\\/")):
         return None
     drive = len(p) >= 2 and p[1] == ":" and p[0].isalpha()
     if drive and (len(p) < 3 or p[2] not in "/\\"):

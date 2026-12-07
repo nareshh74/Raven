@@ -68,6 +68,7 @@ _INLINE_CODE_RE = re.compile(r"`[^`\n]*`")
 _QUOTED_RE = re.compile(r"\"(?:\\.|[^\"\\\n])*\"|“[^”\n]*”|(?<![A-Za-z0-9])'[^'\n]*'(?![A-Za-z0-9])")
 _TOKEN_RE = re.compile(r"[a-z0-9]+")
 _EXPLICIT_REF_RE = re.compile(r"(?:^|(?<=[\s(\[{,:;]))([/$])([a-zA-Z0-9][a-zA-Z0-9._-]{0,80})\b")
+_URL_RE = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://\S+")
 _PATH_CANDIDATE_RE = re.compile(
     r"""(?<![A-Za-z0-9_])([A-Za-z0-9_./\\-]*[/\\][A-Za-z0-9_.*?-]+(?:\.[A-Za-z0-9_+-]+)?|[A-Za-z0-9_-]+\.[A-Za-z0-9_+-]{1,12})(?![A-Za-z0-9_])"""
 )
@@ -137,7 +138,7 @@ def normalize_rel_path(
     if not raw_path or not isinstance(raw_path, str):
         return None
     cleaned = raw_path.strip().strip("\"'`()[]{}<>,;:")
-    if not cleaned or "://" in cleaned:
+    if not cleaned or "://" in cleaned or cleaned.startswith(("//", "\\\\", "/\\", "\\/")):
         return None
     ci = (os.name == "nt") if case_insensitive is None else case_insensitive
 
@@ -258,7 +259,7 @@ def extract_workspace_paths(
     ci = (os.name == "nt") if case_insensitive is None else case_insensitive
     found: list[str] = []
     seen: set[str] = set()
-    for match in _PATH_CANDIDATE_RE.finditer(text):
+    for match in _PATH_CANDIDATE_RE.finditer(_URL_RE.sub(" ", text)):
         raw = match.group(1)
         # Skip explicit /skill-name commands at start of token (single leading slash, no dot/subpath).
         if raw.startswith("/") and "/" not in raw[1:] and "." not in raw:

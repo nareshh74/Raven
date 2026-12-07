@@ -1167,9 +1167,11 @@ class RavenLoopBackend:
                                 len(file_change.after.encode("utf-8")),
                             )
                         if before_files is not None:
-                            activity.record_snapshot_changes(
+                            after_files = await asyncio.to_thread(take_snapshot, exec_root)
+                            await asyncio.to_thread(
+                                activity.record_snapshot_changes,
                                 before_files,
-                                await asyncio.to_thread(take_snapshot, exec_root),
+                                after_files,
                                 workspace,
                                 already=accounted,
                             )
