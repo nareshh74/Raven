@@ -301,6 +301,69 @@ pub fn mark_verified_read(
         return Ok(());
     };
     let tool = tool.to_lowercase();
+    if tool == "skill" {
+        let Some(raw) = ["skill", "name", "skill_name", "skill_id", "id"]
+            .iter()
+            .find_map(|k| input.get(*k).and_then(Value::as_str))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return Ok(());
+        };
+        let norm = raw.trim_start_matches('/').to_lowercase();
+        let short = norm.rsplit(':').next().unwrap_or(&norm);
+        let roots = default_roots(&home, &cwd, runtime, extra_dirs);
+        let mut skills = release.skills.clone();
+        if let Ok(found) = search(db, &roots, short) {
+            skills.extend(found);
+        }
+        let mut ledger = Ledger::open_hook(db)?;
+        let residency = ledger.list_residency(runtime, session)?;
+        let mut marked = std::collections::HashSet::new();
+        for skill in skills {
+            let dir_match = Path::new(&skill.source_dir)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .is_some_and(|f| f.eq_ignore_ascii_case(short));
+            let id_match = skill.id.eq_ignore_ascii_case(&norm)
+                || skill.id.eq_ignore_ascii_case(short)
+                || skill.id.ends_with(&format!("/{short}"));
+            if !id_match && !dir_match {
+                continue;
+            }
+            let routed_id = residency
+                .iter()
+                .find(|r| {
+                    r.pack_digest == release.pack_digest
+                        && r.content_digest == skill.sha256
+                        && (r.skill_id == skill.id || r.skill_id.ends_with(&format!("/{}", skill.id)))
+                })
+                .map(|r| r.skill_id.as_str())
+                .unwrap_or(&skill.id);
+            if !marked.insert(routed_id.to_string()) {
+                continue;
+            }
+            ledger.mark_ref_read(
+                runtime,
+                session,
+                routed_id,
+                "SKILL.md",
+                Some(&release.pack_digest),
+            )?;
+            ledger.telemetry(
+                runtime,
+                session,
+                turn,
+                "verified_read",
+                routed_id,
+                "skill_tool",
+                None,
+                0.0,
+                "ok",
+            )?;
+        }
+        return Ok(());
+    }
     let path = if matches!(tool.as_str(), "read" | "read_file" | "view" | "read_skill") {
         ["file_path", "path", "target"]
             .iter()
