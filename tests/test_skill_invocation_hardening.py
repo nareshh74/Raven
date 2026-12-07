@@ -381,7 +381,7 @@ async def test_slow_path_resolution_does_not_block_turn_heartbeat(tmp_path, monk
     assert _text(msgs).count("<raven-skill-context") == 1
 
 
-def test_route_accepts_absolute_workspace_paths_and_rejects_escaping_paths(tmp_path: Path) -> None:
+def test_route_accepts_absolute_workspace_paths_and_rejects_escaping_paths(tmp_path: Path, monkeypatch) -> None:
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     router = SkillRouter(build_session_snapshot([_meta("py-rules", paths=("src/**/*.py",))], session_key="s"))
@@ -392,6 +392,16 @@ def test_route_accepts_absolute_workspace_paths_and_rejects_escaping_paths(tmp_p
     assert plan.extracted_paths == ("src/inside.py",)
     assert [hit.matched_paths for hit in plan.auto_loaded] == [("src/inside.py",)]
     assert router.route("review changes", workspace=workspace, explicit_paths=(str(outside),)).empty
+
+    def fail_resolve(self: Path, *args, **kwargs) -> Path:
+        raise AssertionError(f"Path.resolve should not run for UNC/URL candidate {self!r}")
+
+    monkeypatch.setattr(Path, "resolve", fail_resolve)
+    url_plan = router.route(
+        "check https://github.com/org/repo and http://localhost:20128/api/health and //server/share/a.py",
+        workspace=workspace,
+    )
+    assert url_plan.extracted_paths == ()
 
 
 @pytest.mark.asyncio

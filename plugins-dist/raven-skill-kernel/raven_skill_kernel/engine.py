@@ -37,6 +37,7 @@ MIN_SCORE, MAX_AUTO, MAX_SHORTLIST = 1.25, 3, 6
 SINGLE_BODY_MAX, TURN_BODY_MAX = 8192, 16_384
 DEFAULT_EXPLICIT_STACK_MAX = 5
 _BUILTIN_COMMANDS = frozenset({"new", "help"})
+_URL_RE = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://\S+")
 _PATH_RE = re.compile(r"(?<![A-Za-z0-9_])([A-Za-z0-9_./\\-]*[/\\][A-Za-z0-9_.*?-]+|[A-Za-z0-9_-]+\.[A-Za-z0-9_+-]{1,12})(?![A-Za-z0-9_])")
 _SCOPES = {"project", "user", "universal", "builtin", "external_mcp", "skillpack", "local"}
 _SCOPE_PRIORITY = {"project": 0, "user": 1, "universal": 2, "builtin": 3, "local": 2}
@@ -633,7 +634,7 @@ class V2SkillEngine:
 
         paths: list[str] = []
         ws = ctx.workspace
-        for m in _PATH_RE.finditer(msg):
+        for m in _PATH_RE.finditer(_URL_RE.sub(" ", msg)):
             raw = m.group(1)
             if raw.startswith("/") and "/" not in raw[1:] and "." not in raw:
                 continue  # a bare /cmd is a skill ref, not a path
@@ -784,7 +785,11 @@ class V2SkillEngine:
         triggers = [d for d in docs if any(f" {t} " in padded for t in d.norm_triggers if t)]
         nominated = {cid: i for i, cid in enumerate(base_plan.semantic_candidate_ids)}
         nominations = sorted((d for d in docs if d.cid in nominated), key=lambda d: nominated[d.cid])
-        paths = [bm25.norm_path(m[1], getattr(ctx, "workspace", None)) for m in _PATH_RE.finditer(message)]
+        ws = getattr(ctx, "workspace", None)
+        # Offload Path.resolve inside norm_path so slow filesystem/UNC lookups cannot stall the event loop.
+        paths = await asyncio.to_thread(
+            lambda: [bm25.norm_path(m[1], ws) for m in _PATH_RE.finditer(_URL_RE.sub(" ", message))]
+        )
         path_hits = [d for d in docs if any(g.match(p) for p in paths if p for g in d.globs)]
         ranks: dict[str, float] = {}
         for source in (lexical, triggers, nominations, path_hits):

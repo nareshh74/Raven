@@ -568,7 +568,7 @@ def test_absolute_workspace_paths_match_core(tmp_path, style):
     assert "workspace/py-rules" in rec["v2_ids"]
 
 
-def test_drive_relative_and_outside_paths_rejected(tmp_path):
+def test_drive_relative_and_outside_paths_rejected(tmp_path, monkeypatch):
     from raven_skill_kernel import bm25
 
     ws = tmp_path / "repo"
@@ -577,6 +577,73 @@ def test_drive_relative_and_outside_paths_rejected(tmp_path):
     assert bm25.norm_path("../outside/a.py", ws) is None
     assert bm25.norm_path(str(tmp_path / "other" / "a.py"), ws) is None
     assert bm25.norm_path("/abs/a.py", None) is None
+
+    def fail_resolve(self, *args, **kwargs):
+        raise AssertionError(f"Path.resolve should not run for UNC/network path {self!r}")
+
+    monkeypatch.setattr(Path, "resolve", fail_resolve)
+    for unc in ("//github.com/org/repo", "\\\\server\\share\\a.py", "/\\server/share", "\\/server/share"):
+        assert bm25.norm_path(unc, ws) is None
+
+
+@pytest.mark.asyncio
+async def test_plan_turn_semantic_offloads_path_resolve_and_skips_urls(tmp_path, monkeypatch):
+    import asyncio
+    from threading import Event
+    from raven_skill_kernel import bm25
+
+    ws = tmp_path / "repo"
+    ws.mkdir()
+    eng = _engine()
+    msg = (
+        "Please investigate https://github.com/org/repo and http://localhost:20128/api/health "
+        "while refactoring /src/heartbeat.py across multiple modules in detail"
+    )
+    ctx = _ctx(msg)
+    ctx = SimpleNamespace(
+        **{
+            **ctx.__dict__,
+            "workspace": ws,
+            "use_for_skills": True,
+            "decision_binding": None,
+            "conversation_window": "long enough conversation context " * 8,
+            "active_toolsets": (),
+            "system_full_ids": (),
+        }
+    )
+    res = eng.resolve_input(msg, ctx)
+    base = eng.plan_turn_fast(res, ctx)
+
+    resolving = Event()
+    heartbeat = Event()
+    seen_heartbeat: list[bool] = []
+    seen_raw: list[str] = []
+    orig_norm_path = bm25.norm_path
+
+    def slow_norm_path(raw: str, workspace=None):
+        seen_raw.append(raw)
+        if "heartbeat.py" in raw:
+            resolving.set()
+            seen_heartbeat.append(heartbeat.wait(timeout=2))
+        return orig_norm_path(raw, workspace)
+
+    async def tick():
+        while not resolving.is_set():
+            await asyncio.sleep(0.001)
+        for _ in range(3):
+            await asyncio.sleep(0)
+        heartbeat.set()
+
+    monkeypatch.setattr(bm25, "norm_path", slow_norm_path)
+    ticker = asyncio.create_task(tick())
+    try:
+        await eng.plan_turn_semantic(base, res, ctx)
+    finally:
+        ticker.cancel()
+        await asyncio.gather(ticker, return_exceptions=True)
+
+    assert seen_heartbeat == [True]
+    assert not any(r.startswith("//") or "github.com" in r or "20128/api/health" in r for r in seen_raw)
 
 
 @pytest.mark.parametrize(
