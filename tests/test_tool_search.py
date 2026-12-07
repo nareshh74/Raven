@@ -16,6 +16,7 @@ from raven.agent.tools.tool_search import (
     ToolSearchController,
     ToolSearchStrategy,
     ToolSearchTool,
+    bind_request_search_visibility,
 )
 from raven.config.schema import ToolSearchConfig
 from raven.contracts.tool import Tool
@@ -301,6 +302,87 @@ async def test_tool_call_rejects_meta_and_missing() -> None:
     ctrl = _controller(ToolRegistry())
     assert "cannot be invoked" in await ctrl.call("tool_search", {})
     assert "not available" in await ctrl.call("nope", {})
+
+
+@pytest.mark.asyncio
+async def test_tool_call_meta_refusal_gives_actionable_guidance() -> None:
+    # tool_search visible (registered + above compaction threshold)
+    reg = ToolRegistry()
+    reg.register(_FakeTool("real_one", "a cataloged tool"))
+    ctrl = ToolSearchController(reg, always_visible=set(), compaction_threshold=0)
+    reg.register(ToolSearchTool(ctrl))
+    reg.register(ToolCallTool(ctrl))
+    visible_msg = await ctrl.call("tool_search", {})
+    assert visible_msg == (
+        "Error: 'tool_search' cannot be invoked via tool_call. Call 'tool_search' directly as a top-level tool instead."
+    )
+
+    # tool_search hidden (below compaction threshold / folded off)
+    hidden_ctrl = ToolSearchController(reg, always_visible=set(), compaction_threshold=50)
+    hidden_msg = await hidden_ctrl.call("tool_search", {})
+    assert hidden_msg == (
+        "Error: 'tool_search' cannot be invoked via tool_call. 'tool_search' is not enabled in this turn."
+    )
+
+    # tool_call targeting itself
+    self_msg = await ctrl.call("tool_call", {})
+    assert self_msg == (
+        "Error: 'tool_call' cannot be invoked via tool_call. Call 'tool_call' directly with a target tool name instead."
+    )
+
+
+@pytest.mark.asyncio
+async def test_tool_call_meta_refusal_respects_final_request_tools_and_resets() -> None:
+    """Refusal guidance follows the final ``call_tools`` bound around dispatch,
+    not the fold's intermediate output, and resets cleanly when dispatch exits."""
+    reg, ctrl = _registry_with_n(5)
+    ctrl.compaction_threshold = 2
+    strat = ToolSearchStrategy(ctrl, compaction_threshold=2)
+    assert ctrl.search_visible() is True
+
+    # 1) Hook narrows the request to <= threshold: fold drops tool_search and keeps tool_call.
+    all_defs = reg.get_definitions()
+    narrowed = [t for t in all_defs if t["function"]["name"] in {"extra_0", TOOL_SEARCH_NAME, TOOL_CALL_NAME}]
+    _, folded_narrow, _ = await strat.before_llm_call([], narrowed, "m")
+    out_names = {t["function"]["name"] for t in folded_narrow}
+    assert TOOL_SEARCH_NAME not in out_names
+    assert TOOL_CALL_NAME in out_names
+
+    with bind_request_search_visibility(folded_narrow):
+        refusal = await ctrl.call("tool_search", {})
+    assert refusal == (
+        "Error: 'tool_search' cannot be invoked via tool_call. 'tool_search' is not enabled in this turn."
+    )
+    assert "directly" not in refusal
+
+    # 2) Fold drops tool_search, then a later strategy stalls -> FirstCallGuard falls back
+    # to the pre-strategy list (which still contains tool_search).
+    with bind_request_search_visibility(narrowed):
+        fallback_refusal = await ctrl.call("tool_search", {})
+    assert fallback_refusal == (
+        "Error: 'tool_search' cannot be invoked via tool_call. Call 'tool_search' directly as a top-level tool instead."
+    )
+
+    # 3) Fold keeps tool_search, then a later strategy removes it -> final call_tools lacks tool_search.
+    _, folded_full, _ = await strat.before_llm_call([], all_defs, "m")
+    assert TOOL_SEARCH_NAME in {t["function"]["name"] for t in folded_full}
+    stripped_by_later_strategy = [t for t in folded_full if t["function"]["name"] != TOOL_SEARCH_NAME]
+    with bind_request_search_visibility(stripped_by_later_strategy):
+        stripped_refusal = await ctrl.call("tool_search", {})
+    assert stripped_refusal == (
+        "Error: 'tool_search' cannot be invoked via tool_call. 'tool_search' is not enabled in this turn."
+    )
+    assert "directly" not in stripped_refusal
+
+    # 4) ContextVar resets even on exception so a later direct resolution in the same task
+    # falls back to search_visible() rather than leaking the prior request's value.
+    with pytest.raises(RuntimeError, match="boom"):
+        with bind_request_search_visibility(folded_narrow):
+            raise RuntimeError("boom")
+    direct_after = await ctrl.call("tool_search", {})
+    assert direct_after == (
+        "Error: 'tool_search' cannot be invoked via tool_call. Call 'tool_search' directly as a top-level tool instead."
+    )
 
 
 @pytest.mark.asyncio
