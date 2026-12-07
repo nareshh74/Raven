@@ -49,7 +49,7 @@ class _SoftDeadlineProvider:
 
 
 def test_soft_deadline_delay_scales_for_production_and_short_limits() -> None:
-    assert raven_loop._soft_deadline_delay(900.0) == 855.0
+    assert raven_loop._soft_deadline_delay(900.0) == 780.0
     assert raven_loop._soft_deadline_delay(300.0) == 255.0
     assert raven_loop._soft_deadline_delay(30.0) == pytest.approx(25.5)
     assert raven_loop._soft_deadline_delay(15.0) is None
@@ -58,6 +58,63 @@ def test_soft_deadline_delay_scales_for_production_and_short_limits() -> None:
     assert raven_loop._soft_deadline_delay(0.0) is None
     assert raven_loop._soft_deadline_delay(-5.0) is None
     assert raven_loop._soft_deadline_delay(float("inf")) is None
+
+
+async def test_raven_loop_soft_deadline_wrap_up_timeout_preserves_partial_progress(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When the soft-deadline wrap-up call hits LLMDeadlineExceeded before hard timeout,
+    raise a TimeoutError carrying partial progress rather than bare LLMDeadlineExceeded."""
+    from raven.providers.deadline import LLMDeadlineExceeded, current_deadline
+
+    class _SlowWrapUpProvider:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def chat_with_retry(self, messages, tools=None, model=None, **kwargs):
+            self.calls += 1
+            if tools:
+                await asyncio.sleep(0.06)
+                return LLMResponse(
+                    content="gathered key evidence from logs",
+                    tool_calls=[
+                        ToolCallRequest(
+                            id=f"tc-{self.calls}",
+                            name="list_dir",
+                            arguments={"path": "."},
+                        )
+                    ],
+                    finish_reason="tool_calls",
+                )
+            d = current_deadline()
+            assert d is not None and d.remaining() > 0
+            # Simulate provider HTTP layer firing LLMDeadlineExceeded at wrap_cap
+            # (before the outer hard asyncio.timeout expires).
+            raise LLMDeadlineExceeded("LLM deadline exceeded")
+
+    reap_mock = AsyncMock(return_value="")
+    monkeypatch.setattr(raven_loop, "reap_execution", reap_mock)
+
+    backend = raven_loop.RavenLoopBackend(
+        provider=_SlowWrapUpProvider(),
+        model="stub",
+        agent_home=tmp_path,
+        timeout=2.0,
+        max_iterations=40,
+        llm_deadline_seconds=300.0,
+    )
+    backend._min_soft_deadline_s = 0.0
+
+    with activity.collecting():
+        with pytest.raises(TimeoutError) as exc_info:
+            await backend.run("analyze logs", task_id="wrap-timeout-1", workspace=tmp_path, executor=None)
+
+    assert not isinstance(exc_info.value, LLMDeadlineExceeded)
+    msg = str(exc_info.value)
+    assert "Subagent wrap-timeout-1 timed out" in msg
+    assert "gathered key evidence from logs" in msg
+    assert "list_dir" in msg
+    reap_mock.assert_awaited_once()
 
 
 async def test_raven_loop_soft_deadline_triggers_wrap_up_without_setting_reported_early(

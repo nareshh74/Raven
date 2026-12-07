@@ -1119,6 +1119,107 @@ async def test_a_socket_that_will_not_close_does_not_stop_the_others() -> None:
     assert broken not in gateway._sockets
 
 
+async def test_disconnecting_mid_large_response_leaves_no_unretrieved_task_exception(gateway_client) -> None:
+    """Client disconnect during a >4 KiB WS response must not leak an unretrieved
+    aiohttp writer task exception (`ClientConnectionResetError: Cannot write to closing transport`)."""
+    import asyncio
+    import gc
+
+    from raven.rpc.dispatcher import Dispatcher
+
+    gateway, client = gateway_client
+    gateway.dispatcher = Dispatcher()
+    started = asyncio.Event()
+    release = asyncio.Event()
+    # >4 KiB incompressible random-like payload so aiohttp's permessage-deflate
+    # path would spawn its background compression task if compression were on.
+    big_payload = "".join(chr(33 + ((i * 31 + i // 7) % 90)) for i in range(65_536))
+
+    async def slow_large(_params: dict) -> dict[str, str]:
+        started.set()
+        await release.wait()
+        return {"blob": big_payload}
+
+    gateway.dispatcher.register("test.slow_large", slow_large)
+
+    loop = asyncio.get_running_loop()
+    loop_errors: list[dict] = []
+    prev_handler = loop.get_exception_handler()
+
+    def capture_handler(cur_loop: asyncio.AbstractEventLoop, context: dict) -> None:
+        loop_errors.append(context)
+        if prev_handler is not None:
+            prev_handler(cur_loop, context)
+
+    loop.set_exception_handler(capture_handler)
+    try:
+        ws = await client.ws_connect(
+            "/rpc",
+            headers={"X-Raven-Token": gateway.session_token},
+            compress=15,
+        )
+        for idx in range(8):
+            await ws.send_json({"jsonrpc": "2.0", "id": idx + 1, "method": "test.slow_large", "params": {}})
+        await asyncio.wait_for(started.wait(), timeout=2.0)
+        release.set()
+        await asyncio.sleep(0)
+        transport = ws._response.connection.transport if ws._response.connection else None
+        if transport is not None:
+            transport.abort()
+        ws._response.close()
+        await asyncio.sleep(0.05)
+        gc.collect()
+        await asyncio.sleep(0.05)
+    finally:
+        loop.set_exception_handler(prev_handler)
+
+    assert ws.compress == 0, "Expected WS server to disable permessage-deflate compression"
+    assert loop_errors == [], f"Unexpected unretrieved asyncio loop errors: {loop_errors!r}"
+
+
+async def test_broadcast_and_dispatch_skip_closed_sockets() -> None:
+    """Already-closed sockets are skipped and pruned instead of calling send_* on a closing transport."""
+    from raven.rpc.dispatcher import Dispatcher
+
+    class ClosedSocket:
+        closed = True
+
+        def __init__(self) -> None:
+            self.send_calls = 0
+
+        async def send_str(self, _data: str) -> None:
+            self.send_calls += 1
+
+        async def send_bytes(self, _data: bytes) -> None:
+            self.send_calls += 1
+
+    gateway = WsGateway()
+    gateway.dispatcher = Dispatcher()
+
+    async def echo(params: dict) -> dict:
+        return {"echo": params}
+
+    gateway.dispatcher.register("test.echo", echo)
+
+    text_ws = ClosedSocket()
+    bin_ws = ClosedSocket()
+    gateway._sockets.update({text_ws, bin_ws})
+    await gateway.broadcast({"event": "ping"})
+    assert text_ws.send_calls == 0
+    assert bin_ws.send_calls == 0
+    assert text_ws not in gateway._sockets
+    assert bin_ws not in gateway._sockets
+
+    gateway._sockets.add(bin_ws)
+    await gateway.broadcast(b"\x01\x02")
+    assert bin_ws.send_calls == 0
+    assert bin_ws not in gateway._sockets
+
+    dispatch_ws = ClosedSocket()
+    await gateway._dispatch_one(dispatch_ws, {"jsonrpc": "2.0", "id": 1, "method": "test.echo", "params": {"a": 1}})
+    assert dispatch_ws.send_calls == 0
+
+
 # ---------------------------------------------------------------------------
 # Imported Sessions
 # ---------------------------------------------------------------------------
