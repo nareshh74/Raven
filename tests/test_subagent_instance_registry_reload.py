@@ -533,3 +533,37 @@ class TestRegistryWriteCoalescingAndNonBlockingReads:
         finally:
             release.set()
             await write_task
+
+
+def test_list_instances_uses_per_session_index_without_copying_other_sessions(tmp_path):
+    """Repeated session-scoped lookups should use the cached per-session index instead of
+    copying every record across all sessions."""
+    path = tmp_path / "reg.json"
+    rows = [
+        {**_row(f"web:s{i}", f"h{j}"), "updatedAtMs": i * 10 + j}
+        for i in range(40)
+        for j in range(5)
+    ]
+    _write(path, rows)
+    registry = InstanceRegistry(path)
+
+    first = registry.list_instances("web:s7")
+    assert len(first) == 5
+    assert [r["handle"] for r in first] == ["h4", "h3", "h2", "h1", "h0"]
+
+    # The internal per-session index should now be populated for the loaded map
+    # and reused on subsequent lookups until the underlying map changes.
+    assert getattr(registry, "_by_session_for", None) is registry._records
+    assert "web:s7" in getattr(registry, "_by_session", {})
+
+    # Mutating a returned dict must not corrupt the cached index.
+    first[0]["status"] = "mutated"
+    second = registry.list_instances("web:s7")
+    assert second[0].get("status") != "mutated"
+
+    # External disk rewrite must invalidate the per-session index.
+    rows.append({**_row("web:s7", "h99"), "updatedAtMs": 999999})
+    _write(path, rows)
+    third = registry.list_instances("web:s7")
+    assert third[0]["handle"] == "h99"
+

@@ -20,9 +20,26 @@ from loguru import logger
 
 from raven.contracts.context import SessionRevision
 from raven.session.title import TITLE_STORAGE_MAX, collapse_to_line
-from raven.session.turn_shape import TakeBack, TakeBackStep
+from raven.session.turn_shape import TakeBack, TakeBackStep, replied_via_message_tool
 from raven.utils.atomic_io import atomic_replace, locked_append, write_transaction
 from raven.utils.paths import ensure_dir, safe_filename, safe_path_segment
+
+try:
+    import orjson as _orjson
+except ImportError:  # pragma: no cover - fallback when orjson is absent
+    _orjson = None
+
+
+def _loads_json_bytes(raw: bytes) -> Any:
+    if _orjson is not None:
+        return _orjson.loads(raw)
+    return json.loads(raw.decode("utf-8"))
+
+
+_JSON_DECODE_ERRORS: tuple[type[BaseException], ...] = (
+    (json.JSONDecodeError, _orjson.JSONDecodeError) if _orjson is not None else (json.JSONDecodeError,)
+)
+_FAST_SCAN_THRESHOLD_BYTES = 65536
 
 # Channel for subagent transcripts. Defined here, not in the subagent package,
 # because this module has to know which sessions to keep out of an unfiltered
@@ -1017,11 +1034,10 @@ class SessionManager:
         self._delete_observers: tuple = ()
         # path -> (st_mtime_ns, st_size, scan result), so a poll that finds an
         # unchanged transcript does not read it again. See _scan_listed.
-        # Not thread-safe: every caller runs synchronously on the event-loop
-        # thread today, and the get/move_to_end/evict sequence assumes that.
         self._scan_cache: OrderedDict[Path, tuple[int, int, tuple[dict[str, Any] | None, int, str, str, str]]] = (
             OrderedDict()
         )
+        self._scan_cache_lock = threading.Lock()
         # Warm resume tails of the most recent idle sessions, newest last. Each
         # is valid only at the (mtime_ns, size) it was read at, so any write --
         # ours or another process's -- makes it a miss. Running sessions are
@@ -1309,6 +1325,86 @@ class SessionManager:
         return best_chat_id if best_chat_id is not None else best_empty_chat_id
 
     @staticmethod
+    def read_session_metadata_record(path: Path) -> dict[str, Any] | None:
+        """Read the newest ``_type == "metadata"`` record without parsing the full transcript."""
+        try:
+            size = path.stat().st_size
+        except OSError:
+            return None
+        if size == 0:
+            return None
+        try:
+            with path.open("rb") as f:
+                chunk_size = 16384
+                offset = max(0, size - chunk_size)
+                while True:
+                    f.seek(offset)
+                    chunk = f.read(size - offset) if offset == 0 else f.read(chunk_size + 4096)
+                    if offset > 0:
+                        nl = chunk.find(b"\n")
+                        if nl != -1:
+                            chunk = chunk[nl + 1 :]
+                    for raw_line in reversed(chunk.splitlines()):
+                        if b'"metadata"' not in raw_line or b'"_type"' not in raw_line:
+                            continue
+                        try:
+                            text = raw_line.decode("utf-8-sig").strip()
+                            data = json.loads(text)
+                        except (UnicodeDecodeError, json.JSONDecodeError):
+                            continue
+                        if isinstance(data, dict) and data.get("_type") == "metadata":
+                            return data
+                    if offset == 0:
+                        return None
+                    # Fall back to scanning forward from head if metadata wasn't in the tail window.
+                    break
+            meta: dict[str, Any] | None = None
+            with path.open("rb") as f:
+                for raw_line in f:
+                    if b'"metadata"' not in raw_line or b'"_type"' not in raw_line:
+                        continue
+                    try:
+                        text = raw_line.decode("utf-8-sig").strip()
+                        data = json.loads(text)
+                    except (UnicodeDecodeError, json.JSONDecodeError):
+                        continue
+                    if isinstance(data, dict) and data.get("_type") == "metadata":
+                        meta = data
+            return meta
+        except OSError:
+            return None
+
+    @classmethod
+    def read_session_header(cls, path: Path) -> tuple[dict[str, Any] | None, str]:
+        """Read newest metadata record and (when untitled) the first user message text."""
+        meta = cls.read_session_metadata_record(path)
+        if meta is None:
+            return None, ""
+        fields = meta.get("metadata") if isinstance(meta.get("metadata"), dict) else {}
+        if fields.get("title"):
+            return meta, ""
+        first_user = ""
+        try:
+            with path.open(encoding="utf-8-sig") as f:
+                for line in f:
+                    if '"user"' not in line:
+                        continue
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        data = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    if isinstance(data, dict) and not data.get("_type") and data.get("role") == "user":
+                        first_user = _message_text(data.get("content"))
+                        if first_user:
+                            break
+        except (OSError, UnicodeDecodeError):
+            pass
+        return meta, first_user
+
+    @staticmethod
     def _scan_file(path: Path) -> tuple[dict[str, Any] | None, int, str, str, str]:
         """Single pass over a session file: return (last metadata record,
         message line count, last user message timestamp, first user message
@@ -1350,55 +1446,184 @@ class SessionManager:
         preview: identity and recent content have different lifecycles and must
         not be overloaded into one field.
         """
-        meta: dict[str, Any] | None = None
-        count = 0
-        last_ts = ""
-        first_user = ""
-        latest_preview = ""
-        # The preview and the clock as they stood before the runtime-opened turn now under way, for a
-        # turn that ends silent to be taken back whole.
-        before_runtime_turn: tuple[str, str] = ("", "")
-        take_back = TakeBack()
         try:
-            # utf-8-sig: a Windows editor that saves UTF-8 with a byte order mark puts it in front of the
-            # metadata line, which would then fail to parse and take the session off the list.
-            with path.open(encoding="utf-8-sig") as f:
-                for line in f:
-                    line = line.strip()
-                    if not line:
-                        continue
-                    try:
-                        data = json.loads(line)
-                    except json.JSONDecodeError:
-                        continue
-                    if isinstance(data, dict) and data.get("_type") == "metadata":
-                        meta = data
-                        continue
-                    if isinstance(data, dict) and data.get("_type"):
-                        # A record kind rather than a message: turn_meta, and
-                        # whatever the format adds next. Counting one here made
-                        # the listing's count disagree with the transcript, and
-                        # made a save compare a count that could never match.
-                        continue
-                    count += 1
-                    if isinstance(data, dict):
-                        step = take_back.read(data)
-                        if step is TakeBackStep.OPENS:
-                            before_runtime_turn = (latest_preview, last_ts)
-                        elif step is TakeBackStep.TAKES_BACK:
-                            latest_preview, last_ts = before_runtime_turn
-                        role = data.get("role")
-                        if role == "user" and not first_user:
-                            first_user = _message_text(data.get("content"))
-                        if role in {"user", "assistant"} and data.get("silent") is not True:
-                            text = _message_text(data.get("content"))
-                            if text:
-                                latest_preview = text
-                            ts = data.get("timestamp")
-                            if isinstance(ts, str) and ts > last_ts:
-                                last_ts = ts
+            with path.open("rb") as f:
+                raw_all = f.read()
         except OSError:
             return None, 0, "", "", ""
+        if raw_all.startswith(b"\xef\xbb\xbf"):
+            raw_all = raw_all[3:]
+        # Validate UTF-8 so non-UTF-8 transcripts keep raising UnicodeDecodeError
+        # for callers that distinguish corrupt encoding from unreadable files.
+        raw_all.decode("utf-8")
+        lines = [raw.strip() for raw in raw_all.splitlines() if raw.strip()]
+        if len(raw_all) < _FAST_SCAN_THRESHOLD_BYTES:
+            meta: dict[str, Any] | None = None
+            count = 0
+            last_ts = ""
+            first_user = ""
+            latest_preview = ""
+            before_runtime_turn: tuple[str, str] = ("", "")
+            take_back = TakeBack()
+            for raw in lines:
+                try:
+                    data = _loads_json_bytes(raw)
+                except _JSON_DECODE_ERRORS:
+                    continue
+                if isinstance(data, dict) and data.get("_type") == "metadata":
+                    meta = data
+                    continue
+                if isinstance(data, dict) and data.get("_type"):
+                    continue
+                count += 1
+                if isinstance(data, dict):
+                    step = take_back.read(data)
+                    if step is TakeBackStep.OPENS:
+                        before_runtime_turn = (latest_preview, last_ts)
+                    elif step is TakeBackStep.TAKES_BACK:
+                        latest_preview, last_ts = before_runtime_turn
+                    role = data.get("role")
+                    if role == "user" and not first_user:
+                        first_user = _message_text(data.get("content"))
+                    if role in {"user", "assistant"} and data.get("silent") is not True:
+                        text = _message_text(data.get("content"))
+                        if text:
+                            latest_preview = text
+                        ts = data.get("timestamp")
+                        if isinstance(ts, str) and ts > last_ts:
+                            last_ts = ts
+            return meta, count, last_ts, first_user, latest_preview
+
+        # Large transcripts: classify lines by prefix so superseded metadata and
+        # bulky middle tool/message payloads are counted without full JSON decode.
+        meta = None
+        count = 0
+        msg_indices: list[int] = []
+        meta_indices: list[int] = []
+        for idx, raw in enumerate(lines):
+            if (raw.startswith(b'{"_type": "metadata"') or raw.startswith(b'{"_type":"metadata"')) and raw.endswith(
+                b"}"
+            ):
+                meta_indices.append(idx)
+                continue
+            if (
+                (raw.startswith(b'{"role": "tool"') or raw.startswith(b'{"role":"tool"'))
+                and raw.endswith(b"}")
+                and b'"_type"' not in raw
+            ):
+                count += 1
+                continue
+            if (
+                (
+                    raw.startswith(b'{"role": "user"')
+                    or raw.startswith(b'{"role":"user"')
+                    or raw.startswith(b'{"role": "assistant"')
+                    or raw.startswith(b'{"role":"assistant"')
+                    or raw.startswith(b'{"role": "system"')
+                    or raw.startswith(b'{"role":"system"')
+                )
+                and raw.endswith(b"}")
+                and b'"_type"' not in raw
+            ):
+                count += 1
+                msg_indices.append(idx)
+                continue
+            try:
+                data = _loads_json_bytes(raw)
+            except _JSON_DECODE_ERRORS:
+                continue
+            if isinstance(data, dict) and data.get("_type") == "metadata":
+                meta_indices.append(idx)
+                continue
+            if isinstance(data, dict) and data.get("_type"):
+                continue
+            count += 1
+            msg_indices.append(idx)
+
+        for idx in reversed(meta_indices):
+            try:
+                data = _loads_json_bytes(lines[idx])
+            except _JSON_DECODE_ERRORS:
+                continue
+            if isinstance(data, dict) and data.get("_type") == "metadata":
+                meta = data
+                break
+
+        first_user = ""
+        for idx in msg_indices:
+            raw = lines[idx]
+            if b'"role": "user"' not in raw[:40] and b'"role":"user"' not in raw[:40] and b'"user"' not in raw:
+                continue
+            try:
+                data = _loads_json_bytes(raw)
+            except _JSON_DECODE_ERRORS:
+                continue
+            if isinstance(data, dict) and data.get("role") == "user":
+                first_user = _message_text(data.get("content"))
+                if first_user:
+                    break
+
+        last_ts = ""
+        latest_preview = ""
+        i = len(msg_indices) - 1
+        while i >= 0 and (not latest_preview or not last_ts):
+            try:
+                data = _loads_json_bytes(lines[msg_indices[i]])
+            except _JSON_DECODE_ERRORS:
+                i -= 1
+                continue
+            if not isinstance(data, dict):
+                i -= 1
+                continue
+            role = data.get("role")
+            if role == "assistant" and data.get("silent") is True and not replied_via_message_tool(data):
+                turn_rows: list[dict[str, Any]] = []
+                j = i - 1
+                opening_user: dict[str, Any] | None = None
+                while j >= 0:
+                    try:
+                        d2 = _loads_json_bytes(lines[msg_indices[j]])
+                    except _JSON_DECODE_ERRORS:
+                        j -= 1
+                        continue
+                    if isinstance(d2, dict) and d2.get("role") == "user":
+                        opening_user = d2
+                        break
+                    if isinstance(d2, dict):
+                        turn_rows.append(d2)
+                    j -= 1
+                if opening_user is not None and bool(opening_user.get("origin")):
+                    i = j - 1
+                    continue
+                for d2 in turn_rows:
+                    r2 = d2.get("role")
+                    if r2 in {"user", "assistant"} and d2.get("silent") is not True:
+                        if not latest_preview:
+                            t2 = _message_text(d2.get("content"))
+                            if t2:
+                                latest_preview = t2
+                        ts2 = d2.get("timestamp")
+                        if isinstance(ts2, str) and ts2 > last_ts:
+                            last_ts = ts2
+                if opening_user is not None and opening_user.get("silent") is not True:
+                    if not latest_preview:
+                        t2 = _message_text(opening_user.get("content"))
+                        if t2:
+                            latest_preview = t2
+                    ts2 = opening_user.get("timestamp")
+                    if isinstance(ts2, str) and ts2 > last_ts:
+                        last_ts = ts2
+                i = j - 1
+                continue
+            if role in {"user", "assistant"} and data.get("silent") is not True:
+                if not latest_preview:
+                    text = _message_text(data.get("content"))
+                    if text:
+                        latest_preview = text
+                ts = data.get("timestamp")
+                if isinstance(ts, str) and ts > last_ts:
+                    last_ts = ts
+            i -= 1
         return meta, count, last_ts, first_user, latest_preview
 
     def _scan_listed(self, path: Path) -> tuple[dict[str, Any] | None, int, str, str, str]:
@@ -1422,20 +1647,22 @@ class SessionManager:
             stat = path.stat()
         except OSError:
             return None, 0, "", "", ""
-        cached = self._scan_cache.get(path)
-        if cached is not None and cached[0] == stat.st_mtime_ns and cached[1] == stat.st_size:
-            self._scan_cache.move_to_end(path)
-            return cached[2]
+        with self._scan_cache_lock:
+            cached = self._scan_cache.get(path)
+            if cached is not None and cached[0] == stat.st_mtime_ns and cached[1] == stat.st_size:
+                self._scan_cache.move_to_end(path)
+                return cached[2]
         try:
             result = self._scan_file(path)
         except UnicodeDecodeError:
             result = (None, 0, "", "", "")
         # Stamped before the read: a turn appended during it makes the next
         # poll see a newer mtime and scan again, which is the safe direction.
-        self._scan_cache[path] = (stat.st_mtime_ns, stat.st_size, result)
-        self._scan_cache.move_to_end(path)
-        if len(self._scan_cache) > _SCAN_CACHE_LIMIT:
-            self._scan_cache.popitem(last=False)
+        with self._scan_cache_lock:
+            self._scan_cache[path] = (stat.st_mtime_ns, stat.st_size, result)
+            self._scan_cache.move_to_end(path)
+            if len(self._scan_cache) > _SCAN_CACHE_LIMIT:
+                self._scan_cache.popitem(last=False)
         return result
 
     def get_or_create(self, key: str) -> Session:
@@ -1521,7 +1748,7 @@ class SessionManager:
         # of the older one -- its log_generation, its last_consolidated, its
         # metadata keys.
         with write_transaction(path):
-            last, _count, _last_ts, _first, _preview = self._scan_file(path)
+            last, *_ = self._scan_file(path)
             if last is None:
                 return False
             merged = {**(last.get("metadata") or {}), **patch}
@@ -1529,7 +1756,8 @@ class SessionManager:
         # The cached scan describes the file before this record. Drop it here
         # rather than trust the stamp, which can miss a same-size write on a
         # coarse clock.
-        self._scan_cache.pop(path, None)
+        with self._scan_cache_lock:
+            self._scan_cache.pop(path, None)
         cached = self._live(key)
         if cached is not None:
             # Blind to the patched keys: a caller often sets them on its own copy
@@ -1667,7 +1895,8 @@ class SessionManager:
         # by construction. The stamp alone is not enough: a same-size rewrite
         # can land in the same mtime tick (observed on NTFS), and serving the
         # previous listing is the unsafe direction.
-        self._scan_cache.pop(path, None)
+        with self._scan_cache_lock:
+            self._scan_cache.pop(path, None)
         session._refile_rows = False
         session._persisted_count = len(session.messages)
         session._persisted_truncations = session.truncations
@@ -1821,7 +2050,8 @@ class SessionManager:
         # A removed file is never hit (its stat fails), but a later session
         # written at the same path must start from a miss rather than from a
         # stale entry that happened to share its stamp.
-        self._scan_cache.pop(path, None)
+        with self._scan_cache_lock:
+            self._scan_cache.pop(path, None)
         removed = False
         if path.exists():
             try:
@@ -1853,6 +2083,24 @@ class SessionManager:
         if cached is not None:
             return cached
         return self._load(key)
+
+    def peek_metadata(self, key: str) -> dict[str, Any] | None:
+        """Return a session's metadata dict without parsing the whole transcript.
+
+        Checks the in-memory live copy first; otherwise reads the latest
+        metadata record from the tail of the JSONL file.
+        """
+        cached = self._live(key)
+        if cached is not None:
+            return dict(cached.metadata)
+        path = self.session_path(key)
+        if not path.is_file():
+            return None
+        record = self.read_session_metadata_record(path)
+        if record is None:
+            return None
+        meta = record.get("metadata")
+        return dict(meta) if isinstance(meta, dict) else {}
 
     def fork(self, source_key: str, *, title: str | None = None) -> "Session | None":
         """Fork ``source_key`` at its head into a new diverging child session.

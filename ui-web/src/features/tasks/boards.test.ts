@@ -263,4 +263,26 @@ describe('the task board page store', () => {
 
     expect(boards.get().threads['web:a']!.board.groups[0]!.steps[0]!.questions).toEqual([])
   })
+
+  it('periodic polls skip overlapping ticks while a boards request is in flight', async () => {
+    let releaseFirst: (v: TasksBoardsResult) => void = () => {}
+    const src = source()
+    src.boards = (includeCompleted) => {
+      calls.push(includeCompleted)
+      if (calls.length === 1) {
+        return new Promise((resolve) => { releaseFirst = resolve })
+      }
+      return Promise.resolve(answer([card('g2')]))
+    }
+    setSources({ tasks: src })
+
+    boards.start()
+    await vi.advanceTimersByTimeAsync(30_000)
+    expect(calls).toHaveLength(1)
+
+    releaseFirst(answer([card('g1')]))
+    await vi.advanceTimersByTimeAsync(0)
+    await vi.advanceTimersByTimeAsync(10_000)
+    expect(calls).toHaveLength(2)
+  })
 })

@@ -42,7 +42,7 @@ from raven.agent.task_board.board import board_to_dict, drop_turns
 from raven.agent.task_board.dispatches import dag_run_id_of, spawn_task_id_of
 from raven.agent.task_board.service import remove_unheard, reset_for
 from raven.agent.task_board.store import copy_board, load_board, save_board
-from raven.config.loader import drain_migration_notices, load_config, raven_home
+from raven.config.loader import drain_migration_notices, load_config, load_config_cached, raven_home
 from raven.config.raven import load_raven_config
 from raven.config.schema import REASONING_EFFORTS
 from raven.providers import effort_levels
@@ -264,6 +264,16 @@ async def _warm_workdir(agent_loop: "AgentLoop | None", session_key: str) -> Non
             await warm(target)
     except Exception as exc:  # noqa: BLE001 -- a warm-up never breaks a session open
         logger.debug("session: warm-up for {} failed: {}", session_key, exc)
+
+
+_ORIG_LOAD_CONFIG = load_config
+_LIST_INFLIGHT: dict[tuple[int, tuple[str, ...]], asyncio.Task[list[dict]]] = {}
+
+
+def _load_config() -> "Config":
+    if load_config is not _ORIG_LOAD_CONFIG:
+        return load_config()
+    return load_config_cached()
 
 
 def _session_model(agent_loop: "AgentLoop | None", config: "Config", session_key: str | None) -> str:
@@ -762,7 +772,7 @@ async def session_resume(
     marks (:func:`_fill_resumed_context`).
     """
     agent_loop = _safe_invoke_factory(agent_loop_factory)
-    config = load_config()
+    config = _load_config()
     session_key = params.get("session_id")
     if imported.is_imported_key(session_key):
         return await _imported_resume(session_key, config)
@@ -806,7 +816,7 @@ async def session_resume(
                 if raw is not None:
                     total = len(raw.messages)
                     view = TailView(raw.messages[-tail:], raw.metadata or {}, total, (0, 0))
-                    _fill_resumed_context(info["usage"], raw)
+                    await asyncio.to_thread(_fill_resumed_context, info["usage"], raw)
                     raw = SimpleNamespace(messages=view.messages, metadata=view.metadata, estimated=True)
             elif view is not None:
                 raw = SimpleNamespace(messages=view.messages, metadata=view.metadata)
@@ -814,7 +824,7 @@ async def session_resume(
                 raw = await asyncio.to_thread(mgr.peek, session_key)
             if raw is not None:
                 if not getattr(raw, "estimated", False):
-                    _fill_resumed_context(info["usage"], raw)
+                    await asyncio.to_thread(_fill_resumed_context, info["usage"], raw)
                 if info["running"]:
                     info["running_ms"] = _running_ms(raw.messages)
                 # The banner names what is being resumed. Read from the stored
@@ -1153,14 +1163,31 @@ async def session_list(
     Returns the SessionListResponse shape: {sessions: SessionListItem[]}.
     """
     agent_loop = _safe_invoke_factory(agent_loop_factory)
-    config = load_config()
+    config = _load_config()
     mgr = manager_for(agent_loop, config)
     channels = params.get("channels")
     if not isinstance(channels, list) or not channels:
         channels = ["tui"]
     channels = list(dict.fromkeys(channel for channel in channels if isinstance(channel, str) and channel))
-    entries = mgr.list_sessions(channels=channels)
-    _auto_archive_stale(mgr, entries)
+
+    def _scan_and_archive() -> list[dict]:
+        listed = mgr.list_sessions(channels=channels)
+        _auto_archive_stale(mgr, listed)
+        return listed
+
+    inflight_key = (id(mgr), tuple(channels))
+    task = _LIST_INFLIGHT.get(inflight_key)
+    if task is None or task.done():
+        task = asyncio.create_task(asyncio.to_thread(_scan_and_archive))
+        _LIST_INFLIGHT[inflight_key] = task
+
+        def _drop_inflight(done_task: asyncio.Task[list[dict]], key: tuple[int, tuple[str, ...]] = inflight_key) -> None:
+            if _LIST_INFLIGHT.get(key) is done_task:
+                _LIST_INFLIGHT.pop(key, None)
+
+        task.add_done_callback(_drop_inflight)
+
+    entries = list(await asyncio.shield(task))
     want_archived = bool(params.get("archived", False))
     entries = [e for e in entries if bool((e.get("metadata") or {}).get("archived")) is want_archived]
     entries.sort(key=lambda x: x.get("last_message_at") or x.get("updated_at") or "", reverse=True)

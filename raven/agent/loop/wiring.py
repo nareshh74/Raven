@@ -686,7 +686,15 @@ class WiringMixin:
         from raven.spine.turn import session_of
 
         key = origin.get("session_key") or ""
-        meta = self.sessions.get_or_create(session_of(key)).metadata if key else {}
+        if key:
+            target_key = session_of(key)
+            peek_meta = getattr(self.sessions, "peek_metadata", None)
+            if callable(peek_meta):
+                meta = peek_meta(target_key) or {}
+            else:
+                meta = self.sessions.get_or_create(target_key).metadata
+        else:
+            meta = {}
         return AutopilotPolicy.for_session(meta, self._live_config)
 
     def _turn_scope(self, *, autopilot: str | None = None, specialist_decision_binding: Any = _UNSET):
@@ -1006,11 +1014,15 @@ class WiringMixin:
         if sessions is None or self._provider_pool is None:
             return
         try:
-            record = sessions.peek(session_key)
+            peek_meta = getattr(sessions, "peek_metadata", None)
+            if callable(peek_meta):
+                metadata = peek_meta(session_key) or {}
+            else:
+                record = sessions.peek(session_key)
+                metadata = getattr(record, "metadata", None) or {}
         except Exception as exc:
             logger.debug("cannot read session {!r} to restore its model: {}", session_key, exc)
             return
-        metadata = getattr(record, "metadata", None) or {}
         model = metadata.get("model")
         if model:
             self.restore_session_model(session_key, model, metadata.get("provider"))
@@ -1026,11 +1038,15 @@ class WiringMixin:
         if sessions is None:
             return None
         try:
-            record = sessions.peek(session_key)
+            peek_meta = getattr(sessions, "peek_metadata", None)
+            if callable(peek_meta):
+                metadata = peek_meta(session_key) or {}
+            else:
+                record = sessions.peek(session_key)
+                metadata = getattr(record, "metadata", None) or {}
         except Exception as exc:
             logger.debug("cannot read session {!r} to restore its permission mode: {}", session_key, exc)
             return None
-        metadata = getattr(record, "metadata", None) or {}
         mode = metadata.get("permissions_mode")
         return mode if isinstance(mode, str) and mode else None
 
@@ -1205,7 +1221,9 @@ class WiringMixin:
 
     def session_harness_name(self, session_key: str) -> str | None:
         """The Harness this session is bound to, by name, for a client to show."""
-        held = self.sessions.get_or_create(session_key).metadata.get("harness")
+        peek_meta = getattr(self.sessions, "peek_metadata", None)
+        meta = peek_meta(session_key) if callable(peek_meta) else self.sessions.get_or_create(session_key).metadata
+        held = (meta or {}).get("harness")
         return str(held.get("name") or "") or None if isinstance(held, dict) else None
 
     def session_persona(self, session_key: str) -> "tuple[Charter, Any] | None":
@@ -1217,7 +1235,9 @@ class WiringMixin:
         held = self._session_personas.get(session_key)
         if held is not None:
             return held
-        raw = self.sessions.get_or_create(session_key).metadata.get("harness")
+        peek_meta = getattr(self.sessions, "peek_metadata", None)
+        meta = peek_meta(session_key) if callable(peek_meta) else self.sessions.get_or_create(session_key).metadata
+        raw = (meta or {}).get("harness")
         if not isinstance(raw, dict) or not isinstance(raw.get("spec"), dict):
             return None
         try:

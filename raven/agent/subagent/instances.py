@@ -137,6 +137,8 @@ class InstanceRegistry:
         self._records: dict[_Key, dict[str, Any]] | None = None
         self._pending_records: dict[_Key, dict[str, Any]] | None = None
         self._stamp: tuple[int, int] | None = None
+        self._by_session_for: dict[_Key, dict[str, Any]] | None = None
+        self._by_session: dict[str, list[dict[str, Any]]] = {}
 
     def _file_stamp(self) -> tuple[int, int] | None:
         """What the file looked like when we last read or wrote it."""
@@ -882,11 +884,30 @@ class InstanceRegistry:
                             self._pending_records = None
         return len(stale_keys)
 
+    def _session_buckets(self, loaded: dict[_Key, dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
+        with self._state_lock:
+            if self._by_session_for is loaded:
+                return self._by_session
+        by_session: dict[str, list[dict[str, Any]]] = {}
+        for rec in loaded.values():
+            sk = rec.get("sessionKey")
+            if isinstance(sk, str):
+                by_session.setdefault(sk, []).append(rec)
+        for bucket in by_session.values():
+            bucket.sort(key=lambda r: r.get("updatedAtMs") or 0, reverse=True)
+        with self._state_lock:
+            if self._records is loaded:
+                self._by_session = by_session
+                self._by_session_for = loaded
+        return by_session
+
     def list_instances(self, session_key: str | None = None) -> list[dict[str, Any]]:
         """Most-recently-used first, optionally scoped to one session."""
-        records = [dict(r) for r in self._load().values()]
+        loaded = self._load()
         if session_key is not None:
-            records = [r for r in records if r.get("sessionKey") == session_key]
+            bucket = self._session_buckets(loaded).get(session_key)
+            return [dict(r) for r in bucket] if bucket else []
+        records = [dict(r) for r in loaded.values()]
         return sorted(records, key=lambda r: r.get("updatedAtMs") or 0, reverse=True)
 
 

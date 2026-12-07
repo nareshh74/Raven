@@ -86,12 +86,10 @@ def category_of(status: str, running: bool) -> str:
 def _read_session(session_dir: Path, transcript: Path) -> Session | None:
     """The session behind one board, or ``None`` for one the page leaves out.
 
-    The transcript is scanned the way the session pickers scan it
-    (``SessionManager._scan_file``): its last metadata record is the
-    conversation as it stands, and an untitled one is named by its first
-    message, flattened to one line.
+    Reads the newest metadata record from the transcript tail and only scans the
+    head for the first user message when the conversation has no title.
     """
-    meta, _count, _last, first_user, _preview = SessionManager._scan_file(transcript)
+    meta, first_user = SessionManager.read_session_header(transcript)
     if meta is None:
         raise ValueError(f"{transcript} has no metadata record")
     key = str(meta.get("key") or "") or SessionManager.key_from_path(transcript)

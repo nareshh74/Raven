@@ -13,8 +13,11 @@ reader left to guess calls a run a restart cut off still running. The design is
 
 from __future__ import annotations
 
+import copy
 import json
 import re
+import threading
+from collections import OrderedDict
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -126,7 +129,18 @@ def _label_from_prompt(files: _NodeFiles) -> str:
         return ""
 
 
+_CACHE_LOCK = threading.Lock()
 _GRAPH_CACHE: dict[Path, tuple[tuple[int, int], dict[str, Any]]] = {}
+_SPAWN_ROW_CACHE_LIMIT = 4096
+_SPAWN_ROW_CACHE: OrderedDict[tuple[Path, str], tuple[tuple[Any, ...], dict[str, Any]]] = OrderedDict()
+
+
+def _file_stamp(path: Path) -> tuple[int, int] | None:
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    return (st.st_mtime_ns, st.st_size)
 
 
 def _graph_of(session_dir: Path, run_id: str) -> dict[str, Any]:
@@ -151,10 +165,12 @@ def _graph_of(session_dir: Path, run_id: str) -> dict[str, Any]:
     try:
         st = path.stat()
     except OSError:
-        _GRAPH_CACHE.pop(path, None)
+        with _CACHE_LOCK:
+            _GRAPH_CACHE.pop(path, None)
         return {}
     stamp = (st.st_mtime_ns, st.st_size)
-    hit = _GRAPH_CACHE.get(path)
+    with _CACHE_LOCK:
+        hit = _GRAPH_CACHE.get(path)
     if hit is not None and hit[0] == stamp:
         return hit[1]
     try:
@@ -163,8 +179,18 @@ def _graph_of(session_dir: Path, run_id: str) -> dict[str, Any]:
         return {}
     if not isinstance(graph, dict):
         graph = {}
-    _GRAPH_CACHE[path] = (stamp, graph)
+    with _CACHE_LOCK:
+        _GRAPH_CACHE[path] = (stamp, graph)
     return graph
+
+
+def dag_node_count(session_dir: Path, run_id: str) -> int | None:
+    """Count valid nodes in a DAG run's ``graph.json``, or None when unreadable."""
+    graph = _graph_of(session_dir, run_id)
+    nodes = graph.get("nodes")
+    if not isinstance(nodes, list):
+        return None
+    return sum(1 for gnode in nodes if isinstance(gnode, dict) and isinstance(gnode.get("id"), str))
 
 
 def _head(path: Path, limit: int) -> str | None:
@@ -270,10 +296,28 @@ def _task_status(statuses: list[str]) -> str:
 
 
 def _spawn_row(files: _NodeFiles, live: set[tuple[str, str]]) -> dict[str, Any]:
+    live_activity = run_activity.live(spawn_live_key(files.root, files.node_id))
+    cache_key = (files.root, files.node_id)
+    meta_stamp = _file_stamp(files.path("meta.json"))
+    err_stamp = _file_stamp(files.path("error.md"))
+    out_stamp = _file_stamp(files.path("out.md"))
+    base_stamp = (meta_stamp, err_stamp, out_stamp)
+
+    if live_activity is None:
+        with _CACHE_LOCK:
+            cached = _SPAWN_ROW_CACHE.get(cache_key)
+            if cached is not None:
+                c_stamp, c_row = cached
+                c_base, c_prompt_stamp, c_pair = c_stamp
+                if c_base == base_stamp and c_pair not in live:
+                    if c_prompt_stamp is None or _file_stamp(files.path("prompt.md")) == c_prompt_stamp:
+                        _SPAWN_ROW_CACHE.move_to_end(cache_key)
+                        return copy.deepcopy(c_row)
+
     meta = _read_meta(files)
     raw_status = str(meta.get("status") or "")
-    error_present = files.path("error.md").is_file()
-    has_output = files.path("out.md").is_file()
+    error_present = err_stamp is not None
+    has_output = out_stamp is not None
 
     status = _SPAWN_META_STATUS.get(raw_status)
     if status is None:
@@ -315,9 +359,10 @@ def _spawn_row(files: _NodeFiles, live: set[tuple[str, str]]) -> dict[str, Any]:
         "prompt_template": None,
         "files": _files_of(meta),
     }
-    _overlay_live(node, run_activity.live(spawn_live_key(files.root, files.node_id)))
+    _overlay_live(node, live_activity)
+    used_prompt = not (meta.get("task_summary") or meta.get("label"))
     task_summary = meta.get("task_summary") or meta.get("label") or _label_from_prompt(files) or None
-    return {
+    row = {
         "id": files.node_id,
         "kind": "spawn",
         "task_summary": task_summary,
@@ -329,6 +374,15 @@ def _spawn_row(files: _NodeFiles, live: set[tuple[str, str]]) -> dict[str, Any]:
         "counts": _counts([status]),
         "nodes": [node],
     }
+    if live_activity is None and status != "running" and (agent, handle) not in live:
+        prompt_stamp = _file_stamp(files.path("prompt.md")) if used_prompt else None
+        full_stamp = (base_stamp, prompt_stamp, (agent, handle))
+        with _CACHE_LOCK:
+            _SPAWN_ROW_CACHE[cache_key] = (full_stamp, copy.deepcopy(row))
+            _SPAWN_ROW_CACHE.move_to_end(cache_key)
+            if len(_SPAWN_ROW_CACHE) > _SPAWN_ROW_CACHE_LIMIT:
+                _SPAWN_ROW_CACHE.popitem(last=False)
+    return row
 
 
 def spawn_rows(session_dir: Path, only_id: str | None, *, live: set[tuple[str, str]]) -> list[dict[str, Any]]:

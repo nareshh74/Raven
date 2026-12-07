@@ -165,3 +165,66 @@ async def test_subagents_list_does_its_disk_work_on_a_worker_and_keeps_its_shape
     assert set(result) == {"rows"} and result["rows"]
     row = result["rows"][0]
     assert {"name", "configured", "enabled", "preset"} <= set(row)
+
+
+# -- session.list & metadata peek -------------------------------------------
+
+
+async def test_session_list_offloads_scan_off_event_loop(monkeypatch, tmp_path) -> None:
+    from raven.rpc.methods import session as session_module
+    from raven.session.manager import SessionManager
+
+    main = threading.get_ident()
+    mgr = SessionManager(tmp_path)
+    s = mgr.get_or_create("tui:one")
+    s.add_message("user", "hello")
+    mgr.save(s)
+
+    seen: list[bool] = []
+    real_list = mgr.list_sessions
+
+    def slow_list(*args, **kwargs):
+        seen.append(threading.get_ident() != main)
+        time.sleep(BLOCK_S)
+        return real_list(*args, **kwargs)
+
+    monkeypatch.setattr(mgr, "list_sessions", slow_list)
+    monkeypatch.setattr(session_module, "manager_for", lambda loop, cfg: mgr)
+    monkeypatch.setattr(session_module, "_auto_archive_stale", lambda m, e: None)
+
+    result, ticks = await _ticks_while(session_module.session_list({"channels": ["tui"]}))
+
+    assert seen == [True]
+    assert ticks >= 10
+    assert [row["id"] for row in result["sessions"]] == ["tui:one"]
+
+
+def test_metadata_readers_use_peek_metadata_without_full_transcript_load(tmp_path, monkeypatch) -> None:
+    from raven.agent import knowledge_scope, session_effort
+    from raven.agent.workdir import WorkdirPolicy, WorkdirResolver
+    from raven.session.manager import SessionManager
+
+    home = tmp_path / "home"
+    proj = tmp_path / "proj"
+    home.mkdir()
+    proj.mkdir()
+
+    mgr = SessionManager(home)
+    sess = mgr.get_or_create("tui:readers")
+    sess.add_message("user", "hello " + ("z" * 4000))
+    sess.metadata[knowledge_scope.METADATA_KEY] = ["kb-alpha"]
+    sess.metadata[session_effort.METADATA_KEY] = "high"
+    sess.metadata["workdir"] = str(proj)
+    mgr.save(sess)
+    mgr.invalidate("tui:readers")
+
+    def _forbid_load(*args, **kwargs):
+        raise AssertionError("metadata readers must not trigger full transcript _load")
+
+    monkeypatch.setattr(mgr, "_load", _forbid_load)
+
+    assert knowledge_scope.read(mgr, "tui:readers") == ("kb-alpha",)
+    assert session_effort.read(mgr, "tui:readers") == "high"
+    resolver = WorkdirResolver(WorkdirPolicy.LAUNCH_DIR, agent_home=home, sessions=mgr)
+    assert resolver._persisted("tui:readers") == proj.resolve()
+

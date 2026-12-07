@@ -1857,3 +1857,51 @@ async def test_tasks_list_offloads_blocking_scan_from_event_loop(
 
     assert result == {"tasks": []}
     assert ticks >= 3, f"event loop stalled during tasks_list (ticks={ticks})"
+
+
+def test_terminal_spawn_row_is_cached_until_files_change(tmp_path, monkeypatch):
+    """Completed spawn rows should be served from stamp-validated cache without re-reading JSON."""
+    from raven.agent.subagent import task_rows as tr
+    from raven.agent.subagent.dag_store import REGISTRY_FILENAME
+    from raven.agent.subagent.history import nodes_root, session_history_root
+
+    sdir = tmp_path / "web" / "s1"
+    hist = session_history_root(sdir)
+    hist.mkdir(parents=True, exist_ok=True)
+    nroot = nodes_root(sdir)
+    nroot.mkdir(parents=True, exist_ok=True)
+    (hist / REGISTRY_FILENAME).write_text(
+        json.dumps({"nodes": {"n1": {"kind": "spawn", "started_at_ms": 100}}}), encoding="utf-8"
+    )
+    meta_path = nroot / "n1.meta.json"
+    meta_path.write_text(
+        json.dumps({"status": "completed", "agent": "Raven", "handle": "h1", "task_summary": "v1", "started_at_ms": 100, "ended_at_ms": 200}),
+        encoding="utf-8",
+    )
+    (nroot / "n1.out.md").write_text("done", encoding="utf-8")
+
+    read_calls = 0
+    real_read_meta = tr._read_meta
+
+    def _counting_read_meta(files):
+        nonlocal read_calls
+        read_calls += 1
+        return real_read_meta(files)
+
+    monkeypatch.setattr(tr, "_read_meta", _counting_read_meta)
+
+    r1 = tr.spawn_rows(sdir, None, live=set())
+    r2 = tr.spawn_rows(sdir, None, live=set())
+    assert read_calls == 1
+    assert r1[0]["task_summary"] == "v1"
+    assert r2[0]["task_summary"] == "v1"
+
+    # Mutating meta.json invalidates the cache immediately.
+    meta_path.write_text(
+        json.dumps({"status": "completed", "agent": "Raven", "handle": "h1", "task_summary": "v2-updated", "started_at_ms": 100, "ended_at_ms": 250}),
+        encoding="utf-8",
+    )
+    r3 = tr.spawn_rows(sdir, None, live=set())
+    assert read_calls == 2
+    assert r3[0]["task_summary"] == "v2-updated"
+
