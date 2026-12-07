@@ -192,7 +192,7 @@ pub fn extract_explicit_skill_ids(prompt: &str, valid_ids: &HashSet<String>) -> 
 fn explicit_ref_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"(?:^|[\s(\[{,:;])([/$])([a-zA-Z0-9][a-zA-Z0-9._-]{0,80}(?:/[a-zA-Z0-9][a-zA-Z0-9._-]{0,80})?)\b").unwrap()
+        Regex::new(r#"(?:^|[\s(\[{,:;"'])([/$])([a-zA-Z0-9][a-zA-Z0-9._-]{0,80}(?:/[a-zA-Z0-9][a-zA-Z0-9._-]{0,80})?)\b"#).unwrap()
     })
 }
 

@@ -1927,6 +1927,61 @@ fn test_review_collision_reads_and_gates_use_routed_identity() {
 }
 
 #[test]
+fn test_copilot_skill_tool_and_quoted_slash_activate_gated_skill() {
+    let tmp = tempdir().unwrap();
+    let (release, db) = build_fixture_release(tmp.path());
+    let opts = HookOptions::default();
+
+    let denied = handle_hook(
+        "copilot",
+        "preToolUse",
+        &json!({"sessionId": "s-skill", "cwd": tmp.path(), "toolName": "bash", "toolArgs": {"command": "git push origin feat"}}).to_string(),
+        &release,
+        &db,
+        &opts,
+    )
+    .unwrap();
+    assert_eq!(denied["permissionDecision"], "deny");
+
+    handle_hook(
+        "copilot",
+        "postToolUse",
+        &json!({
+            "sessionId": "s-skill",
+            "cwd": tmp.path(),
+            "toolName": "skill",
+            "toolArgs": {"skill": "ship"},
+            "toolResult": {"resultType": "success"}
+        })
+        .to_string(),
+        &release,
+        &db,
+        &opts,
+    )
+    .unwrap();
+
+    let allowed = handle_hook(
+        "copilot",
+        "preToolUse",
+        &json!({"sessionId": "s-skill", "cwd": tmp.path(), "toolName": "bash", "toolArgs": {"command": "git push origin feat"}}).to_string(),
+        &release,
+        &db,
+        &opts,
+    )
+    .unwrap();
+    assert_ne!(allowed["permissionDecision"], "deny");
+
+    let valid: std::collections::HashSet<String> = ["ship".to_string()].into_iter().collect();
+    assert_eq!(
+        raven_skillpack::router::extract_explicit_skill_ids(
+            r#"The user explicitly invoked the "/ship" skill."#,
+            &valid
+        ),
+        vec!["ship".to_string()]
+    );
+}
+
+#[test]
 fn test_home_flag_isolates_default_db_across_all_subcommands() {
     let tmp = tempdir().unwrap();
     let (release, _db) = build_fixture_release(tmp.path());
