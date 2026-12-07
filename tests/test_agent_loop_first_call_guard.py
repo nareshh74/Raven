@@ -243,3 +243,70 @@ async def test_the_stalled_awaitable_is_cancelled_not_left_running():
     assert await guard.stage("x", slow(), iteration=1, fallback=None) is None
     await asyncio.sleep(0.4)
     assert finished == []
+
+
+@pytest.mark.asyncio
+async def test_fold_followed_by_stalled_strategy_binds_refusal_to_provider_tools(workspace):
+    """If the fold drops tool_search on a hook-narrowed list and a later strategy
+    stalls, FirstCallGuard sends the pre-strategy list (with tool_search still
+    present) to the provider, so tool_call(name='tool_search') must match that
+    provider list rather than the abandoned fold output."""
+    from raven.agent.tools.tool_search import TOOL_CALL_NAME, TOOL_SEARCH_NAME
+    from raven.config.schema import ToolSearchConfig
+    from raven.providers.base import ToolCallRequest
+
+    class _NarrowToSearchAndCall(AgentHook):
+        async def before_iteration(self, ctx: AgentHookContext) -> HookDecision:
+            keep = {"read_file", TOOL_SEARCH_NAME, TOOL_CALL_NAME}
+            return HookDecision(modified_tools=[t for t in ctx.tools if (t.get("function") or {}).get("name") in keep])
+
+    class _InvokesMetaThenStops(LLMProvider):
+        def __init__(self) -> None:
+            super().__init__(api_key="test")
+            self.generation = GenerationSettings(timeout=600.0, first_byte_timeout=0.05)
+            self.calls = 0
+            self.asked_tools: list[Any] = []
+            self.tool_results: list[str] = []
+
+        def get_default_model(self) -> str:
+            return "stub"
+
+        _CHAT_RETRY_DELAYS = ()
+
+        async def chat(self, messages, tools=None, model=None, max_tokens=4096, temperature=0.7, **_):
+            self.calls += 1
+            self.asked_tools.append(tools)
+            if self.calls == 1:
+                return LLMResponse(
+                    content="",
+                    tool_calls=[ToolCallRequest(id="tc-1", name=TOOL_CALL_NAME, arguments={"name": TOOL_SEARCH_NAME})],
+                    finish_reason="tool_calls",
+                )
+            self.tool_results = [str(m.get("content", "")) for m in messages if m.get("role") == "tool"]
+            return LLMResponse(content="done", finish_reason="stop")
+
+        async def chat_stream(self, *args, **kwargs):  # pragma: no cover
+            raise NotImplementedError
+
+    provider = _InvokesMetaThenStops()
+    agent = AgentLoop(
+        provider=provider,
+        workspace=workspace,
+        model="stub",
+        policy=TurnPolicy(max_iterations=4),
+        tools=ToolWiring(
+            restrict_to_workspace=True,
+            tool_search_config=ToolSearchConfig(enabled=True, compaction_threshold=2),
+        ),
+        host=HostWiring(hooks=[_NarrowToSearchAndCall()]),
+        engine=EngineWiring(strategies=StrategyRegistry([_StallingStrategy()])),
+    )
+
+    out = await asyncio.wait_for(_turn(agent), 20)
+    assert out is not None and out[0] == "done"
+    # Provider received the pre-strategy fallback list, which kept tool_search.
+    sent_names = {(t.get("function") or {}).get("name") for t in (provider.asked_tools[0] or [])}
+    assert TOOL_SEARCH_NAME in sent_names
+    assert TOOL_CALL_NAME in sent_names
+    assert provider.tool_results
+    assert "Call 'tool_search' directly as a top-level tool instead." in provider.tool_results[0]

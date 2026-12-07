@@ -2864,11 +2864,13 @@ class TurnPathMixin:
                             duration_ms = int((time.monotonic() - tool_t0) * 1000)
                         else:
                             from raven.agent.subagent.delegate import current_delegate
+                            from raven.agent.tools.tool_search import bind_request_search_visibility
 
                             table_before = current_delegate()
-                            result = await self.tools.execute(
-                                tool_call.name, tool_call.arguments, run_meta=tool_call.run_meta
-                            )
+                            with bind_request_search_visibility(call_tools):
+                                result = await self.tools.execute(
+                                    tool_call.name, tool_call.arguments, run_meta=tool_call.run_meta
+                                )
                             duration_ms = int((time.monotonic() - tool_t0) * 1000)
                             if _ap_guard is not None:
                                 _ap_guard.note_result(produced_name, tool_call.arguments, result)

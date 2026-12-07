@@ -34,7 +34,10 @@ and the fold on ``tools.tool_search.enabled``.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
+from collections.abc import Iterator
+from contextvars import ContextVar
 from itertools import zip_longest
 from typing import TYPE_CHECKING, Any, NamedTuple
 
@@ -88,6 +91,24 @@ TOOL_SEARCH_NAME: str = "tool_search"
 # The meta-tools. Never cataloged; ``tool_call`` is registered whether or not
 # the fold is on, ``tool_search`` only when it is (see ``ToolSearchStrategy``).
 META_TOOL_NAMES: frozenset[str] = frozenset({TOOL_SEARCH_NAME, TOOL_CALL_NAME})
+
+# Per-dispatch observation of whether the final provider request actually
+# exposed ``tool_search``. Bound around tool execution in ``turn_path`` from
+# the final ``call_tools`` after all strategies and ``FirstCallGuard`` have
+# settled, and always reset on exit. ``None`` means no dispatch scope is active
+# (fall back to ``ToolSearchController.search_visible()``).
+_REQUEST_SEARCH_EXPOSED: ContextVar[bool | None] = ContextVar("tool_search_request_exposed", default=None)
+
+
+@contextlib.contextmanager
+def bind_request_search_visibility(tools: list[dict[str, Any]] | None) -> Iterator[None]:
+    """Bind whether ``tool_search`` was exposed in the final ``call_tools`` sent to the model."""
+    exposed = bool(tools) and any(_schema_name(t) == TOOL_SEARCH_NAME for t in tools)
+    token = _REQUEST_SEARCH_EXPOSED.set(exposed)
+    try:
+        yield
+    finally:
+        _REQUEST_SEARCH_EXPOSED.reset(token)
 
 
 def _forwarded_arguments(raw: Any) -> dict[str, Any] | None:
@@ -294,15 +315,35 @@ class ToolSearchController:
         if not isinstance(name, str):
             return _Target(None, "Error: 'name' must be a string naming a tool.")
         if name in META_TOOL_NAMES:
-            return _Target(None, f"Error: '{name}' cannot be invoked via tool_call.")
+            if name == TOOL_SEARCH_NAME:
+                if self._search_exposed_to_model():
+                    guidance = f" Call '{TOOL_SEARCH_NAME}' directly as a top-level tool instead."
+                else:
+                    guidance = f" '{TOOL_SEARCH_NAME}' is not enabled in this turn."
+            else:
+                guidance = f" Call '{name}' directly with a target tool name instead."
+            return _Target(None, f"Error: '{name}' cannot be invoked via tool_call.{guidance}")
         tool = self._registry.get(name)
         if tool is None or not self._registry.offers(tool):
             refusal = self._registry.unavailable_refusal(name)
             if refusal is not None:
                 return _Target(None, refusal)
-            tail = " -- tool_search lists what is currently loaded" if self.search_visible() else ""
+            tail = " -- tool_search lists what is currently loaded" if self._search_exposed_to_model() else ""
             return _Target(None, absent_tool_error(name, tail=tail))
         return _Target(tool, None)
+
+    def _search_exposed_to_model(self) -> bool:
+        """Whether the model actually received ``tool_search`` on the current request.
+
+        Prefers the scoped binding from :func:`bind_request_search_visibility`
+        (built from the final ``call_tools`` after all strategies and
+        ``FirstCallGuard`` have settled), falling back to :meth:`search_visible`
+        for direct registry/controller calls outside a turn dispatch.
+        """
+        observed = _REQUEST_SEARCH_EXPOSED.get()
+        if observed is not None:
+            return observed
+        return self.search_visible()
 
     def search_visible(self) -> bool:
         """Whether ``tool_search`` reaches the model's tool list this turn.
