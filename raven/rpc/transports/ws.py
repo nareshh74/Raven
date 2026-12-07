@@ -202,6 +202,9 @@ class WsGateway:
         # and base64-inside-JSON costs a third more wire and a decode per frame.
         if isinstance(frame, bytes | bytearray):
             for ws in list(self._sockets):
+                if getattr(ws, "closed", False):
+                    self._sockets.discard(ws)
+                    continue
                 try:
                     await ws.send_bytes(bytes(frame))
                 except Exception:
@@ -209,6 +212,9 @@ class WsGateway:
             return
         data = json.dumps(frame, ensure_ascii=False)
         for ws in list(self._sockets):
+            if getattr(ws, "closed", False):
+                self._sockets.discard(ws)
+                continue
             try:
                 await ws.send_str(data)
             except Exception:
@@ -705,7 +711,10 @@ class WsGateway:
         # and it capped them by killing the socket, which reached the page as a
         # reconnect rather than as a reason. Derived so that raising one limit
         # can never again leave the other behind.
-        ws = web.WebSocketResponse(heartbeat=30, max_msg_size=frame_ceiling_for_upload())
+        # Disable permessage-deflate: for frames >4 KiB aiohttp spawns an
+        # unmonitored background compression task that leaks an unretrieved
+        # ClientConnectionResetError if the client disconnects mid-send.
+        ws = web.WebSocketResponse(heartbeat=30, max_msg_size=frame_ceiling_for_upload(), compress=False)
         await ws.prepare(request)
         self._sockets.add(ws)
         logger.info("serve: ws client connected ({} active)", len(self._sockets))
@@ -773,6 +782,8 @@ class WsGateway:
                     "error": {"code": -32603, "message": "internal_error", "data": {"detail": str(e)}},
                 }
             )
+        if getattr(ws, "closed", False):
+            return
         try:
             await ws.send_str(payload)
         except Exception as e:  # noqa: BLE001 — client gone mid-send; nothing to answer

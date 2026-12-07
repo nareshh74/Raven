@@ -84,7 +84,7 @@ def _live_exec_extra_deny() -> list[str] | None:
     return exec_extra_deny_patterns(_LIVE_CONFIG)
 
 
-_SOFT_DEADLINE_GRACE_S = 45.0
+_SOFT_DEADLINE_GRACE_S = 120.0
 _SOFT_DEADLINE_RATIO = 0.85
 _SOFT_DEADLINE_MIN_LIMIT_S = 30.0
 _SOFT_DEADLINE_INSTRUCTION = (
@@ -571,7 +571,11 @@ class RavenLoopBackend:
                     if deadline.expired():
                         raise TimeoutError
                 except TimeoutError as exc:
-                    if not deadline.expired():
+                    # Wrap-up caps llm_deadline slightly before the outer timeout,
+                    # so LLMDeadlineExceeded after soft_deadline is a subagent timeout.
+                    if not deadline.expired() and not (
+                        isinstance(exc, LLMDeadlineExceeded) and soft_deadline.is_set()
+                    ):
                         if isinstance(exc, LLMDeadlineExceeded):
                             await reap()
                         raise
