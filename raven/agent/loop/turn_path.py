@@ -10,7 +10,7 @@ import hashlib
 from typing import TYPE_CHECKING
 
 from raven.agent import turn_clock
-from raven.agent.autopilot import AUTO_ASK_PREEMPT, CIRCUIT_BREAKER_MESSAGE
+from raven.agent.autopilot import AUTO_ASK_LIMIT_MESSAGE, AUTO_ASK_PREEMPT, CIRCUIT_BREAKER_MESSAGE
 from raven.agent.context.silence import is_silence, reads_loose_silence, teaches_silence
 from raven.agent.loop._shared import (
     _ABORTED_ACTION_REPLY,
@@ -2815,7 +2815,11 @@ class TurnPathMixin:
                             params = forward(call_args) if forward is not None else call_args
                             preempted = _ww.preempt_owner_ask(watch_state, params)
                             if not preempted and (_ap := _autopilot_guard()) is not None:
-                                preempted = _ap.preempt_ask()
+                                gate_reason = params.get("gate_reason") if isinstance(params, dict) else None
+                                blocked_target = params.get("blocked_target") if isinstance(params, dict) else None
+                                preempted = _ap.preempt_ask(
+                                    gate_reason=gate_reason, blocked_target=blocked_target
+                                )
                         # Not asked of a preempted call: the branch below wins, so
                         # the refusal would be spent on something the model never sees.
                         stalled_verdict, stalled_answer = (
@@ -2828,13 +2832,21 @@ class TurnPathMixin:
                             # The owner registered this answer so they would not be
                             # asked for it; the question never reaches them, and the
                             # reply arrives where the model expected the owner's.
-                            result = (
-                                preempted if _ap_guard is not None and preempted == AUTO_ASK_PREEMPT
-                                else "This question was not sent to the owner."
+                            is_auto_preempt = _ap_guard is not None and preempted in (
+                                AUTO_ASK_PREEMPT,
+                                AUTO_ASK_LIMIT_MESSAGE,
                             )
+                            result = preempted if is_auto_preempt else "This question was not sent to the owner."
                             watch_note = preempted
                             duration_ms = int((time.monotonic() - tool_t0) * 1000)
-                        elif _ap_guard is not None and _ap_guard.tripped(tool_call.name, tool_call.arguments):
+                            if is_auto_preempt and _ap_guard.ask_preempt_exhausted():
+                                stalled_tool = produced_name
+                        elif stalled_verdict is NoProgressAction.END_TURN:
+                            result = stalled_answer
+                            watch_note = ""
+                            duration_ms = int((time.monotonic() - tool_t0) * 1000)
+                            stalled_tool = tool_call.name
+                        elif _ap_guard is not None and _ap_guard.tripped(produced_name, tool_call.arguments):
                             result = CIRCUIT_BREAKER_MESSAGE
                             watch_note = ""
                             duration_ms = int((time.monotonic() - tool_t0) * 1000)
@@ -2850,8 +2862,6 @@ class TurnPathMixin:
                             result = stalled_answer
                             watch_note = ""
                             duration_ms = int((time.monotonic() - tool_t0) * 1000)
-                            if stalled_verdict is NoProgressAction.END_TURN:
-                                stalled_tool = tool_call.name
                         else:
                             from raven.agent.subagent.delegate import current_delegate
 
@@ -2861,7 +2871,7 @@ class TurnPathMixin:
                             )
                             duration_ms = int((time.monotonic() - tool_t0) * 1000)
                             if _ap_guard is not None:
-                                _ap_guard.note_result(tool_call.name, tool_call.arguments, result)
+                                _ap_guard.note_result(produced_name, tool_call.arguments, result)
                             # The result itself is left alone: the note is the
                             # system's own line and is placed by add_tool_result AFTER
                             # the untrusted fence closes, so the model reads it as this
@@ -3657,7 +3667,7 @@ class TurnPathMixin:
                 # read the reply the turn keeps: after a continuation, the whole
                 # answer rather than the last call's fragment of it.
                 # Autopilot: a plain-text permission-seeking tail gets one deterministic
-                # continuation (shared budget with ask_user preemption; no LLM judge).
+                # continuation (independent from ask_user preemption; no LLM judge).
                 # Decided before the draft is released, so the reader never sees the
                 # reply that is being bounced.
                 if (
@@ -5121,27 +5131,39 @@ class TurnPathMixin:
 
         message_tool = self.tools.get("message")
         answered = message_tool.answered_calls_in_turn if isinstance(message_tool, MessageTool) else frozenset()
+        _ap_guard = _autopilot_guard()
+        autopilot_mode = _ap_guard.policy.mode if _ap_guard is not None else "balanced"
+        from raven.permissions.turn import unanswered_lines
 
-        task = asyncio.create_task(
-            run_post_turn(
-                board,
-                session_key=key,
-                call=call,
-                window=list(window),
-                dispatches=dispatches,
-                turn_at=turn_at,
-                turn_id=turn_id,
-                now_ms=board.now_ms,
-                generation=board.generation(key),
-                reply_rows=turn_added,
-                delegated=[handle] if (handle := delegated_handle(delegated)) else [],
-                moved_on=moved_on,
-                opening=opening,
-                mid_turn_messages=[m for m in turn_added if m.get(_MID_TURN_USER_KEY)],
-                answered_message_calls=answered,
-                summarize=summarize,
-            )
+        has_active_gate = bool(
+            (_ap_guard is not None and _ap_guard.has_active_gate()) or unanswered_lines()
         )
+        board_generation = board.generation(key)
+
+        async def _run_with_autopilot_context() -> Any:
+            from raven.agent.task_board.board import update_context_scope
+
+            with update_context_scope(autopilot_mode=autopilot_mode, has_active_gate=has_active_gate):
+                return await run_post_turn(
+                    board,
+                    session_key=key,
+                    call=call,
+                    window=list(window),
+                    dispatches=dispatches,
+                    turn_at=turn_at,
+                    turn_id=turn_id,
+                    now_ms=board.now_ms,
+                    generation=board_generation,
+                    reply_rows=turn_added,
+                    delegated=[handle] if (handle := delegated_handle(delegated)) else [],
+                    moved_on=moved_on,
+                    opening=opening,
+                    mid_turn_messages=[m for m in turn_added if m.get(_MID_TURN_USER_KEY)],
+                    answered_message_calls=answered,
+                    summarize=summarize,
+                )
+
+        task = asyncio.create_task(_run_with_autopilot_context())
         self._consolidation_tasks.add(task)
         task.add_done_callback(self._consolidation_tasks.discard)
 
