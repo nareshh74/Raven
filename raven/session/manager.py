@@ -348,6 +348,7 @@ class Session:
     messages: list[dict[str, Any]] = field(default_factory=list)
     created_at: datetime = field(default_factory=datetime.now)
     updated_at: datetime = field(default_factory=datetime.now)
+    metadata_updated_at: datetime | None = None
     metadata: dict[str, Any] = field(default_factory=dict)
     last_consolidated: int = 0  # Number of messages already consolidated to files
     # Bumped by every truncation. A background reader that sliced this list and
@@ -776,6 +777,7 @@ def read_session_file(path: Path, key: str) -> Session | None:
         metadata = {}
         created_at = None
         updated_at = None
+        metadata_updated_at = None
         last_consolidated = 0
         pending_clarification = None
         revision: tuple[str, int, str | None] | None = None
@@ -815,6 +817,7 @@ def read_session_file(path: Path, key: str) -> Session | None:
                     metadata = data.get("metadata", {})
                     created_at = datetime.fromisoformat(data["created_at"]) if data.get("created_at") else None
                     updated_at = data.get("updated_at")
+                    metadata_updated_at = data.get("metadata_updated_at")
                     last_consolidated = data.get("last_consolidated", 0)
                     pending_clarification = data.get("pending_clarification")
                     revision = _stored_revision(data)
@@ -838,6 +841,7 @@ def read_session_file(path: Path, key: str) -> Session | None:
             messages=messages,
             created_at=created_at or datetime.now(),
             updated_at=_saved_time(updated_at) or datetime.now(),
+            metadata_updated_at=_saved_time(metadata_updated_at),
             metadata=metadata,
             last_consolidated=last_consolidated,
             pending_clarification=pending_clarification,
@@ -1752,7 +1756,16 @@ class SessionManager:
             if last is None:
                 return False
             merged = {**(last.get("metadata") or {}), **patch}
-            locked_append(path, [json.dumps({**last, "metadata": merged}, ensure_ascii=False)])
+            now = datetime.now()
+            locked_append(
+                path,
+                [
+                    json.dumps(
+                        {**last, "metadata_updated_at": now.isoformat(), "metadata": merged},
+                        ensure_ascii=False,
+                    )
+                ],
+            )
         # The cached scan describes the file before this record. Drop it here
         # rather than trust the stamp, which can miss a same-size write on a
         # coarse clock.
@@ -1764,6 +1777,8 @@ class SessionManager:
             # first, and the patch has just put them on disk.
             unchanged = _unchanged_but_for(cached, patch.keys())
             cached.metadata.update(patch)
+            if cached.metadata_updated_at is None or now > cached.metadata_updated_at:
+                cached.metadata_updated_at = now
             # These keys are on disk now, so they are no longer this copy's
             # unsaved opinion: left out of the baseline the patch reads as a
             # local change on every later save and is asserted again over
@@ -1836,6 +1851,11 @@ class SessionManager:
                 self._refuse_second_writer(session, written)
             last = None if written is None else written[0]
             session.metadata = self._metadata_to_write(session, last)
+            disk_meta_updated_at = None if last is None else _saved_time(last.get("metadata_updated_at"))
+            if disk_meta_updated_at is not None and (
+                session.metadata_updated_at is None or disk_meta_updated_at > session.metadata_updated_at
+            ):
+                session.metadata_updated_at = disk_meta_updated_at
             _took_in(session, before, written)
             rewrite = (
                 len(session.messages) < session._persisted_count
@@ -1850,22 +1870,22 @@ class SessionManager:
                 # the scope it last saw nor the one on disk may name it.
                 _move_past(session, session._persisted_revision, disk_scope)
                 messages = _filed_rows(session.messages)
-            metadata_line = json.dumps(
-                {
-                    "_type": "metadata",
-                    "key": session.key,
-                    "created_at": session.created_at.isoformat(),
-                    "updated_at": session.updated_at.isoformat(),
-                    "metadata": session.metadata,
-                    "last_consolidated": session.last_consolidated,
-                    "log_id": session.log_id,
-                    "log_generation": session.log_generation,
-                    "log_started_at": session.log_started_at,
-                    # Personalization: persist clarification wait-state across restarts
-                    "pending_clarification": session.pending_clarification,
-                },
-                ensure_ascii=False,
-            )
+            metadata_record: dict[str, Any] = {
+                "_type": "metadata",
+                "key": session.key,
+                "created_at": session.created_at.isoformat(),
+                "updated_at": session.updated_at.isoformat(),
+                "metadata": session.metadata,
+                "last_consolidated": session.last_consolidated,
+                "log_id": session.log_id,
+                "log_generation": session.log_generation,
+                "log_started_at": session.log_started_at,
+                # Personalization: persist clarification wait-state across restarts
+                "pending_clarification": session.pending_clarification,
+            }
+            if session.metadata_updated_at is not None:
+                metadata_record["metadata_updated_at"] = session.metadata_updated_at.isoformat()
+            metadata_line = json.dumps(metadata_record, ensure_ascii=False)
 
             if rewrite:
                 lines = [metadata_line]
@@ -2256,6 +2276,7 @@ class SessionManager:
                     "key": key,
                     "created_at": data.get("created_at"),
                     "updated_at": data.get("updated_at"),
+                    "metadata_updated_at": data.get("metadata_updated_at"),
                     # The newest visible conversation entry. Runtime-origin
                     # and delegated rows count because they change the Session,
                     # unless the turn they opened ended silent.

@@ -3085,7 +3085,7 @@ def test_save_invalidates_the_scan_cache_when_the_stamp_would_not_change(tmp_pat
     assert listed[0]["message_count"] == 1
 
 
-def test_append_metadata_patch_invalidates_the_scan_cache(tmp_path: Path):
+def test_append_metadata_patch_invalidates_the_scan_cache(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     """A patch is visible to the very next listing, even on a colliding stamp.
 
     An append always changes the size, so the stamp alone would usually notice
@@ -3101,10 +3101,19 @@ def test_append_metadata_patch_invalidates_the_scan_cache(tmp_path: Path):
     manager.list_sessions()
     cached = manager._scan_cache[path]
 
+    patch_time = datetime(2026, 6, 10, 12, 34, 56, 789012)
+
+    class FixedDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return patch_time
+
+    monkeypatch.setattr(manager_mod, "datetime", FixedDatetime)
+
     patch = {"archived": True}
     last = manager._scan_file(path)[0]
     merged = {**(last.get("metadata") or {}), **patch}
-    line = json.dumps({**last, "metadata": merged}, ensure_ascii=False)
+    line = json.dumps({**last, "metadata_updated_at": patch_time.isoformat(), "metadata": merged}, ensure_ascii=False)
     appended_size = path.stat().st_size + len((line + "\n").encode("utf-8"))
     appended_mtime = cached[0] + 1_000_000_000
     manager._scan_cache[path] = (appended_mtime, appended_size, cached[2])
@@ -3116,6 +3125,74 @@ def test_append_metadata_patch_invalidates_the_scan_cache(tmp_path: Path):
 
     [listed] = manager.list_sessions()
     assert listed["metadata"].get("archived") is True
+    assert listed["metadata_updated_at"] == patch_time.isoformat()
+    assert listed["updated_at"] == last["updated_at"]
+
+
+def test_append_metadata_patch_stamps_metadata_freshness_without_moving_activity_recency(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Sequential metadata patches stamp fresh metadata_updated_at without bumping
+    activity-based updated_at or hijacking find_most_recent_chat_id / list ordering."""
+    t0 = datetime(2026, 6, 10, 10, 0, 0, 100000)
+    t_newer = datetime(2026, 6, 10, 10, 2, 0, 100000)
+    t1 = datetime(2026, 6, 10, 10, 5, 0, 200000)
+    t2 = datetime(2026, 6, 10, 10, 10, 0, 300000)
+    clock = iter([t1, t2])
+
+    class SteppingDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return next(clock)
+
+    manager = SessionManager(tmp_path)
+    older = manager.get_or_create("tui:older")
+    older.add_message("user", "hello")
+    older.updated_at = t0
+    manager.save(older)
+
+    newer = manager.get_or_create("tui:newer")
+    newer.add_message("user", "latest")
+    newer.updated_at = t_newer
+    manager.save(newer)
+
+    other_client = SessionManager(tmp_path)
+    stale_copy = other_client.get_or_create("tui:older")
+    assert stale_copy.updated_at == t0
+
+    monkeypatch.setattr(manager_mod, "datetime", SteppingDatetime)
+
+    assert manager.append_metadata_patch("tui:older", {"autopilot_mode": "auto"}) is True
+    assert older.updated_at == t0
+    assert older.metadata_updated_at == t1
+    path = manager.session_path("tui:older")
+    records = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    meta_records = [r for r in records if r.get("_type") == "metadata"]
+    assert meta_records[-1]["updated_at"] == t0.isoformat()
+    assert meta_records[-1]["metadata_updated_at"] == t1.isoformat()
+    assert meta_records[-1]["metadata"]["autopilot_mode"] == "auto"
+
+    assert manager.append_metadata_patch("tui:older", {"pinned": True}) is True
+    assert older.updated_at == t0
+    assert older.metadata_updated_at == t2
+    records = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    meta_records = [r for r in records if r.get("_type") == "metadata"]
+    assert meta_records[-1]["updated_at"] == t0.isoformat()
+    assert meta_records[-1]["metadata_updated_at"] == t2.isoformat()
+    assert meta_records[-1]["metadata_updated_at"] != meta_records[-2]["metadata_updated_at"]
+    assert meta_records[-1]["metadata"]["pinned"] is True
+
+    assert manager.find_most_recent_chat_id("tui") == "newer"
+    assert [row["key"] for row in manager.list_sessions(channel="tui")] == ["tui:newer", "tui:older"]
+
+    other_client.save(stale_copy)
+    assert stale_copy.updated_at == t0
+    assert stale_copy.metadata_updated_at == t2
+    reloaded = SessionManager(tmp_path).peek("tui:older")
+    assert reloaded is not None
+    assert reloaded.updated_at == t0
+    assert reloaded.metadata_updated_at == t2
+    assert reloaded.metadata["pinned"] is True
 
 
 def test_a_session_recreated_after_delete_is_scanned_fresh(tmp_path: Path):

@@ -8,11 +8,13 @@ changed.
 
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import copy
 import secrets
 import unicodedata
 from collections import Counter
-from collections.abc import Callable, Collection, Mapping, Sequence, Set
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence, Set
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -24,6 +26,41 @@ TITLE_WORDS = 20
 GROUP_SUMMARY_WORDS = 100
 QUESTION_WORDS = 100
 _SNIPPET = 24
+
+
+@dataclass(frozen=True)
+class UpdateContext:
+    """Turn-scoped autopilot context for post-turn Task Board transitions."""
+
+    autopilot_mode: str = "balanced"
+    has_active_gate: bool = False
+
+
+_UPDATE_CONTEXT: contextvars.ContextVar[UpdateContext | None] = contextvars.ContextVar(
+    "task_board_update_context", default=None
+)
+
+
+@contextlib.contextmanager
+def update_context_scope(*, autopilot_mode: str = "balanced", has_active_gate: bool = False) -> Iterator[UpdateContext]:
+    ctx = UpdateContext(autopilot_mode=autopilot_mode, has_active_gate=has_active_gate)
+    token = _UPDATE_CONTEXT.set(ctx)
+    try:
+        yield ctx
+    finally:
+        _UPDATE_CONTEXT.reset(token)
+
+
+def _resolved_context(autopilot_mode: str | None, has_active_gate: bool | None) -> tuple[str | None, bool]:
+    ctx = _UPDATE_CONTEXT.get()
+    mode = autopilot_mode if autopilot_mode is not None else (ctx.autopilot_mode if ctx is not None else None)
+    gate = has_active_gate if has_active_gate is not None else (ctx.has_active_gate if ctx is not None else False)
+    return mode, gate
+
+
+def _suppress_needs_you(autopilot_mode: str | None, has_active_gate: bool | None) -> bool:
+    mode, gate = _resolved_context(autopilot_mode, has_active_gate)
+    return mode == "auto" and not gate
 
 
 @dataclass(frozen=True)
@@ -57,6 +94,7 @@ class ProgressStep:
     summary: str
     tasks: list[TaskLink] = field(default_factory=list)
     questions: list[str] = field(default_factory=list)
+    gated: bool = False
 
 
 @dataclass
@@ -324,6 +362,8 @@ def apply_update(
     now_ms: int,
     mint: Callable[[str], str] = new_id,
     allow_long: bool = False,
+    autopilot_mode: str | None = None,
+    has_active_gate: bool | None = None,
 ) -> Board:
     """The board after one turn's update, or :class:`UpdateRejectedError` naming every rule it breaks.
 
@@ -351,6 +391,8 @@ def apply_update(
     if rules.problems:
         raise UpdateRejectedError(rules.problems)
 
+    _mode, active_gate = _resolved_context(autopilot_mode, has_active_gate)
+    suppress_needs_you = _suppress_needs_you(autopilot_mode, has_active_gate)
     steps, changes = steps or [], changes or []
     summaries = {p.handle: p.summary for p in board.unassigned}
     summaries.update({d.handle: d.summary for d in dispatches})
@@ -362,6 +404,11 @@ def apply_update(
     for raw in steps:
         status = raw["status"]
         links = [_link(h, summaries[h]) for h in (str(h) for h in (raw.get("tasks") or []))]
+        questions = [q.strip() for q in raw.get("questions") or []]
+        if suppress_needs_you and status == "needs_you":
+            status = "running" if links else "idle"
+            questions = []
+        step_gated = bool(status == "needs_you" and questions and active_gate)
         if raw.get("new_title") is not None:
             title, summary = str(raw["new_title"]).strip(), str(raw["new_summary"]).strip()
             group = TaskGroup(mint("g"), title, summary, status, now_ms, now_ms)
@@ -371,9 +418,15 @@ def apply_update(
             group = by_id[raw["group"]]
             group.status = status
             group.updated_at = now_ms
-        questions = [q.strip() for q in raw.get("questions") or []]
         step = ProgressStep(
-            mint("s"), turn_at, turn_id, str(raw["title"]).strip(), str(raw["summary"]).strip(), links, questions
+            mint("s"),
+            turn_at,
+            turn_id,
+            str(raw["title"]).strip(),
+            str(raw["summary"]).strip(),
+            links,
+            questions,
+            gated=step_gated,
         )
         group.steps.append(step)
     for change in changes:
@@ -404,6 +457,8 @@ def apply_carry(
     *,
     turn_at: str,
     now_ms: int,
+    autopilot_mode: str | None = None,
+    has_active_gate: bool | None = None,
 ) -> Board:
     """The board with the questions each group's newest step now carries.
 
@@ -455,6 +510,8 @@ def apply_carry(
     if rules.problems:
         raise UpdateRejectedError(rules.problems)
 
+    _mode, active_gate = _resolved_context(autopilot_mode, has_active_gate)
+    suppress_needs_you = _suppress_needs_you(autopilot_mode, has_active_gate)
     out = copy.deepcopy(board)
     by_id = {group.id: group for group in out.groups}
     before = {group_id: _revised(by_id[group_id]) for group_id in carried}
@@ -463,7 +520,16 @@ def apply_carry(
         group = by_id[group_id]
         step = group.steps[-1]
         was = list(step.questions)
+        carried_from_gated = any(
+            s.gated for s in reversed(group.steps) if s.questions and any(q in s.questions for q in questions)
+        )
+        if suppress_needs_you and not (step.gated or carried_from_gated):
+            questions = []
         step.questions = questions
+        if questions and (active_gate or carried_from_gated):
+            step.gated = True
+        elif not questions:
+            step.gated = False
         if step.turn_at != turn_at and was != questions:
             rewritten[group_id] = {step.id: (was, list(questions))}
         if questions:
@@ -483,6 +549,53 @@ def apply_carry(
                     {name: was[name] for name in changed},
                     {name: now[name] for name in changed},
                     step_questions,
+                )
+            )
+    return out
+
+
+def clear_routine_needs_you(
+    board: Board,
+    *,
+    turn_at: str,
+    now_ms: int,
+    autopilot_mode: str | None = None,
+    has_active_gate: bool | None = None,
+) -> Board:
+    """Clear ungated ``needs_you`` groups after an auto-mode turn with no active gate."""
+    if not _suppress_needs_you(autopilot_mode, has_active_gate):
+        return board
+    targets = [
+        group.id
+        for group in board.groups
+        if group.status == "needs_you" and (not group.steps or not group.steps[-1].gated)
+    ]
+    if not targets:
+        return board
+    out = copy.deepcopy(board)
+    for group in out.groups:
+        if group.id not in targets:
+            continue
+        was = _revised(group)
+        rewritten: dict[str, tuple[list[str], list[str]]] = {}
+        if group.steps:
+            step = group.steps[-1]
+            if step.questions:
+                if step.turn_at != turn_at:
+                    rewritten[step.id] = (list(step.questions), [])
+                step.questions = []
+            step.gated = False
+        group.status = "idle"
+        group.updated_at = now_ms
+        now = _revised(group)
+        changed = [name for name in REVISED_FIELDS if now[name] != was[name]]
+        if changed or rewritten:
+            group.revisions.append(
+                GroupRevision(
+                    turn_at,
+                    {name: was[name] for name in changed},
+                    {name: now[name] for name in changed},
+                    rewritten,
                 )
             )
     return out
@@ -650,6 +763,7 @@ def board_to_dict(board: Board, *, revisions: bool = False) -> dict[str, Any]:
                         "summary": s.summary,
                         "questions": list(s.questions),
                         "tasks": [{"kind": t.kind, "id": t.id, "summary": t.summary} for t in s.tasks],
+                        **({"gated": True} if revisions and s.gated else {}),
                     }
                     for s in g.steps
                 ],
@@ -709,6 +823,7 @@ def board_from_dict(data: Mapping[str, Any]) -> Board:
                             for t in s.get("tasks") or []
                         ],
                         questions=[str(q) for q in s.get("questions") or []],
+                        gated=bool(s.get("gated", False)),
                     )
                     for s in g.get("steps") or []
                 ],

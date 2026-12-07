@@ -50,6 +50,7 @@ from raven.agent.task_board.board import (
     apply_carry,
     apply_update,
     board_to_dict,
+    clear_routine_needs_you,
     owning_groups,
     salvage,
 )
@@ -1008,6 +1009,7 @@ async def _run_post_turn(
                                         session_key,
                                         _faults(exc),
                                     )
+                        updated = clear_routine_needs_you(updated, turn_at=turn_at, now_ms=now_ms())
                         if board_to_dict(updated) != board_to_dict(board):
                             await service.write(session_key, updated)
                         if salvaged:
@@ -1018,12 +1020,14 @@ async def _run_post_turn(
                             )
                         return updated
                 parked = _park(board, dispatches, turn_at, turn_id)
-                if parked is not board:
-                    logger.warning(
-                        "Task board update for {} never landed; {} dispatch(es) parked for the next turn",
-                        session_key,
-                        len(parked.unassigned) - len(board.unassigned),
-                    )
+                parked = clear_routine_needs_you(parked, turn_at=turn_at, now_ms=now_ms())
+                if board_to_dict(parked) != board_to_dict(board):
+                    if len(parked.unassigned) > len(board.unassigned):
+                        logger.warning(
+                            "Task board update for {} never landed; {} dispatch(es) parked for the next turn",
+                            session_key,
+                            len(parked.unassigned) - len(board.unassigned),
+                        )
                     await service.write(session_key, parked)
                 else:
                     logger.warning("Task board update for {} never landed; nothing new to park", session_key)

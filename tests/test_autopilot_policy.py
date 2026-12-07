@@ -46,17 +46,19 @@ def test_pending_gate_structured():
     assert g.reason and g.target and g.evidence and "BLOCKED" in g.block_text()
 
 
-def test_ask_preempt_auto_once_shared_budget():
+def test_ask_preempt_auto_decoupled_from_tail_bounce():
     guard = ap.TurnGuard(ap.AutopilotPolicy.resolve("auto"))
     assert guard.preempt_ask() == ap.AUTO_ASK_PREEMPT
-    assert guard.preempt_ask() == ""  # budget spent
-    assert guard.tail_bounce("Want me to run it?") == ""  # shared budget
+    assert guard.preempt_ask() == ap.AUTO_ASK_PREEMPT
+    assert guard.preempt_ask() == ap.AUTO_ASK_LIMIT_MESSAGE
+    assert guard.tail_bounce("Want me to run it?") == ap.AUTO_CONTINUE_DIRECTIVE
+    assert guard.tail_bounce("Want me to run it?") == ""
 
 
-def test_tail_bounce_then_no_ask_preempt():
+def test_tail_bounce_keeps_ask_preempt_active():
     guard = ap.TurnGuard(ap.AutopilotPolicy.resolve("auto"))
     assert guard.tail_bounce("Done with part one. " * 30 + "Should I proceed?") == ap.AUTO_CONTINUE_DIRECTIVE
-    assert guard.preempt_ask() == ""
+    assert guard.preempt_ask() == ap.AUTO_ASK_PREEMPT
 
 
 def test_pending_gate_disables_corrections():
@@ -74,9 +76,9 @@ def test_manual_balanced_unchanged(mode):
     assert not guard.tripped("exec", {"c": 1})
 
 
-def test_permission_tail_only_in_last_300_chars():
-    assert not ap.has_permission_tail("want me to " + "x" * 400)
-    assert ap.has_permission_tail("x" * 400 + " shall I apply it?")
+def test_permission_tail_only_in_last_window():
+    assert not ap.has_permission_tail("want me to " + "x" * 600)
+    assert ap.has_permission_tail("x" * 600 + " shall I apply it?")
 
 
 def test_circuit_breaker_two_identical_failures():
