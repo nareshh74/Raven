@@ -39,6 +39,7 @@ from __future__ import annotations
 import difflib
 import logging
 import os
+import re
 import stat
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -330,7 +331,8 @@ class ReadSkillTool(Tool):
         full, path = result if isinstance(result, tuple) else (result, None)
         if full.startswith("Error:"):
             return full
-        section = section.strip() if isinstance(section, str) else ""
+        # Models pass the heading as written ('## After you submit'); drop the markers.
+        section = re.sub(r"^#+\s*", "", section.strip()) if isinstance(section, str) else ""
         body = full
         if section:
             from raven.agent.skills.sections import extract_section, outline
@@ -396,6 +398,9 @@ class ReadSkillTool(Tool):
         if not skill_id or not isinstance(skill_id, str):
             return "Error: 'skill_id' is required — a skill's qualified id like 'local/<name>' or 'hub/<slug>'."
         source, native = split_qualified_id(skill_id)
+        # Bare id that names an on-disk skill: read it as 'local/<id>' instead of failing as Hub.
+        if "/" not in skill_id and lookup_on_disk(self._registry, "local", native) is not None:
+            source = "local"
 
         if self._allow is not None and native not in self._allow:
             return f"Error: skill {native!r} is not in this agent's skill allow-list and cannot be read."

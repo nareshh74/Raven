@@ -839,3 +839,14 @@ class TestTheHubSwitch:
         out = await UseSkillTool(registry=reg, enabled_reader=lambda: False).execute(skill_id="local/x")
 
         assert "body" in out
+
+
+async def test_read_skill_bare_id_and_hash_heading(tmp_path: Path) -> None:
+    reg = _registry_with(tmp_path, workspace=["alpha"])
+    skill_md = tmp_path / "home" / "skills" / "alpha" / "SKILL.md"
+    skill_md.write_text("---\nname: alpha\ndescription: d\n---\n\n## After you submit\n\nSTEP-X\n\n## Other\n\nno\n", encoding="utf-8")
+    tool = ReadSkillTool(registry=reg)
+    out = await tool.execute(skill_id="alpha", section="## After you submit")
+    assert not str(out).startswith("Error")
+    assert "STEP-X" in str(out)
+    assert "no" not in str(out).split("STEP-X")[-1]
