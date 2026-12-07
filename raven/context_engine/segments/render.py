@@ -929,14 +929,106 @@ class FrozenSkillCatalogBuilder:
             self._session_cache.pop(session_key, None)
             self._seeded.pop(session_key, None)
 
+    def set_context_window(self, tokens: int) -> None:
+        self.context_window_tokens = int(tokens)
+        self._session_cache.clear()
+        self._seeded.clear()
+
+    @staticmethod
+    def _sanitize_meta_text(text: str) -> str:
+        text = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", text)
+        text = re.sub(r"[\u202a-\u202e\u2066-\u2069]", "", text)
+        text = re.sub(r"[\x00-\x08\x0b-\x1f\x7f]", "", text)
+        text = re.sub(r"</?[A-Za-z!?][^<>]*>", "", text)
+        return text.strip()
+
+    def _build_degraded_snapshot(self, metas: tuple[Any, ...], window_tokens: int | None,
+                                 reserved_output: int, exc: ValueError) -> Any:
+        from types import SimpleNamespace
+
+        costs = ", ".join(
+            f"{self._sanitize_meta_text(str(getattr(m, 'canonical_id', None) or getattr(m, 'id', None) or m.name))}="
+            f"{(len(getattr(m, 'content', '') or '') + 3) // 4}"
+            for m in metas
+            if getattr(m, "always", False) or getattr(m, "always_apply", False)
+            or getattr(m, "always_enabled", False)
+        )
+        logger.warning(
+            "skill_startup.overflow_degrade window={} reserved={} costs=[{}] error={}",
+            window_tokens, reserved_output, costs, type(exc).__name__,
+        )
+        degraded_metas = tuple(
+            SimpleNamespace(
+                name=getattr(m, "name", ""),
+                source=getattr(m, "source", "local"),
+                canonical_id=getattr(m, "canonical_id", "") or getattr(m, "id", ""),
+                id=getattr(m, "id", "") or getattr(m, "canonical_id", ""),
+                description=getattr(m, "description", ""),
+                trust=getattr(m, "trust", ""),
+                always=False,
+                always_apply=False,
+                always_enabled=False,
+                inject="digest",
+                content="",
+                content_digest=getattr(m, "content_digest", ""),
+            )
+            for m in metas
+        )
+        try:
+            return self.skill_engine.build_startup_catalog(
+                SimpleNamespace(
+                    metas=degraded_metas,
+                    context_window_tokens=window_tokens,
+                    reserved_output_tokens=reserved_output,
+                    existing_message_tokens=0,
+                ),
+                read_only=True,
+            )
+        except ValueError:
+            available = max(0, int(window_tokens * 0.9) - reserved_output) if window_tokens else None
+            header = (
+                "# Active Skills\n\n"
+                "Startup skill catalog degraded to summary-only mode due to model context window limit; "
+                "call `read_skill(id)` on demand."
+            )
+            tok = lambda s: (len(s) + 3) // 4
+            if available is not None and tok(header) > available:
+                return SimpleNamespace(entries=(), text="", full_ids=(), deltas=(), warnings=(str(exc),))
+            rows: list[str] = []
+            current = header
+            for m in metas:
+                sid = self._sanitize_meta_text(
+                    str(getattr(m, "canonical_id", None) or getattr(m, "id", None) or getattr(m, "name", ""))
+                )
+                if not sid:
+                    continue
+                desc = self._sanitize_meta_text(str(getattr(m, "description", "") or ""))[:96]
+                line = f"- {sid}: {desc}" if desc else f"- {sid}"
+                candidate = header + "\n\n" + "\n".join([*rows, line])
+                if available is not None and tok(candidate) > available:
+                    break
+                rows.append(line)
+                current = candidate
+            return SimpleNamespace(entries=(), text=current, full_ids=(), deltas=(), warnings=(str(exc),))
+
     async def build(self, ctx: Any) -> Any:
         from types import SimpleNamespace
         from raven.contracts.context import Segment
 
         key = ctx.session_key
         log_id = getattr(getattr(ctx, "session_revision", None), "log_id", None)
+        budget = getattr(ctx, "budget", None)
+        window_tokens = (
+            getattr(budget, "context_length", None) or getattr(budget, "context_window", None)
+            if budget is not None
+            else None
+        )
+        if window_tokens is None:
+            window_tokens = self.context_window_tokens
+        reserved_output = int(getattr(budget, "reserved_output", 0) or 0) if budget is not None else 0
+        cache_key = (log_id, window_tokens, reserved_output)
         cached = self._session_cache.get(key)
-        if cached is None or cached[0] != log_id:
+        if cached is None or cached[0] != cache_key:
             registry = getattr(self.catalog, "registry", None)
             metas = tuple(registry.list_all()) if registry is not None else ()
             blocked = {n.lower() for n in (getattr(self.catalog, "blocklist", ()) or ())}
@@ -945,51 +1037,76 @@ class FrozenSkillCatalogBuilder:
                                or self.specialist_id.lower() in {s.lower() for s in m.specialists})
                           and (not hasattr(registry, "check_available")
                                or registry.check_available(m.name, source=m.source)))
-            budget = getattr(ctx, "budget", None)
-            window_tokens = (
-                getattr(budget, "context_length", None) or getattr(budget, "context_window", None)
-                if budget is not None
-                else None
-            )
-            if window_tokens is None:
-                window_tokens = self.context_window_tokens
-            reserved_output = int(getattr(budget, "reserved_output", 0) or 0) if budget is not None else 0
             # Phase A builds the frozen system prefix before Phase B compacts raw session_messages;
             # counting uncompacted history here aborts long sessions before compaction can run.
             existing_tokens = int(getattr(ctx, "existing_message_tokens", 0) or 0)
-            snapshot = self.skill_engine.build_startup_catalog(
-                SimpleNamespace(
-                    metas=metas,
-                    context_window_tokens=window_tokens,
-                    reserved_output_tokens=reserved_output,
-                    existing_message_tokens=existing_tokens,
-                ),
-                read_only=True,
-            )
-            cached = (log_id, snapshot)
+            degraded = False
+            try:
+                snapshot = self.skill_engine.build_startup_catalog(
+                    SimpleNamespace(
+                        metas=metas,
+                        context_window_tokens=window_tokens,
+                        reserved_output_tokens=reserved_output,
+                        existing_message_tokens=existing_tokens,
+                    ),
+                    read_only=True,
+                )
+            except ValueError as exc:
+                degraded = True
+                snapshot = self._build_degraded_snapshot(metas, window_tokens, reserved_output, exc)
+            cached = (cache_key, snapshot, degraded)
             if not getattr(ctx, "read_only", False):
                 self._session_cache[key] = cached
         snapshot = cached[1]
+        degraded = cached[2]
+        snapshot_sig = (
+            cache_key,
+            tuple(snapshot.full_ids),
+            tuple(
+                e.skill_id
+                for e in getattr(snapshot, "entries", ())
+                if getattr(e, "always_enabled", False)
+            ),
+            degraded,
+        )
         if self.tracker is not None and not getattr(ctx, "read_only", False) and (
-            key not in self._seeded or self._seeded[key] != log_id
+            key not in self._seeded or self._seeded[key] != snapshot_sig
         ):
             mandatory_names = [
                 e.skill_id.rsplit("/", 1)[-1]
                 for e in getattr(snapshot, "entries", ())
                 if getattr(e, "always_enabled", False)
             ]
-            full_names = [cid.rsplit("/", 1)[-1] for cid in snapshot.full_ids]
-            all_start_names = list(dict.fromkeys([*mandatory_names, *full_names]))
-            if all_start_names and hasattr(self.tracker, "register_session_start_skills"):
-                self.tracker.register_session_start_skills(all_start_names, session_key=key)
-            for delta in snapshot.deltas:
-                self.tracker.mark_read(
-                    delta.skill_id.rsplit("/", 1)[-1], session_key=key,
-                    canonical_id=delta.skill_id, content_digest=delta.content_hash,
-                    resident_in_context=True, delivered_in_session=True,
+            full_deltas = [
+                (
+                    delta.skill_id.rsplit("/", 1)[-1],
+                    delta.skill_id,
+                    delta.content_hash,
                 )
-            self._seeded[key] = log_id
-        return Segment(text=snapshot.text, meta={"active_full_skill_ids": list(snapshot.full_ids)})
+                for delta in snapshot.deltas
+            ]
+            if hasattr(self.tracker, "reconcile_startup_skills"):
+                self.tracker.reconcile_startup_skills(
+                    mandatory_names=mandatory_names,
+                    full_deltas=full_deltas,
+                    session_key=key,
+                )
+            else:
+                full_names = [cid.rsplit("/", 1)[-1] for cid in snapshot.full_ids]
+                all_start_names = list(dict.fromkeys([*mandatory_names, *full_names]))
+                if all_start_names and hasattr(self.tracker, "register_session_start_skills"):
+                    self.tracker.register_session_start_skills(all_start_names, session_key=key)
+                for delta in snapshot.deltas:
+                    self.tracker.mark_read(
+                        delta.skill_id.rsplit("/", 1)[-1], session_key=key,
+                        canonical_id=delta.skill_id, content_digest=delta.content_hash,
+                        resident_in_context=True, delivered_in_session=True,
+                    )
+            self._seeded[key] = snapshot_sig
+        meta: dict[str, Any] = {"active_full_skill_ids": list(snapshot.full_ids)}
+        if degraded:
+            meta["skill_startup_degraded"] = True
+        return Segment(text=snapshot.text, meta=meta)
 
 
 def load_bootstrap_files(workspace: Path, bootstrap_files: list[str] | None = None) -> str:

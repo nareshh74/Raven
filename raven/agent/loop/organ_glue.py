@@ -273,10 +273,11 @@ class OrganGlueMixin:
         self._last_injected_skill_ids = None
         self._last_window_parts = {}
         self._last_degraded_segments: list[str] = []
+        turn_budget = self._make_token_budget(selected_skills)
         assembled = await self.harness.memory.assemble(
             session_key,
             session_messages,
-            self._make_token_budget(selected_skills),
+            turn_budget,
             turn=TurnContext(
                 current_message=current_message,
                 media=media,
@@ -306,9 +307,13 @@ class OrganGlueMixin:
                 session_key, messages, log_id=log_id, active_full_ids=active_full_ids
             )
         meta_ids = assembled.metadata.get("injected_skill_ids") if assembled.metadata else None
+        startup_degraded = bool(
+            assembled.metadata.get("skill_startup_degraded", False) if assembled.metadata else False
+        )
         await self._apply_turn_skill_routing(
             session_key, current_message, messages, log_id=log_id, active_full_ids=active_full_ids,
             scent_ids=meta_ids, input_resolution=input_resolution,
+            token_budget=turn_budget, startup_degraded=startup_degraded,
         )
         # Stash the engine's injected_skill_ids so the after-turn
         # feedback dispatcher can read the source-qualified ids the
@@ -521,6 +526,8 @@ class OrganGlueMixin:
         scent_ids: Sequence[str] | None = None,
         input_resolution: Any = None,
         read_only: bool = False,
+        token_budget: Any = None,
+        startup_degraded: bool = False,
     ) -> None:
         """Route skills for the current turn and append ``<raven-skill-context>`` to the user message tail."""
         if self._skill_engine_mode == "v2":
@@ -534,6 +541,7 @@ class OrganGlueMixin:
                 skill_engine=skill_engine, router=SimpleNamespace(snapshot=snapshot),
                 session_key=session_key, current_message=current_message, messages=messages,
                 input_resolution=input_resolution, read_only=read_only,
+                token_budget=token_budget, startup_degraded=startup_degraded,
             )
             return
         router = self._get_session_skill_router(session_key, log_id=log_id, active_full_ids=active_full_ids)
@@ -624,6 +632,8 @@ class OrganGlueMixin:
         messages: list[dict[str, Any]],
         input_resolution: Any,
         read_only: bool = False,
+        token_budget: Any = None,
+        startup_degraded: bool = False,
     ) -> set[str]:
         from types import SimpleNamespace
         from raven.utils.tokens import estimate_message_tokens
@@ -646,12 +656,27 @@ class OrganGlueMixin:
         snapshot_full_ids = snapshot.system_full_ids if snapshot is not None else frozenset()
         ctx_window = getattr(self, "context_window_tokens", None)
         reserved_out = 0
-        budget = getattr(self, "_last_token_budget", None)
+        budget = token_budget if token_budget is not None else getattr(self, "_last_token_budget", None)
         if budget is not None:
             budget_window = getattr(budget, "context_length", None) or getattr(budget, "context_window", None)
             if budget_window is not None:
                 ctx_window = budget_window
             reserved_out = int(getattr(budget, "reserved_output", 0) or 0)
+        if ctx_window is None:
+            for source in (getattr(self, "_context_assembler", None), getattr(self, "context_engine", None)):
+                if source is None:
+                    continue
+                for attr in ("_context_window_tokens", "context_window_tokens"):
+                    val = getattr(source, attr, None)
+                    if val is not None:
+                        ctx_window = val
+                        break
+                if ctx_window is not None:
+                    break
+                startup = getattr(source, "skill_startup_builder", None)
+                if startup is not None and getattr(startup, "context_window_tokens", None) is not None:
+                    ctx_window = startup.context_window_tokens
+                    break
         plan_ctx = SimpleNamespace(
             session_key=session_key,
             turn_index=len(messages),
@@ -700,6 +725,12 @@ class OrganGlueMixin:
         plan_deltas = tuple(getattr(plan, "deltas", ()) or ())
         plan_candidates = tuple(getattr(plan, "semantic_candidate_ids", ()) or ())
         plan_advisories = tuple(getattr(plan, "path_advisory_ids", ()) or ())
+        self._emit_skill_turn_telemetry(
+            engine=getattr(self, "_skill_engine_mode", "v2") or "v2",
+            plan=plan,
+            degraded=startup_degraded,
+            fail_open=False,
+        )
         if not plan_deltas and not plan_candidates and not plan_advisories:
             return explicit_cids
 
@@ -740,6 +771,51 @@ class OrganGlueMixin:
             self._trace_v2_skill(skill_name, skill_path, delta.skill_id,
                                  delta.injection_source, delta.mode, delta.token_cost, session_key)
         return explicit_cids
+
+    @staticmethod
+    def _emit_skill_turn_telemetry(
+        *,
+        engine: str,
+        plan: Any,
+        degraded: bool = False,
+        fail_open: bool = False,
+    ) -> None:
+        try:
+            from raven.skills.telemetry import record_skill_turn
+
+            deltas = tuple(getattr(plan, "deltas", ()) or ())
+            full_deltas = [d for d in deltas if getattr(d, "mode", None) == "full_body"]
+            full_injected = [str(d.skill_id) for d in full_deltas if getattr(d, "skill_id", None)]
+            full_sources = {
+                str(d.skill_id): str(getattr(d, "injection_source", "") or "unknown")
+                for d in full_deltas
+                if getattr(d, "skill_id", None)
+            }
+            anchor_count = sum(1 for d in deltas if getattr(d, "mode", None) == "anchor_reminder")
+            selected = (
+                set(getattr(plan, "auto_ids", ()) or ())
+                | set(getattr(plan, "explicit_ids", ()) or ())
+                | set(getattr(plan, "skipped_ids", ()) or ())
+            )
+            candidates = [
+                cid for cid in (getattr(plan, "semantic_candidate_ids", ()) or ()) if cid not in selected
+            ]
+            delta_tokens = sum(int(getattr(d, "token_cost", 0) or 0) for d in deltas)
+            plan_degraded = degraded or any(
+                getattr(d, "mode", None) == "overflow_warning" for d in deltas
+            )
+            record_skill_turn(
+                engine=engine,
+                full_injected=full_injected,
+                full_sources=full_sources,
+                anchor_count=anchor_count,
+                candidate_count=len(candidates),
+                delta_tokens=delta_tokens,
+                degraded=plan_degraded,
+                fail_open=fail_open,
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("skill.turn telemetry emit failed: {}", type(exc).__name__)
 
     @staticmethod
     def _trace_v2_skill(skill_name: str, skill_path: str, skill_id: str,

@@ -34,6 +34,7 @@ from raven.skills.protocol import (
 _REF_RE = re.compile(r"(?:^|(?<=[\s(\[{,:;]))[/$]((?:[a-z_]+/)?[A-Za-z0-9][A-Za-z0-9._-]{0,80})\b")
 _LEADING_TOKEN_RE = re.compile(r"^/((?:[a-z_]+/)?[A-Za-z0-9][A-Za-z0-9._-]{0,80})$")
 MIN_SCORE, MAX_AUTO, MAX_SHORTLIST = 1.25, 3, 6
+ANCHOR_MIN_RAW, ANCHOR_MIN_HITS, MAX_ANCHOR_REMINDERS = 2.5, 2, 3
 SINGLE_BODY_MAX, TURN_BODY_MAX = 8192, 16_384
 DEFAULT_EXPLICIT_STACK_MAX = 5
 _BUILTIN_COMMANDS = frozenset({"new", "help"})
@@ -438,8 +439,7 @@ class V2SkillEngine:
             _LOG.warning(warning)
         window = getattr(ctx, "context_window_tokens", None)
         reserved = int(getattr(ctx, "reserved_output_tokens", 0) or 0)
-        existing = int(getattr(ctx, "existing_message_tokens", 0) or 0)
-        available = max(0, int(window * 0.9) - reserved - existing) if window else None
+        available = max(0, int(window * 0.9) - reserved) if window else None
         # Never trade away an owner's mandatory skill to make the prefix fit.
         if available is not None and total + (len(STARTUP_DIRECTIVE) + 3) // 4 > available:
             raise ValueError(f"Session-start skills exceed model context safety margin ({available} tokens): {costs}")
@@ -650,6 +650,7 @@ class V2SkillEngine:
         terms = bm25.tokenize(msg, drop_stop=True)
 
         rows = []
+        anchor_candidates: list[tuple[tuple[float, int, str], bm25.Doc]] = []
         for d in (idx.docs if msg.strip() else ()):  # an empty turn nominates nothing (touched paths only nominate)
             if d.cid in chosen or d.disable_model_invocation or not tools_available(d):
                 continue
@@ -662,16 +663,19 @@ class V2SkillEngine:
                 nn = d.norm_name
                 trig = d.name if len(nn) >= 3 and f" {nn} " in padded else ""
             raw, hits = idx.score(d, terms)
-            if resident(d):
-                if trig or mp or raw >= MIN_SCORE:
-                    deltas.append(SkillDeltaItem(
-                        d.cid, "anchor_reminder", d.digest,
-                        f"Skill {_sanitize(d.cid)} is already loaded; continue following its guidance.",
-                        16, injection_source="deterministic_trigger",
-                    ))
-                continue
             score = raw + (4.0 if trig else 0.0) + (2.0 if mp else 1.0 if tp else 0.0)
+            if resident(d):
+                if d.cid not in system_full and (trig or mp or (hits >= ANCHOR_MIN_HITS and raw >= ANCHOR_MIN_RAW)):
+                    anchor_candidates.append(((-score, -d.priority, d.cid), d))
+                continue
             rows.append((d, score, hits, mp or tp, trig, bool(mp)))
+        anchor_candidates.sort(key=lambda x: x[0])
+        for _, d in anchor_candidates[:MAX_ANCHOR_REMINDERS]:
+            deltas.append(SkillDeltaItem(
+                d.cid, "anchor_reminder", d.digest,
+                f"Skill {_sanitize(d.cid)} is already loaded; continue following its guidance.",
+                16, injection_source="deterministic_trigger",
+            ))
         trig_count: dict[str, int] = {}
         for r in rows:
             if r[4]:

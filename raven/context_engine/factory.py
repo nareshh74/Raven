@@ -244,6 +244,7 @@ def build_context_engine(
         mints_source_refs=strategy.mints_source_refs and not history_dropped,
         turn_scratch=getattr(getattr(config, "cache", None), "turn_scratch", True),
     )
+    engine._context_window_tokens = context_window_tokens
     # The find_skill tool searches through the same router the scent menu
     # reads; a master switch that is off leaves the engine with neither.
     engine.skills_router = router

@@ -447,8 +447,9 @@ class ContextAssembler(ContextEngine):
         return None
 
     def set_context_window(self, tokens: int) -> None:
+        self._context_window_tokens = int(tokens)
         # Delegate to any builder that sized itself against the window at
-        # construction (the history builder does; seg1-5 carry no budget).
+        # construction (the history builder and frozen skill catalog do; seg1-5 carry no budget).
         for builder in self._builders:
             setter = getattr(builder, "set_context_window", None)
             if setter is not None:

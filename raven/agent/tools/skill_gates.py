@@ -125,6 +125,8 @@ class SkillReadTracker:
         self._read_by_session: dict[str, set[str]] = {}
         self._records_by_session: dict[str, dict[str, SkillResidencyRecord]] = {}
         self._session_start_by_session: dict[str, set[str]] = {}
+        self._startup_seeded_by_session: dict[str, set[str]] = {}
+        self._tail_read_by_session: dict[str, set[str]] = {}
         self._pending_batch_reads: dict[str, set[str]] = {}
         self._touched_by_session: dict[str, dict[str, None]] = {}
         self._seq: int = 0
@@ -157,6 +159,66 @@ class SkillReadTracker:
         key = self._resolve_session_key(session_key)
         with self._lock:
             return frozenset(self._session_start_by_session.get(key, ()))
+
+    def reconcile_startup_skills(
+        self,
+        *,
+        mandatory_names: Iterable[str],
+        full_deltas: Iterable[tuple[str, str, str]],
+        session_key: str | None = None,
+    ) -> None:
+        """Synchronize Layer 0 startup residency in both directions without touching Layer 2 tail reads."""
+        norm_mandatory = {normalize_skill_name(n) for n in mandatory_names if n}
+        norm_mandatory.discard("")
+        norm_full: dict[str, tuple[str, str]] = {}
+        for name, cid, digest in full_deltas:
+            norm = normalize_skill_name(name)
+            if norm:
+                norm_full[norm] = (cid or f"local/{norm}", digest or "")
+        all_start = norm_mandatory | set(norm_full)
+        key = self._resolve_session_key(session_key)
+        with self._lock:
+            prev_seeded = self._startup_seeded_by_session.get(key, set())
+            tail_reads = self._tail_read_by_session.get(key, set())
+            records = self._records_by_session.setdefault(key, {})
+            resident_names = self._read_by_session.setdefault(key, set())
+            self._session_start_by_session[key] = set(all_start)
+
+            removed = prev_seeded - set(norm_full)
+            for name in removed:
+                if name in tail_reads:
+                    continue
+                resident_names.discard(name)
+                rec = records.get(name)
+                if rec is not None:
+                    rec.resident_in_context = False
+
+            for name, (cid, digest) in norm_full.items():
+                existing = records.get(name)
+                resident_names.add(name)
+                if existing is not None and existing.resident_in_context and existing.loaded_sections == "FULL":
+                    records[name] = SkillResidencyRecord(
+                        canonical_id=cid,
+                        skill_name=name,
+                        content_digest=digest or existing.content_digest,
+                        delivered_in_session=True,
+                        resident_in_context=True,
+                        last_used_seq=existing.last_used_seq,
+                        loaded_sections="FULL",
+                    )
+                else:
+                    self._seq += 1
+                    records[name] = SkillResidencyRecord(
+                        canonical_id=cid,
+                        skill_name=name,
+                        content_digest=digest or (existing.content_digest if existing else ""),
+                        delivered_in_session=True,
+                        resident_in_context=True,
+                        last_used_seq=self._seq,
+                        loaded_sections="FULL",
+                    )
+
+            self._startup_seeded_by_session[key] = set(norm_full)
 
     def mark_read(
         self,
@@ -198,8 +260,10 @@ class SkillReadTracker:
                 if key in self._pending_batch_reads and not was_full_resident:
                     self._pending_batch_reads[key].add(normalized)
                 self._read_by_session.setdefault(key, set()).add(normalized)
+                self._tail_read_by_session.setdefault(key, set()).add(normalized)
             else:
                 self._read_by_session.setdefault(key, set()).discard(normalized)
+                self._tail_read_by_session.setdefault(key, set()).discard(normalized)
             records[normalized] = SkillResidencyRecord(
                 canonical_id=cid,
                 skill_name=normalized,
@@ -317,10 +381,12 @@ class SkillReadTracker:
                         evicted.append(name)
                     rec.resident_in_context = False
                     resident_names.discard(name)
+                    self._tail_read_by_session.get(key, set()).discard(name)
             # Also drop any legacy names not in records unless restored.
             for name in list(resident_names):
                 if name not in restored_set:
                     resident_names.discard(name)
+                    self._tail_read_by_session.get(key, set()).discard(name)
                     if name not in evicted:
                         evicted.append(name)
         return tuple(evicted)
@@ -366,12 +432,16 @@ class SkillReadTracker:
                 self._read_by_session.clear()
                 self._records_by_session.clear()
                 self._session_start_by_session.clear()
+                self._startup_seeded_by_session.clear()
+                self._tail_read_by_session.clear()
                 self._pending_batch_reads.clear()
                 self._touched_by_session.clear()
             else:
                 self._read_by_session.pop(session_key, None)
                 self._records_by_session.pop(session_key, None)
                 self._session_start_by_session.pop(session_key, None)
+                self._startup_seeded_by_session.pop(session_key, None)
+                self._tail_read_by_session.pop(session_key, None)
                 self._pending_batch_reads.pop(session_key, None)
                 self._touched_by_session.pop(session_key, None)
 
@@ -861,6 +931,26 @@ class SkillEnforcementGate:
         yield from self._static_rules
         yield from self._discovered_rules()
 
+    @staticmethod
+    def _emit_gate_telemetry(
+        *,
+        tool_name: str,
+        required_skills: list[str],
+        outcome: str,
+        missing_skills: list[str],
+    ) -> None:
+        try:
+            from raven.skills.telemetry import record_skill_gate
+
+            record_skill_gate(
+                tool_name=tool_name,
+                required_skills=required_skills,
+                outcome=outcome,
+                missing_skills=missing_skills,
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("skill.gate telemetry emit failed: {}", type(exc).__name__)
+
     async def adjudicate(
         self,
         name: str,
@@ -871,10 +961,12 @@ class SkillEnforcementGate:
         if skill_gates_disabled():
             return None
 
-        for rule in self._effective_rules():
-            if not rule.matches(name, params):
-                continue
+        matched_rules = [rule for rule in self._effective_rules() if rule.matches(name, params)]
+        if not matched_rules:
+            return None
+        required_skills = list(dict.fromkeys(r.skill_name for r in matched_rules))
 
+        for rule in matched_rules:
             if rule.require_skill_read and not self.tracker.has_read(rule.skill_name):
                 reason = (
                     f"Skill '{rule.skill_name}' must be read before running `{name}` for this action. "
@@ -886,6 +978,19 @@ class SkillEnforcementGate:
                     name,
                     rule.rule_id or rule.skill_name,
                     "skill_not_read",
+                )
+                missing_skills = list(
+                    dict.fromkeys(
+                        r.skill_name
+                        for r in matched_rules
+                        if r.require_skill_read and not self.tracker.has_read(r.skill_name)
+                    )
+                )
+                self._emit_gate_telemetry(
+                    tool_name=name,
+                    required_skills=required_skills,
+                    outcome="block",
+                    missing_skills=missing_skills,
                 )
                 return f"Error: {reason}"
 
@@ -902,6 +1007,12 @@ class SkillEnforcementGate:
                         rule.rule_id or rule.skill_name,
                         "validator_failed",
                     )
+                    self._emit_gate_telemetry(
+                        tool_name=name,
+                        required_skills=required_skills,
+                        outcome="block",
+                        missing_skills=[],
+                    )
                     return verdict
 
             logger.info(
@@ -911,6 +1022,12 @@ class SkillEnforcementGate:
                 rule.rule_id or rule.skill_name,
                 "checks_passed",
             )
+        self._emit_gate_telemetry(
+            tool_name=name,
+            required_skills=required_skills,
+            outcome="allow",
+            missing_skills=[],
+        )
         return None
 
 
