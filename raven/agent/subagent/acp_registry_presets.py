@@ -184,7 +184,13 @@ ACP_REGISTRY_PRESETS: dict[str, dict[str, Any]] = {
         "name": "GitHub Copilot",
         "preset": "github_copilot",
         "kind": "acp",
-        "description": "GitHub's AI pair programmer.",
+        "description": (
+            "A powerful coding agent from GitHub that navigates repositories, writes and refactors code, executes "
+            "terminal commands and test suites, and resolves bugs directly in its workspace. Use it for feature "
+            "implementation, bug fixes, pull-request preparation, multi-file edits, scripts, or failing test "
+            "diagnostics. Edits repository files directly; when running alongside other coding agents in one repo, "
+            "isolate work in a dedicated worktree or distinct file set."
+        ),
         "command": "copilot --acp",
     },
     "qwen_code": {

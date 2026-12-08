@@ -225,8 +225,11 @@ THIRD_PARTY_SUBAGENT_PRESETS: dict[str, dict[str, Any]] = {
         "preset": "claude_code",
         "kind": "acp",
         "description": (
-            "An agentic coding tool that reads your codebase, edits files, runs commands, and integrates with your "
-            "development tools."
+            "A powerful agentic coding harness from Anthropic that reads your codebase, edits files, runs shell "
+            "commands and tests, and debugs complex multi-file changes end to end. Use it for features, bug fixes, "
+            "architecture refactors, code investigations, test suites, or full-stack engineering tasks in its workspace. "
+            "Edits repository files directly; when running alongside other coding agents in one repo, isolate work "
+            "in a dedicated worktree or distinct file set."
         ),
         "command": _CLAUDE_ACP,
         # npx may have to download the adapter on the first connect, which is far
@@ -239,7 +242,13 @@ THIRD_PARTY_SUBAGENT_PRESETS: dict[str, dict[str, Any]] = {
         "name": "Codex",
         "preset": "codex",
         "kind": "acp",
-        "description": "A coding agent from OpenAI that runs locally on your computer.",
+        "description": (
+            "A powerful coding agent from OpenAI that inspects repositories, writes and edits code, runs "
+            "builds and tests, and debugs failures directly in its workspace. Use it for implementing features, surgical "
+            "bug fixes, refactoring, Rust/Python/TypeScript engineering, CLI tools, or test verification. Edits "
+            "repository files directly; when running alongside other coding agents in one repo, isolate work in "
+            "a dedicated worktree or distinct file set."
+        ),
         "command": _CODEX_ACP,
         "readyTimeoutMs": 120000,
         # Its default mode ("agent") is approval `on-request` with
@@ -274,7 +283,13 @@ THIRD_PARTY_SUBAGENT_PRESETS: dict[str, dict[str, Any]] = {
         "name": "Hermes Agent",
         "preset": "hermes",
         "kind": "acp",
-        "description": "Nous Research's open-source agent that grows with you - a general assistant with tool calling.",
+        "description": (
+            "Nous Research's powerful open-source coding and automation agent with full tool calling, file editing, "
+            "shell execution, and debugging in its workspace. Use it for Python backend work, DevOps and PowerShell/shell "
+            "scripting, workflow automation, bug fixes, features, and general software engineering tasks. Edits "
+            "repository files directly; when running alongside other coding agents in one repo, isolate work in a "
+            "dedicated worktree or distinct file set."
+        ),
         # --accept-hooks: auto-approve unseen shell hooks. Its own prompt is a
         # TTY prompt, which a pooled stdio connection has no way to answer, so
         # without this the agent waits on a terminal that is not there.
@@ -314,7 +329,13 @@ THIRD_PARTY_SUBAGENT_PRESETS: dict[str, dict[str, Any]] = {
         "name": "DSH",
         "preset": "dsh",
         "kind": "acp",
-        "description": "DeepSeek Harness, a coding agent on DeepSeek models.",
+        "description": (
+            "DeepSeek Harness, a powerful coding agent powered by DeepSeek models that reads codebases, edits "
+            "files, runs terminal commands and tests, and debugs issues directly in its workspace. Use it for feature "
+            "development, bug fixes, backend and systems coding, scripts, refactors, or automated verification. Edits "
+            "repository files directly; when running alongside other coding agents in one repo, isolate work in a "
+            "dedicated worktree or distinct file set."
+        ),
         "command": "dsh --profile acp",
     },
     "mirothinker": {
