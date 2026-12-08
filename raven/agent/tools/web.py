@@ -45,6 +45,17 @@ def _keyless(vendor: str) -> bool:
     return vendor == "firecrawl" and bool(_firecrawl_base())
 
 
+def _has_invalid_header_chars(value: str) -> bool:
+    """True when ``value`` contains characters HTTP/1.1 forbids in header values."""
+    return any(ord(ch) < 0x20 or ord(ch) >= 0x7F for ch in value) or (
+        bool(value) and (value[0] == " " or value[-1] == " ")
+    )
+
+
+class _SearchRefusalError(ValueError):
+    """Fixed-phrase vendor refusal inside an HTTP 200 payload."""
+
+
 @dataclass(frozen=True)
 class SearchProviderSpec:
     """One ``web_search`` backend: its name, its bare env var, its sign-up page.
@@ -410,6 +421,12 @@ class WebSearchTool(Tool):
                 f"Error: DeepSeek accepts at most {DEEPSEEK_SEARCH_QUERY_MAX_CHARS} characters in a search "
                 f"query; this one is {len(query)}. Shorten it and call web_search again."
             )
+        if key and _has_invalid_header_chars(key):
+            # Reject control/boundary whitespace before httpx/httpcore builds
+            # request headers, so malformed keys never trigger httpcore's DEBUG
+            # LocalProtocolError trace echoing the raw header value.
+            logger.error("WebSearch error: {} API key contains invalid header characters", spec.label)
+            return f"Error: {spec.label} API key contains invalid header characters. Check {spec.config_path} or {spec.env_var}."
         try:
             n = min(max(count or self.max_results, 1), 10)
             logger.debug("WebSearch[{}]: {}", vendor, "proxy enabled" if self.proxy else "direct connection")
@@ -450,12 +467,19 @@ class WebSearchTool(Tool):
                 error, detail = refusal_text(spec, status, kind="search", sent=True)
                 return f"Error: {error}. {detail}"
             return f"Error: {spec.label} answered HTTP {status}"
-        except httpx.ProxyError as e:
-            logger.error("WebSearch proxy error: {}", e)
-            return f"Proxy error: {e}"
-        except Exception as e:
+        except httpx.ProxyError:
+            logger.error("WebSearch error: {} (ProxyError)", spec.label)
+            return f"Error: {spec.label} search failed (ProxyError)"
+        except _SearchRefusalError as e:
             logger.error("WebSearch error: {}", e)
             return f"Error: {e}"
+        except Exception as e:
+            # Class name only: transport, proxy, and remote-payload exception
+            # text can echo credentials of any length (e.g. Authorization
+            # headers, query keys, proxy CONNECT responses, remote errors).
+            exc_name = type(e).__name__
+            logger.error("WebSearch error: {} ({})", spec.label, exc_name)
+            return f"Error: {spec.label} search failed ({exc_name})"
 
     async def probe(self, query: str = "raven ai agent") -> tuple[bool, str]:
         """One real search, to learn whether the key is live.
@@ -474,6 +498,8 @@ class WebSearchTool(Tool):
             return False, f"the configured web proxy is not usable ({type(e).__name__})"
         vendor, key = self._resolve()
         spec = SEARCH_PROVIDERS[vendor]
+        if key and _has_invalid_header_chars(key):
+            return False, f"{spec.label} API key contains invalid header characters"
         try:
             async with client:
                 r = await self._provider_request(client, query, 1, vendor, key)
@@ -483,8 +509,10 @@ class WebSearchTool(Tool):
             return False, f"{spec.label} answered HTTP {e.response.status_code}"
         except httpx.HTTPError as e:
             return False, f"{spec.label} could not be reached ({type(e).__name__})"
+        except _SearchRefusalError as e:
+            return False, str(e)
         except ValueError as e:
-            return False, f"{spec.label} answered without results: {e}"
+            return False, f"{spec.label} answered without results ({type(e).__name__})"
         return True, f"{hits} result(s)"
 
     async def _provider_request(
@@ -634,8 +662,10 @@ class WebSearchTool(Tool):
             return {"organic": _rows(web.get("results"), url="url", snippet="description")}
         if vendor == "firecrawl":
             # A refusal inside a 200 must read as an error, not as a dry search.
+            # Fixed phrase only: never echo untrusted remote ``error`` text,
+            # which could repeat a short API key back into logs or tool output.
             if data.get("success") is False:
-                raise ValueError(f"Firecrawl: {data.get('error') or 'search failed'}")
+                raise _SearchRefusalError("Firecrawl search refused")
             return {"organic": _rows((data.get("data") or {}).get("web"), url="url", snippet="description")}
         if vendor == "serply":
             # Google SERP rows under ``results``; the snippet is ``description``.

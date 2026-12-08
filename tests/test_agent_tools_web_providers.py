@@ -375,7 +375,8 @@ async def test_probe_reads_a_firecrawl_refusal_inside_a_200_as_a_failure(monkeyp
         ok, detail = await WebSearchTool(api_key="k", provider="firecrawl").probe()
 
     assert ok is False
-    assert "Unauthorized" in detail
+    assert detail == "Firecrawl search refused"
+    assert "Unauthorized" not in detail
 
 
 def test_every_search_vendor_is_covered_by_the_request_table() -> None:
@@ -427,7 +428,7 @@ async def test_a_firecrawl_refusal_inside_a_200_reads_as_an_error(monkeypatch: p
     with _patched(monkeypatch, {"success": False, "error": "quota exhausted"}):
         rendered = await WebSearchTool(api_key="k", provider="firecrawl").execute("q1")
 
-    assert rendered.startswith("Error:") and "quota exhausted" in rendered
+    assert rendered == "Error: Firecrawl search refused"
     assert "No results" not in rendered
 
 
@@ -1260,3 +1261,329 @@ def test_a_resolver_failure_lends_no_key_and_a_foreign_host_is_not_the_vendors(m
     assert is_web_vendor_address("deepseek", "http://[") is False
     assert is_web_vendor_address("deepseek", "https://api.deepseek.com.evil.example") is False
     assert is_web_vendor_address("serper", "https://api.deepseek.com") is False
+
+
+@pytest.mark.parametrize(
+    "exc_factory,expected_type",
+    [
+        (lambda: httpx.ReadTimeout(""), "ReadTimeout"),
+        (lambda: httpx.ConnectTimeout(""), "ConnectTimeout"),
+    ],
+)
+async def test_web_search_empty_timeout_exception_reports_type_and_provider(
+    monkeypatch: pytest.MonkeyPatch,
+    exc_factory: Any,
+    expected_type: str,
+) -> None:
+    """Timeout exceptions like ``httpx.ReadTimeout("")`` and ``ConnectTimeout("")``
+    stringify to empty text; the tool must still log and return the provider label
+    and exception class."""
+    logged: list[str] = []
+    sink = web_mod.logger.add(lambda msg: logged.append(msg.record["message"]), level="ERROR")
+    try:
+
+        class _FailingClient:
+            def __init__(self, *args: Any, **kwargs: Any) -> None:
+                pass
+
+            async def __aenter__(self) -> "_FailingClient":
+                return self
+
+            async def __aexit__(self, *exc: Any) -> None:
+                return None
+
+            async def post(self, *args: Any, **kwargs: Any) -> httpx.Response:
+                raise exc_factory()
+
+        monkeypatch.setattr(web_mod.httpx, "AsyncClient", _FailingClient)
+        rendered = await WebSearchTool(api_key="k", provider="tavily").execute("q1")
+    finally:
+        web_mod.logger.remove(sink)
+
+    assert rendered == f"Error: Tavily search failed ({expected_type})"
+    assert not is_hard_tool_failure(rendered)
+    assert any(m == f"WebSearch error: Tavily ({expected_type})" for m in logged)
+
+
+async def test_web_search_proxy_error_never_echoes_raw_reason(monkeypatch: pytest.MonkeyPatch) -> None:
+    secret_reason = "407 Proxy Authentication Required: secret-proxy-cred"
+    logged: list[str] = []
+    sink = web_mod.logger.add(lambda msg: logged.append(msg.record["message"]), level="ERROR")
+    try:
+
+        class _FailingClient:
+            def __init__(self, *args: Any, **kwargs: Any) -> None:
+                pass
+
+            async def __aenter__(self) -> "_FailingClient":
+                return self
+
+            async def __aexit__(self, *exc: Any) -> None:
+                return None
+
+            async def post(self, *args: Any, **kwargs: Any) -> httpx.Response:
+                raise httpx.ProxyError(secret_reason)
+
+        monkeypatch.setattr(web_mod.httpx, "AsyncClient", _FailingClient)
+        rendered = await WebSearchTool(api_key="k", provider="serper").execute("q1")
+    finally:
+        web_mod.logger.remove(sink)
+
+    assert rendered == "Error: Serper search failed (ProxyError)"
+    assert "secret-proxy-cred" not in rendered
+    assert logged and all("secret-proxy-cred" not in m for m in logged)
+    assert any(m == "WebSearch error: Serper (ProxyError)" for m in logged)
+
+
+@pytest.mark.parametrize(
+    "exc_factory,expected_type",
+    [
+        (
+            lambda key: httpx.LocalProtocolError(f"Illegal header value b'Bearer {key}\\n'"),
+            "LocalProtocolError",
+        ),
+        (
+            lambda key: httpx.ConnectError(f"failed for https://serpapi.com/search?api_key={key}"),
+            "ConnectError",
+        ),
+        (
+            lambda key: RuntimeError(f"upstream rejected Authorization: Bearer {key} and api_key={key}"),
+            "RuntimeError",
+        ),
+    ],
+)
+async def test_web_search_never_leaks_credentials_in_error_or_logs(
+    monkeypatch: pytest.MonkeyPatch,
+    exc_factory: Any,
+    expected_type: str,
+) -> None:
+    secret = "k123"
+    logged: list[str] = []
+    sink = web_mod.logger.add(lambda msg: logged.append(msg.record["message"]), level="ERROR")
+    try:
+
+        class _FailingClient:
+            def __init__(self, *args: Any, **kwargs: Any) -> None:
+                pass
+
+            async def __aenter__(self) -> "_FailingClient":
+                return self
+
+            async def __aexit__(self, *exc: Any) -> None:
+                return None
+
+            async def post(self, *args: Any, **kwargs: Any) -> httpx.Response:
+                raise exc_factory(secret)
+
+        monkeypatch.setattr(web_mod.httpx, "AsyncClient", _FailingClient)
+        rendered = await WebSearchTool(api_key=secret, provider="tavily").execute("q1")
+    finally:
+        web_mod.logger.remove(sink)
+
+    assert rendered == f"Error: Tavily search failed ({expected_type})"
+    assert secret not in rendered
+    assert logged and all(secret not in m for m in logged)
+    assert any(m == f"WebSearch error: Tavily ({expected_type})" for m in logged)
+
+
+async def test_web_search_firecrawl_refusal_never_leaks_short_secret_or_duplicates_label(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    short_secret = "k123"
+    logged: list[str] = []
+    sink = web_mod.logger.add(lambda msg: logged.append(msg.record["message"]), level="ERROR")
+    try:
+        with _patched(monkeypatch, {"success": False, "error": f"invalid token {short_secret}"}):
+            rendered = await WebSearchTool(api_key=short_secret, provider="firecrawl").execute("q1")
+    finally:
+        web_mod.logger.remove(sink)
+
+    assert rendered == "Error: Firecrawl search refused"
+    assert rendered.count("Firecrawl") == 1
+    assert short_secret not in rendered
+    assert logged and all(short_secret not in m for m in logged)
+    assert any(m == "WebSearch error: Firecrawl search refused" for m in logged)
+
+
+@pytest.mark.parametrize(
+    "bad_key",
+    [
+        "tvly-bad\r\nkey",
+        "tvly-bad\vkey",
+        "tvly-bad\fkey",
+        "tvly-bad\x7fkey",
+    ],
+)
+async def test_web_search_rejects_malformed_header_key_before_httpcore_debug_logs(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    bad_key: str,
+) -> None:
+    import logging
+
+    logged: list[str] = []
+    sink = web_mod.logger.add(lambda msg: logged.append(msg.record["message"]), level="DEBUG")
+    called = False
+
+    def _forbid_client(*args: Any, **kwargs: Any) -> Any:
+        nonlocal called
+        called = True
+        raise AssertionError("httpx.AsyncClient must not run for malformed header keys")
+
+    monkeypatch.setattr(web_mod.httpx, "AsyncClient", _forbid_client)
+    try:
+        with caplog.at_level(logging.DEBUG, logger="httpcore"):
+            rendered = await WebSearchTool(api_key=bad_key, provider="tavily").execute("q1")
+    finally:
+        web_mod.logger.remove(sink)
+
+    assert not called
+    assert rendered.startswith("Error: Tavily API key contains invalid header characters.")
+    assert "tvly-bad" not in rendered
+    assert logged and all("tvly-bad" not in m for m in logged)
+    assert all("tvly-bad" not in r.getMessage() for r in caplog.records)
+
+
+async def test_web_search_real_proxy_connect_failure_redacts_httpcore_debug_logs(tmp_path: Path) -> None:
+    """Exercise a real localhost proxy CONNECT 407 with httpcore DEBUG bridged
+    through ``redirect_loguru_to_file``; the proxy-supplied reason phrase and
+    headers must stay out of the tool return, Raven logs, and bridged DEBUG log."""
+    import logging
+    import socket
+    import threading
+
+    from loguru import logger as loguru_logger
+
+    from raven.cli._log_file import redirect_loguru_to_file
+    from raven.config import loader, paths
+
+    secret_reason = "secret-proxy-cred"
+    secret_realm = "secret-proxy-realm"
+
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.bind(("127.0.0.1", 0))
+    port = srv.getsockname()[1]
+    srv.listen(1)
+
+    def _serve_once() -> None:
+        try:
+            conn, _ = srv.accept()
+            with conn:
+                conn.recv(4096)
+                conn.sendall(
+                    f'HTTP/1.1 407 Proxy Auth {secret_reason}\r\n'
+                    f'Proxy-Authenticate: Basic realm="{secret_realm}"\r\n'
+                    "Content-Length: 0\r\n\r\n".encode("ascii")
+                )
+        finally:
+            srv.close()
+
+    worker = threading.Thread(target=_serve_once, daemon=True)
+    worker.start()
+
+    root = logging.getLogger()
+    saved_root_handlers = list(root.handlers)
+    saved_root_level = root.level
+    httpcore_logger = logging.getLogger("httpcore")
+    saved_httpcore_level = httpcore_logger.level
+    saved_log_file = paths._log_file
+    loader.set_config_path(tmp_path / "config.json")
+    try:
+        log_path = redirect_loguru_to_file("gateway.log", file_level="DEBUG", terminal_level=None)
+        httpcore_logger.setLevel(logging.DEBUG)
+        tool = WebSearchTool(api_key="k", provider="serper", proxy=f"http://127.0.0.1:{port}")
+        rendered = await tool.execute("q1")
+        loguru_logger.remove()
+        log_text = log_path.read_text(encoding="utf-8") if log_path.exists() else ""
+    finally:
+        worker.join(timeout=2.0)
+        loguru_logger.remove()
+        loguru_logger.configure(patcher=None)
+        httpcore_logger.setLevel(saved_httpcore_level)
+        root.handlers = saved_root_handlers
+        root.level = saved_root_level
+        paths._log_file = saved_log_file
+        loader.set_config_path(None)  # type: ignore[arg-type]
+
+    assert rendered == "Error: Serper search failed (ProxyError)"
+    assert secret_reason not in rendered and secret_realm not in rendered
+    assert "receive_response_headers.complete return_value=(407, <redacted>)" in log_text
+    assert "WebSearch error: Serper (ProxyError)" in log_text
+    assert secret_reason not in log_text and secret_realm not in log_text
+
+
+async def test_web_search_forwarded_plain_http_response_strips_httpx_reason(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Exercise a real localhost forward-proxy plain-HTTP Firecrawl response
+    returning 407 with a peer-supplied reason phrase; the reason must not appear
+    in the tool return, Raven log, bridged httpx INFO summary, or httpcore DEBUG."""
+    import logging
+    import socket
+    import threading
+
+    from loguru import logger as loguru_logger
+
+    from raven.cli._log_file import redirect_loguru_to_file
+    from raven.config import loader, paths
+
+    secret_reason = "secret-http-reason"
+    secret_realm = "secret-http-realm"
+
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.bind(("127.0.0.1", 0))
+    port = srv.getsockname()[1]
+    srv.listen(1)
+
+    def _serve_once() -> None:
+        try:
+            conn, _ = srv.accept()
+            with conn:
+                conn.recv(4096)
+                conn.sendall(
+                    f"HTTP/1.1 407 Proxy Auth {secret_reason}\r\n"
+                    f'Proxy-Authenticate: Basic realm="{secret_realm}"\r\n'
+                    "Content-Length: 0\r\n\r\n".encode("ascii")
+                )
+        finally:
+            srv.close()
+
+    worker = threading.Thread(target=_serve_once, daemon=True)
+    worker.start()
+
+    root = logging.getLogger()
+    saved_root_handlers = list(root.handlers)
+    saved_root_level = root.level
+    httpcore_logger = logging.getLogger("httpcore")
+    saved_httpcore_level = httpcore_logger.level
+    httpx_logger = logging.getLogger("httpx")
+    saved_httpx_level = httpx_logger.level
+    saved_log_file = paths._log_file
+    monkeypatch.setenv("FIRECRAWL_API_BASE_URL", "http://firecrawl.invalid")
+    loader.set_config_path(tmp_path / "config.json")
+    try:
+        log_path = redirect_loguru_to_file("gateway.log", file_level="DEBUG", terminal_level=None)
+        httpcore_logger.setLevel(logging.DEBUG)
+        httpx_logger.setLevel(logging.INFO)
+        tool = WebSearchTool(provider="firecrawl", proxy=f"http://127.0.0.1:{port}")
+        rendered = await tool.execute("q1")
+        loguru_logger.remove()
+        log_text = log_path.read_text(encoding="utf-8") if log_path.exists() else ""
+    finally:
+        worker.join(timeout=2.0)
+        loguru_logger.remove()
+        loguru_logger.configure(patcher=None)
+        httpcore_logger.setLevel(saved_httpcore_level)
+        httpx_logger.setLevel(saved_httpx_level)
+        root.handlers = saved_root_handlers
+        root.level = saved_root_level
+        paths._log_file = saved_log_file
+        loader.set_config_path(None)  # type: ignore[arg-type]
+
+    assert rendered == "Error: Firecrawl answered HTTP 407"
+    assert secret_reason not in rendered and secret_realm not in rendered
+    assert 'HTTP Request: POST http://firecrawl.invalid/v2/search "HTTP/1.1 407"' in log_text
+    assert "receive_response_headers.complete return_value=(407, <redacted>)" in log_text
+    assert "WebSearch error: Firecrawl answered HTTP 407" in log_text
+    assert secret_reason not in log_text and secret_realm not in log_text

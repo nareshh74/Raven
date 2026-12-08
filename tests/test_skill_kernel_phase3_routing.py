@@ -858,3 +858,62 @@ def test_plan_turn_fast_filters_weak_and_caps_tail_anchor_reminders():
     anchors = [d for d in strong_plan.deltas if d.mode == "anchor_reminder"]
     assert len(anchors) == 3
     assert [d.skill_id for d in anchors] == ["local/tail4", "local/tail3", "local/tail2"]
+
+
+@pytest.mark.asyncio
+async def test_semantic_none_fallback_stays_quiet_without_tripping_breaker(monkeypatch, caplog):
+    import logging
+
+    from raven.agent import decision_model
+    from raven.skills.protocol import SkillActivationPlan
+
+    async def return_none(*args, **kwargs):
+        return None
+
+    monkeypatch.setattr(decision_model, "select_skills_with_decision_model", return_none)
+    engine = _engine()
+    ctx = _ctx(
+        [_skill()],
+        use_for_skills=True,
+        decision_binding=object(),
+        current_message="Design a complete project release workflow including checklist and deployment strategy.",
+    )
+    resolution = engine.resolve_input(ctx.current_message, "tui", ctx)
+    base = SkillActivationPlan("v2", 0, (), (), semantic_candidate_ids=("local/ship",))
+
+    with caplog.at_level(logging.WARNING, logger="raven_skill_kernel.engine"):
+        for _ in range(4):
+            assert await engine.plan_turn_semantic(base, resolution, ctx) is base
+
+    assert engine._semantic_failures == 0
+    assert engine._semantic_open_until == 0.0
+    assert not any("Skill decision failed open" in r.getMessage() for r in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_semantic_unexpected_exception_still_warns_and_counts_failures(monkeypatch, caplog):
+    import logging
+
+    from raven.agent import decision_model
+    from raven.skills.protocol import SkillActivationPlan
+
+    async def boom(*args, **kwargs):
+        raise ValueError("boom")
+
+    monkeypatch.setattr(decision_model, "select_skills_with_decision_model", boom)
+    engine = _engine()
+    ctx = _ctx(
+        [_skill()],
+        use_for_skills=True,
+        decision_binding=object(),
+        current_message="Design a complete project release workflow including checklist and deployment strategy.",
+    )
+    resolution = engine.resolve_input(ctx.current_message, "tui", ctx)
+    base = SkillActivationPlan("v2", 0, (), (), semantic_candidate_ids=("local/ship",))
+
+    with caplog.at_level(logging.WARNING, logger="raven_skill_kernel.engine"):
+        out = await engine.plan_turn_semantic(base, resolution, ctx)
+
+    assert out is base
+    assert engine._semantic_failures == 1
+    assert any("Skill decision failed open (ValueError)" in r.getMessage() for r in caplog.records)
