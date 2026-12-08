@@ -921,8 +921,13 @@ def build_trail(
         t.span_seconds = max(stamps) - min(stamps)
 
     raw_cited = []
-    for m in _URL_RE.finditer(answer or ""):
-        u = _clean(m.group(0))
+    ellipsis_cited: set[str] = set()
+    text = answer or ""
+    for m in _URL_RE.finditer(text):
+        raw = m.group(0)
+        u = _clean(raw)
+        if raw.rstrip("`*").endswith("...") or text[m.end() :].startswith("\u2026"):
+            ellipsis_cited.add(u)
         if u not in raw_cited:
             raw_cited.append(u)
     # Normalise both sides, then compare exactly. A reader service can hand back a
@@ -963,7 +968,19 @@ def build_trail(
     # the extractor's own artefacts, and a link a search did list must not be
     # called fabricated -- the heavier accusation -- for a defect the opened
     # check forgives.
-    t.cited_never_surfaced = [u for u in t.cited_not_opened if _match_form(u, surfaced) is None]
+    known_for_ellipsis = surfaced | norm_opened | norm_earlier
+    t.cited_never_surfaced = [
+        u
+        for u in t.cited_not_opened
+        if _match_form(u, surfaced) is None
+        and not (
+            u in ellipsis_cited
+            and (nu := _norm(u))
+            and "/" in nu
+            and len(nu.split("/", 1)[1]) >= 4
+            and any(k.startswith(nu) and not _arxiv_revision_of(nu, k) for k in known_for_ellipsis)
+        )
+    ]
     t.cited_other_revision = {
         u: read for u in t.cited_not_opened if (read := _other_revision(u, norm_opened | norm_earlier))
     }
