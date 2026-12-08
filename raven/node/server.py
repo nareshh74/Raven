@@ -71,6 +71,7 @@ from typing import Any, BinaryIO
 
 from raven.node import bundle, protocol
 from raven.utils import mirrors
+from raven.utils.processes import windows_no_window_kwargs
 
 _PARSE_ERROR = -32700
 _INVALID_REQUEST = -32600
@@ -483,6 +484,7 @@ def capture_login_env() -> dict[str, str]:
             # ``-i`` reaches for a controlling terminal; a session of its own
             # gives it none to take over.
             start_new_session=True,
+            **windows_no_window_kwargs(),
         )
     except (OSError, subprocess.SubprocessError):
         return dict(os.environ)
@@ -500,7 +502,9 @@ def _process_table() -> dict[int, int]:
     """Every process on this machine by its parent, as ``ps`` sees them now; empty when ``ps`` cannot be asked."""
     ps = shutil.which("ps") or "/bin/ps"
     try:
-        done = subprocess.run([ps, "-A", "-o", "pid=,ppid="], capture_output=True, text=True, timeout=5)
+        done = subprocess.run(
+            [ps, "-A", "-o", "pid=,ppid="], capture_output=True, text=True, timeout=5, **windows_no_window_kwargs()
+        )
     except (OSError, subprocess.SubprocessError):
         return {}
     table: dict[int, int] = {}
@@ -649,7 +653,9 @@ def _born(pid: int) -> str | None:
         pass
     ps = shutil.which("ps") or "/bin/ps"
     try:
-        done = subprocess.run([ps, "-o", "lstart=", "-p", str(pid)], capture_output=True, text=True, timeout=5)
+        done = subprocess.run(
+            [ps, "-o", "lstart=", "-p", str(pid)], capture_output=True, text=True, timeout=5, **windows_no_window_kwargs()
+        )
     except (OSError, subprocess.SubprocessError):
         return None
     text = " ".join(done.stdout.split())
@@ -687,7 +693,11 @@ def _still_ours(pid: int, command: Any, born: Any) -> bool:
     ps = shutil.which("ps") or "/bin/ps"
     try:
         done = subprocess.run(
-            [ps, "-ww", "-o", "pgid=,command=", "-p", str(pid)], capture_output=True, text=True, timeout=5
+            [ps, "-ww", "-o", "pgid=,command=", "-p", str(pid)],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            **windows_no_window_kwargs(),
         )
     except (OSError, subprocess.SubprocessError):
         return False
@@ -1294,6 +1304,7 @@ class Daemon:
                     start_new_session=True,
                     limit=_AGENT_LINE_LIMIT,
                     **_death_pact(),
+                    **windows_no_window_kwargs(),
                 )
             except OSError as exc:
                 raise _RefusedError(_INTERNAL_ERROR, f"could not start {argv[0]!r}: {exc.strerror or exc}") from None

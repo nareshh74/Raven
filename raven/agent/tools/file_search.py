@@ -26,6 +26,7 @@ from typing import Any
 
 from raven.agent.tools import remote_files, tree_walk
 from raven.agent.tools.filesystem import _FsTool
+from raven.utils.processes import windows_no_window_kwargs
 
 # Pseudo / system filesystem roots that must never be tree-walked. A model that
 # runs `grep <pat> /` (or find over /) would otherwise traverse the entire host
@@ -213,6 +214,7 @@ class GrepTool(_FsTool):
             *args,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
+            **windows_no_window_kwargs(),
         )
         try:
             out, err = await asyncio.wait_for(proc.communicate(), timeout=self._RG_TIMEOUT)

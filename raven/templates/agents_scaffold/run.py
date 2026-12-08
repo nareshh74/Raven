@@ -137,7 +137,7 @@ def main() -> int:
     log(f"[run] serve {sys.executable} -m raven acp (config {rendered})")
     argv = [sys.executable, "-m", "raven", "acp", "--config", str(rendered)]
     if sys.platform == "win32":
-        raise SystemExit(subprocess.call(argv))
+        raise SystemExit(subprocess.call(argv, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)))
     os.execv(sys.executable, argv)
     raise AssertionError("unreachable: execv does not return")
 

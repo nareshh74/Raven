@@ -41,6 +41,7 @@ import subprocess
 from typing import Any
 
 from raven.agent.subagent.probe_state import Remedy
+from raven.utils.processes import windows_no_window_kwargs
 from raven.utils.scratch import ScratchDir
 
 PRESET = "kimi_code"
@@ -362,6 +363,7 @@ async def _run(cfg: Any, *args: str) -> tuple[int | None, str]:
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
                 start_new_session=True,
+                **windows_no_window_kwargs(),
             )
         except OSError:
             return None, ""
@@ -399,6 +401,7 @@ async def _end_tree(proc: asyncio.subprocess.Process) -> None:
                 stderr=subprocess.DEVNULL,
                 timeout=_TASKKILL_TIMEOUT_S,
                 check=False,
+                **windows_no_window_kwargs(),
             )
     if proc.returncode is None:
         with contextlib.suppress(OSError):

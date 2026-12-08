@@ -50,6 +50,8 @@ from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 
+from raven.utils.processes import windows_no_window_kwargs
+
 KILL_TIMEOUT_S = 10.0
 """Long enough for a tree kill to walk the tree, short enough that a wedged one
 does not hold the caller past the budget it has already given up on."""
@@ -327,7 +329,7 @@ def _run(command: Sequence[str], *, timeout_s: float) -> tuple[int, str, str]:
         # Its own session where there are sessions, and the process group the
         # teardown can signal where there are not.
         start_new_session=not windows,
-        creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if windows else 0,
+        **windows_no_window_kwargs(subprocess.CREATE_NEW_PROCESS_GROUP if windows else 0),
     )
     with _LIVE_LOCK:
         _LIVE.add(process)
@@ -365,6 +367,7 @@ def terminate(process: subprocess.Popen) -> None:
                 capture_output=True,
                 timeout=KILL_TIMEOUT_S,
                 check=False,
+                **windows_no_window_kwargs(),
             )
         except (OSError, ValueError, subprocess.SubprocessError):
             pass

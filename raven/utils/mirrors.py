@@ -43,6 +43,8 @@ from urllib.parse import urlsplit
 
 from loguru import logger
 
+from raven.utils.processes import windows_no_window_kwargs
+
 OPT_OUT_ENV = "RAVEN_NO_MIRROR"
 _TRUTHY = {"1", "true", "yes", "on"}
 
@@ -453,6 +455,7 @@ def _npm_config(
             capture_output=True,
             timeout=timeout,
             check=False,
+            **windows_no_window_kwargs(),
         )
     except (OSError, subprocess.SubprocessError):
         return None
@@ -829,7 +832,7 @@ def _npm_install(prefix: Path, verb: str, env: Mapping[str, str], deadline: floa
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             start_new_session=os.name != "nt",
-            creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0),
+            **windows_no_window_kwargs(getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)),
         )
     except OSError as exc:
         logger.warning("npm could not be started in {}: {}", prefix, exc)
@@ -861,7 +864,11 @@ def _end_group(proc: subprocess.Popen) -> None:
         if taskkill:
             with contextlib.suppress(OSError, subprocess.SubprocessError):
                 subprocess.run(
-                    [taskkill, "/T", "/F", "/PID", str(proc.pid)], capture_output=True, timeout=30, check=False
+                    [taskkill, "/T", "/F", "/PID", str(proc.pid)],
+                    capture_output=True,
+                    timeout=30,
+                    check=False,
+                    **windows_no_window_kwargs(),
                 )
     else:
         with contextlib.suppress(OSError):

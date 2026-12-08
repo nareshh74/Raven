@@ -1198,15 +1198,17 @@ def _spawn_supervisor(port: int) -> None:
     same SIGHUP the shell does when the window closes -- taking the page's
     engine with it.
 
-    On Windows, ``creationflags`` with ``DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
-    | CREATE_NO_WINDOW`` detaches from the parent console so closing the terminal
-    tab does not kill the child.
+    On Windows, ``creationflags`` with ``CREATE_NEW_PROCESS_GROUP
+    | CREATE_NO_WINDOW`` detaches from the parent console without flashing a
+    console window so closing the terminal tab does not kill the child.
 
     ``-P`` for the reason ``_gateway_launch`` gives: this is the process that
     keeps the working directory it was started from.
     """
     import subprocess
     import sys
+
+    from raven.utils.processes import windows_no_window_kwargs
 
     log = _web_log_path()
     log.parent.mkdir(parents=True, exist_ok=True)
@@ -1227,9 +1229,7 @@ def _spawn_supervisor(port: int) -> None:
                 stdout=handle,
                 stderr=handle,
                 stdin=subprocess.DEVNULL,
-                creationflags=subprocess.DETACHED_PROCESS
-                | subprocess.CREATE_NEW_PROCESS_GROUP
-                | subprocess.CREATE_NO_WINDOW,
+                **windows_no_window_kwargs(subprocess.CREATE_NEW_PROCESS_GROUP),
             )
         else:
             subprocess.Popen(  # noqa: S603 - argv is this interpreter plus literals
@@ -1349,11 +1349,11 @@ def _supervise(port: int) -> None:
             print(_surface_line(surface), flush=True)
             try:
                 if sys.platform == "win32":
+                    from raven.utils.processes import windows_no_window_kwargs
+
                     proc = subprocess.Popen(  # noqa: S603 - see _gateway_launch
                         argv,
-                        creationflags=subprocess.DETACHED_PROCESS
-                        | subprocess.CREATE_NEW_PROCESS_GROUP
-                        | subprocess.CREATE_NO_WINDOW,
+                        **windows_no_window_kwargs(subprocess.CREATE_NEW_PROCESS_GROUP),
                     )
                 else:
                     proc = subprocess.Popen(  # noqa: S603 - see _gateway_launch

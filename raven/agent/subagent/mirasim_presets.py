@@ -40,6 +40,7 @@ from loguru import logger
 
 from raven.agent.subagent.vendored_agents import _resolved_python
 from raven.utils.commands import command_argv, resolve_subagent_command
+from raven.utils.processes import windows_no_window_kwargs
 
 MIRASIM_AGENTS: dict[str, tuple[str, str, str]] = {
     "mirasim_claude": ("claude", "Claude Code", "Anthropic's agentic coding tool"),
@@ -316,6 +317,7 @@ async def installed_agents(*, path: str | None) -> frozenset[str] | None:
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
             env=env,
+            **windows_no_window_kwargs(),
         )
     except OSError as exc:
         logger.debug("Mirasim was not asked which agents it has: {}", exc)

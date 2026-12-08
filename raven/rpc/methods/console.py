@@ -34,6 +34,7 @@ from raven.rpc.files import workspace_root as _workspace_root
 from raven.rpc.folder_dialog import pick_dir_argv
 from raven.skill_hub.policy import is_blocked
 from raven.utils.atomic_io import atomic_update
+from raven.utils.processes import windows_no_window_kwargs
 
 if TYPE_CHECKING:
     from raven.rpc.methods import AgentLoopFactory
@@ -2855,7 +2856,9 @@ def _open_with_system(target: Path, app: str = "") -> None:
     else:
         argv = [app, str(target)] if app else ["xdg-open", str(target)]
     try:
-        subprocess.Popen(argv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        subprocess.Popen(
+            argv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **windows_no_window_kwargs()
+        )
     except OSError as e:
         raise ConfigValidationError(f"open failed: {e}") from None
 

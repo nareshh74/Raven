@@ -429,6 +429,7 @@ def _smoke_handshake(row: object) -> tuple[str, str]:
     import threading
 
     from raven.utils.commands import command_argv
+    from raven.utils.processes import windows_no_window_kwargs
 
     frame = (
         json.dumps(
@@ -452,6 +453,7 @@ def _smoke_handshake(row: object) -> tuple[str, str]:
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
+        **windows_no_window_kwargs(),
     )
     stderr_reader: threading.Thread | None = None
     try:

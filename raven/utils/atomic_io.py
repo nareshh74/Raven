@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterator, TypeVar
 
 from raven.utils.portable_lock import file_lock
+from raven.utils.processes import windows_no_window_kwargs
 
 T = TypeVar("T")
 
@@ -277,7 +278,9 @@ def _protect_windows_private_file(path: Path, like: Path) -> None:
         executable = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
         result = subprocess.run(
             [str(executable), "-NoProfile", "-NonInteractive", "-Command", script],
-            capture_output=True, timeout=30,
+            capture_output=True,
+            timeout=30,
+            **windows_no_window_kwargs(),
         )
     except (KeyError, OSError, subprocess.SubprocessError) as exc:
         raise OSError("Cannot protect private Windows file before writing") from exc

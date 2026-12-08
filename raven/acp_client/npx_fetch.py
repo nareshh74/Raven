@@ -43,6 +43,7 @@ from raven.acp_client import leftovers
 from raven.acp_client.protocol import AcpConnectionError
 from raven.utils import mirrors
 from raven.utils.commands import command_argv
+from raven.utils.processes import windows_no_window_kwargs
 
 _NPX_NAMES = frozenset({"npx", "npx.cmd", "npx.exe"})
 _YES = frozenset({"-y", "--yes"})
@@ -271,6 +272,7 @@ def _ask_npm_for_its_cache(env: Mapping[str, str]) -> Path | None:
             text=True,
             timeout=_NPM_CONFIG_TIMEOUT_S,
             check=False,
+            **windows_no_window_kwargs(),
         )
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         logger.debug("npx fetch: `npm config get cache` did not answer: {}", exc)

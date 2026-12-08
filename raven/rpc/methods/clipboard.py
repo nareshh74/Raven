@@ -28,6 +28,7 @@ from loguru import logger
 
 from raven.config.paths import ensure_dir, get_workspace_path
 from raven.utils.images import detect_image_mime, estimate_image_tokens, image_pixel_size
+from raven.utils.processes import windows_no_window_kwargs
 
 if TYPE_CHECKING:
     from raven.rpc.dispatcher import Dispatcher
@@ -143,6 +144,7 @@ async def _read_clipboard_image() -> bytes | None:
                 *cmd,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.DEVNULL,
+                **windows_no_window_kwargs(),
             )
         except OSError:
             continue

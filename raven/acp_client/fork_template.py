@@ -49,6 +49,8 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
+from raven.utils.processes import windows_no_window_kwargs
+
 #: How long after starting an agent writes the modules it has imported. Long
 #: enough to cover its first session and turn, where nearly all of them load.
 LEARN_AFTER_S = 30.0
@@ -283,6 +285,7 @@ class ForkTemplate:
             cwd=str(self._dir),
             env=env,
             start_new_session=True,
+            **windows_no_window_kwargs(),
         )
         leftovers.record(self._proc.pid, "fork-template")
         self._log_task = asyncio.get_running_loop().create_task(self._log_stderr(self._proc), name="fork-template-log")

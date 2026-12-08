@@ -32,6 +32,7 @@ from raven.cli._log_file import _strip_tty_stream_handlers, redirect_loguru_to_f
 from raven.i18n import t
 from raven.rpc.cron_events import build_cron_callback_spine, fanout_cron_missed
 from raven.utils import asyncio_runner as bounded_asyncio
+from raven.utils.processes import windows_no_window_kwargs
 
 tui_app = typer.Typer(name="tui", help="Launch Raven native TUI (Ink+React).")
 
@@ -210,6 +211,7 @@ def find_node(
                 text=True,
                 timeout=5,
                 check=True,
+                **windows_no_window_kwargs(),
             )
             match = re.match(r"v(\d+)\.(\d+)\.(\d+)", proc.stdout.strip())
             if not match:
@@ -927,6 +929,7 @@ def _diagnose_crash(node_path: str, dist_entry: Path, cwd: Path) -> None:
             text=True,
             timeout=5,
             check=False,
+            **windows_no_window_kwargs(),
         )
         stderr_tail = "\n".join(proc.stderr.splitlines()[-20:])
         if stderr_tail:

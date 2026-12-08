@@ -31,6 +31,7 @@ from typing import Any
 
 from loguru import logger
 
+from raven.utils.processes import windows_no_window_kwargs
 from raven.utils.text import parse_frontmatter
 
 DISABLE_ENV_VAR = "RAVEN_DISABLE_SKILL_GATES"
@@ -613,6 +614,7 @@ def _git_changed_files(workdir_path: Path | None) -> list[str]:
                 text=True,
                 timeout=5,
                 check=False,
+                **windows_no_window_kwargs(),
             )
         except Exception:  # noqa: BLE001
             return None
