@@ -95,7 +95,7 @@ _MAX_ATTEMPT_REASON_CHARS = 300
 # in well under this; the bound exists only so a wedged registry (lock
 # contention, a stuck disk) can never hang the node -- or, in _finalize's
 # reconciliation pass, the whole run -- indefinitely.
-_REGISTRY_WRITE_TIMEOUT_S = 2.0
+_REGISTRY_WRITE_TIMEOUT_S = 10.0
 
 
 def _now_ms() -> int:
@@ -300,9 +300,31 @@ async def _write_node_status(
     """
     if not session_key:
         return
-    # Forwarded only when present: a write with no outcome -- every write of a
-    # graph without branches -- passes no keyword, only the five positional arguments.
-    outcome = {
+    try:
+        await asyncio.wait_for(
+            get_registry().upsert_dag_node(
+                session_key,
+                run_id,
+                node_id,
+                agent,
+                status,
+                **_node_write_kwargs(reason, selected_routes, route_evidence, assignment),
+            ),
+            timeout=_REGISTRY_WRITE_TIMEOUT_S,
+        )
+    except Exception:  # noqa: BLE001 - a status row must never fail or hang a node
+        logger.opt(exception=True).warning("DAG registry write failed for node {} (status={})", node_id, status)
+
+
+def _node_write_kwargs(
+    reason: str | None,
+    selected_routes: list[str] | None,
+    route_evidence: str | None,
+    assignment: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """Optional upsert keywords, forwarded only when present: a write with no outcome
+    -- every write of a graph without branches -- passes none."""
+    outcome: dict[str, Any] = {
         key: value
         for key, value in (("reason", reason), ("selected_routes", selected_routes), ("route_evidence", route_evidence))
         if value is not None
@@ -313,13 +335,34 @@ async def _write_node_status(
             instance=assignment.get("instance"),
             instance_auto=bool(assignment.get("instance_auto")),
         )
-    try:
-        await asyncio.wait_for(
-            get_registry().upsert_dag_node(session_key, run_id, node_id, agent, status, **outcome),
-            timeout=_REGISTRY_WRITE_TIMEOUT_S,
+    return outcome
+
+
+async def _write_node_statuses(session_key: str | None, run_id: str, rows: list[dict[str, Any]]) -> None:
+    """Best-effort batched ``_write_node_status``: one lock hold, one flush for all rows.
+
+    Each row holds ``node_id``, ``agent``, ``status`` plus the optional ``reason``,
+    ``selected_routes``, ``route_evidence`` and ``assignment``.
+    """
+    if not session_key or not rows:
+        return
+    updates = [
+        dict(
+            session_key=session_key,
+            run_id=run_id,
+            node_id=r["node_id"],
+            agent=r["agent"],
+            status=r["status"],
+            **_node_write_kwargs(
+                r.get("reason"), r.get("selected_routes"), r.get("route_evidence"), r.get("assignment")
+            ),
         )
-    except Exception:  # noqa: BLE001 - a status row must never fail or hang a node
-        logger.opt(exception=True).warning("DAG registry write failed for node {} (status={})", node_id, status)
+        for r in rows
+    ]
+    try:
+        await asyncio.wait_for(get_registry().upsert_dag_nodes(updates), timeout=_REGISTRY_WRITE_TIMEOUT_S)
+    except Exception:  # noqa: BLE001 - a status row must never fail or hang a run
+        logger.opt(exception=True).warning("DAG registry batch write failed for run {} ({} nodes)", run_id, len(rows))
 
 
 async def _link_node_instance(
@@ -1854,19 +1897,19 @@ async def _seal_predecessor(proposal: ReplanProposal, *, plan: CarryPlan, seal: 
             logger.opt(exception=True).warning("DAG run {} could not write its sealed {}", seal.run_id, what)
     if ctx.session_key:
         agents = {node.id: node.subagent for node in seal.nodes}
-        await asyncio.gather(
-            *(
-                _write_node_status(
-                    ctx.session_key,
-                    seal.run_id,
-                    nid,
-                    _current_agent(nid, ctx.state, agents[nid]),
-                    node_status,
-                    **seal.outcomes[nid],
+        await _write_node_statuses(
+            ctx.session_key,
+            seal.run_id,
+            [
+                dict(
+                    node_id=nid,
+                    agent=_current_agent(nid, ctx.state, agents[nid]),
+                    status=node_status,
                     assignment=_assignment_fields(nid, ctx.state),
+                    **seal.outcomes[nid],
                 )
                 for nid, node_status in stayed.items()
-            )
+            ],
         )
     activity.forget_settled(node_live_key(seal.run_id, nid) for nid in stayed)
 
@@ -4620,25 +4663,23 @@ async def _finalize(
     )
 
     if session_key:
-        # Concurrent, not sequential: each call already has its own bounded
-        # timeout (_REGISTRY_WRITE_TIMEOUT_S), so awaiting them one at a time
-        # would make teardown scale as N x that timeout under a contended
-        # registry. Run them all at once so the worst case is roughly one
-        # timeout window regardless of node count. Each carries the node's outcome:
-        # the row is rebuilt on every write, so a bare status here would erase it.
-        await asyncio.gather(
-            *(
-                _write_node_status(
-                    session_key,
-                    store.run_id,
-                    node.id,
-                    _current_agent(node.id, state, node.subagent),
-                    status[node.id],
-                    **outcomes[node.id],
+        # One batched write: a single lock hold and a single whole-file flush for
+        # every node, so teardown cost does not scale with node count. Each row carries
+        # the node's outcome: the row is rebuilt on every write, so a bare status
+        # here would erase it.
+        await _write_node_statuses(
+            session_key,
+            store.run_id,
+            [
+                dict(
+                    node_id=node.id,
+                    agent=_current_agent(node.id, state, node.subagent),
+                    status=status[node.id],
                     assignment=_assignment_fields(node.id, state),
+                    **outcomes[node.id],
                 )
                 for node in own_nodes
-            )
+            ],
         )
 
     terminal_outputs: list[dict] = []
