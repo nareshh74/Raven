@@ -66,8 +66,186 @@ async def test_half_open_has_one_probe_and_recovers():
     assert await dm.select_skills_with_decision_model(b, "task", [("a", "desc")]) is None
     release.set()
     assert await probe == ["a"]
-    assert state.failures == 0 and state.opened_at is None
+    assert state.failures == 0 and state.opened_at is None and state.cooldown == dm._TRANSIENT_COOLDOWN_S
     assert calls == 4
+
+
+def _http_error(status: int, body: str = "denied"):
+    import httpx
+
+    req = httpx.Request("POST", "http://x/v1/chat")
+    return httpx.HTTPStatusError("err", request=req, response=httpx.Response(status, text=body, request=req))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [401, 403])
+async def test_auth_error_opens_circuit_immediately_with_long_cooldown(status):
+    calls = 0
+
+    async def chat(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        raise _http_error(status)
+
+    b = binding(chat)
+    assert await dm.select_skills_with_decision_model(b, "task", [("a", "desc")]) is None
+    assert calls == 1
+    state = next(iter(dm._CIRCUITS.values()))
+    assert state.opened_at is not None
+    assert state.cooldown == dm._AUTH_COOLDOWN_S == 900.0
+    assert state.failures >= dm._FAILURE_THRESHOLD
+
+    # Still short-circuited after the 30s transient cooldown has passed
+    state.opened_at -= 35
+    assert await dm.select_skills_with_decision_model(b, "task", [("a", "desc")]) is None
+    assert calls == 1
+
+
+@pytest.mark.asyncio
+async def test_auth_circuit_half_open_probe_recovers_and_reopens_on_403():
+    outcomes = [_http_error(403), _http_error(403), SimpleNamespace(content='{"selected":["0"]}')]
+    calls = 0
+
+    async def chat(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        out = outcomes[calls - 1]
+        if isinstance(out, Exception):
+            raise out
+        return out
+
+    b = binding(chat)
+    # 1) First 403 opens immediately with 900s cooldown
+    assert await dm.select_skills_with_decision_model(b, "task", [("a", "desc")]) is None
+    state = next(iter(dm._CIRCUITS.values()))
+    assert calls == 1 and state.cooldown == dm._AUTH_COOLDOWN_S
+
+    # 2) Half-open probe after >900s that hits 403 again re-opens immediately for 900s
+    state.opened_at -= dm._AUTH_COOLDOWN_S + 1
+    assert await dm.select_skills_with_decision_model(b, "task", [("a", "desc")]) is None
+    assert calls == 2 and state.opened_at is not None and state.cooldown == dm._AUTH_COOLDOWN_S
+    state.opened_at -= 35
+    assert await dm.select_skills_with_decision_model(b, "task", [("a", "desc")]) is None
+    assert calls == 2
+
+    # 3) Half-open probe after >900s that succeeds closes circuit and resets cooldown to 30s
+    state.opened_at -= dm._AUTH_COOLDOWN_S + 1
+    assert await dm.select_skills_with_decision_model(b, "task", [("a", "desc")]) == ["a"]
+    assert calls == 3
+    assert state.failures == 0 and state.opened_at is None and state.cooldown == dm._TRANSIENT_COOLDOWN_S
+
+
+@pytest.mark.asyncio
+async def test_auth_half_open_probe_transient_failure_uses_transient_cooldown():
+    outcomes = [_http_error(403), _http_error(500), SimpleNamespace(content='{"selected":["0"]}')]
+    calls = 0
+
+    async def chat(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        out = outcomes[calls - 1]
+        if isinstance(out, Exception):
+            raise out
+        return out
+
+    b = binding(chat)
+    assert await dm.select_skills_with_decision_model(b, "task", [("a", "desc")]) is None
+    state = next(iter(dm._CIRCUITS.values()))
+    assert state.cooldown == dm._AUTH_COOLDOWN_S
+
+    # Half-open probe after >900s fails with 500 -> re-opens with 30s transient cooldown, not 900s
+    state.opened_at -= dm._AUTH_COOLDOWN_S + 1
+    assert await dm.select_skills_with_decision_model(b, "task", [("a", "desc")]) is None
+    assert calls == 2 and state.cooldown == dm._TRANSIENT_COOLDOWN_S
+
+    # After 35s (>30s), probe runs and succeeds
+    state.opened_at -= 35
+    assert await dm.select_skills_with_decision_model(b, "task", [("a", "desc")]) == ["a"]
+    assert calls == 3 and state.opened_at is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("make_exc", [
+    lambda: _http_error(500, "server error"),
+    lambda: TimeoutError("timed out"),
+    lambda: OSError("network down"),
+])
+async def test_transient_errors_keep_three_failure_threshold_and_30s_cooldown(make_exc):
+    calls = 0
+
+    async def chat(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        if calls <= 3:
+            raise make_exc()
+        return SimpleNamespace(content='{"selected":["0"]}')
+
+    b = binding(chat)
+    for expected in (1, 2):
+        assert await dm.select_skills_with_decision_model(b, "task", [("a", "desc")]) is None
+        state = next(iter(dm._CIRCUITS.values()))
+        assert calls == expected and state.opened_at is None
+
+    assert await dm.select_skills_with_decision_model(b, "task", [("a", "desc")]) is None
+    state = next(iter(dm._CIRCUITS.values()))
+    assert calls == 3 and state.opened_at is not None and state.cooldown == dm._TRANSIENT_COOLDOWN_S == 30.0
+
+    # Short-circuited while <30s
+    assert await dm.select_skills_with_decision_model(b, "task", [("a", "desc")]) is None
+    assert calls == 3
+
+    # Probes and recovers after >30s
+    state.opened_at -= 31
+    assert await dm.select_skills_with_decision_model(b, "task", [("a", "desc")]) == ["a"]
+    assert calls == 4 and state.opened_at is None and state.failures == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("second_outcome,expected_second", [
+    (_http_error(500, "server error"), None),
+    (SimpleNamespace(content='{"selected":["0"]}'), ["a"]),
+])
+async def test_inflight_completion_does_not_clear_or_shorten_auth_cooldown(second_outcome, expected_second):
+    both_entered = asyncio.Event()
+    release_first = asyncio.Event()
+    release_second = asyncio.Event()
+    calls = 0
+
+    async def chat(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        idx = calls
+        if idx == 2:
+            both_entered.set()
+        if idx == 1:
+            await release_first.wait()
+            raise _http_error(403, "forbidden")
+        await release_second.wait()
+        if isinstance(second_outcome, Exception):
+            raise second_outcome
+        return second_outcome
+
+    b = binding(chat)
+    t1 = asyncio.create_task(dm.select_skills_with_decision_model(b, "task1", [("a", "desc")]))
+    t2 = asyncio.create_task(dm.select_skills_with_decision_model(b, "task2", [("a", "desc")]))
+    await asyncio.wait_for(both_entered.wait(), timeout=2)
+
+    release_first.set()
+    assert await t1 is None
+    state = next(iter(dm._CIRCUITS.values()))
+    assert state.opened_at is not None and state.cooldown == dm._AUTH_COOLDOWN_S
+
+    release_second.set()
+    assert await t2 == expected_second
+    assert calls == 2
+    assert state.opened_at is not None and state.cooldown == dm._AUTH_COOLDOWN_S
+
+    # Still short-circuited after +35s (>30s transient cooldown, <900s auth cooldown)
+    state.opened_at -= 35
+    info = {}
+    assert await dm._decide(b, "task3", [("a", "desc")], "skills", 1, 2.0, None, info) is None
+    assert info["fallback_reason"] == "circuit_open"
+    assert calls == 2
 
 
 @pytest.mark.asyncio

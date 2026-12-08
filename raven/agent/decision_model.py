@@ -21,10 +21,18 @@ if TYPE_CHECKING:
     from raven.providers.pool import ProviderPool
 
 
+_FAILURE_THRESHOLD = 3
+_TRANSIENT_COOLDOWN_S = 30.0
+_AUTH_COOLDOWN_S = 900.0
+_AUTH_STATUS_CODES = frozenset({401, 403})
+
+
 @dataclass
 class _Circuit:
     failures: int = 0
     opened_at: float | None = None
+    cooldown: float = _TRANSIENT_COOLDOWN_S
+    generation: int = 0
     probing: bool = False
 
 
@@ -181,11 +189,14 @@ async def _decide_core(
         )
         return None
 
+    is_probe = False
     if circuit.opened_at is not None:
-        if started - circuit.opened_at < 30 or circuit.probing:
+        if started - circuit.opened_at < circuit.cooldown or circuit.probing:
             return fallback("circuit_open")
         circuit.probing = True
+        is_probe = True
         log.bind(event="decision_model.circuit").warning("decision_model.circuit state=half_open")
+    seen_generation = circuit.generation
     cap = cfg.timeout_seconds if cfg and cfg.timeout_seconds is not None else (2.0 if use_case == "skills" else 4.0)
     default_timeout = 2.0 if use_case == "skills" else 4.0
     deadline = started + (cap if timeout == default_timeout else min(timeout, cap))
@@ -212,22 +223,34 @@ async def _decide_core(
     except asyncio.CancelledError:
         raise
     except Exception as exc:
-        circuit.failures += 1
-        if circuit.failures >= 3:
-            circuit.opened_at = time.monotonic()
-            log.bind(event="decision_model.circuit").warning("decision_model.circuit state=open")
         status, raw_body = _http_error_details(exc)
+        auth_error = status in _AUTH_STATUS_CODES
+        stale_open = circuit.opened_at is not None and circuit.generation != seen_generation
+        if auth_error or not stale_open:
+            circuit.failures += 1
+            if auth_error or circuit.failures >= _FAILURE_THRESHOLD:
+                if auth_error:
+                    circuit.failures = max(circuit.failures, _FAILURE_THRESHOLD)
+                circuit.opened_at = time.monotonic()
+                circuit.cooldown = _AUTH_COOLDOWN_S if auth_error else _TRANSIENT_COOLDOWN_S
+                circuit.generation += 1
+                log.bind(event="decision_model.circuit", cooldown_s=circuit.cooldown, http_status=status).warning(
+                    "decision_model.circuit state=open cooldown_s={}", int(circuit.cooldown),
+                )
         reason = "timeout" if isinstance(exc, TimeoutError) else (
             f"http_{status // 100}xx" if isinstance(status, int) else
             "invalid_output" if isinstance(exc, (ValueError, KeyError, TypeError, IndexError)) else "transport_error"
         )
         return fallback(reason, status, _scrub(raw_body) if status is not None else "")
     finally:
-        circuit.probing = False
-    if circuit.opened_at is not None:
-        log.bind(event="decision_model.circuit").info("decision_model.circuit state=closed")
-    circuit.failures = 0
-    circuit.opened_at = None
+        if is_probe:
+            circuit.probing = False
+    if not (circuit.opened_at is not None and circuit.generation != seen_generation):
+        if circuit.opened_at is not None:
+            log.bind(event="decision_model.circuit").info("decision_model.circuit state=closed")
+        circuit.failures = 0
+        circuit.opened_at = None
+        circuit.cooldown = _TRANSIENT_COOLDOWN_S
     elapsed = round((time.monotonic() - started) * 1000, 2)
     confidence = max(result.probabilities.values(), default=None)
     info.update(outcome="routed", latency_ms=elapsed, http_status=result.http_status, confidence=confidence)
