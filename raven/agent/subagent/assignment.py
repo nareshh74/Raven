@@ -16,7 +16,6 @@ from loguru import logger
 
 from raven.agent.decision_model import select_specialist_with_decision_model
 from raven.agent.subagent.builtin_agents import GENERIC_AGENT
-from raven.agent.subagent.coding_scoreboard import CODING_AGENTS, classify_coding_task, select_coding_agent
 
 EVENT = "subagent.assignment"
 
@@ -98,22 +97,10 @@ async def assign_specialist(
     latency = info.get("latency_ms")
     if latency is None:
         latency = round((time.monotonic() - started) * 1000, 2)
-    coding = {"category": None, "heuristic_pick": None, "overridden": False, "from": None, "to": None}
     valid = chosen is not None and chosen in names
     final: str | None
     if valid:
         final = chosen
-        if chosen in CODING_AGENTS:
-            coding["category"] = classify_coding_task(task_text)
-            if coding["category"] is not None:
-                try:
-                    picked = await asyncio.to_thread(select_coding_agent, task_text, list(names))
-                except (OSError, ValueError, TypeError, AttributeError):
-                    picked = None
-                coding["heuristic_pick"] = picked
-                if picked and picked != chosen:
-                    coding.update(overridden=True, **{"from": chosen, "to": picked})
-                    final = picked
         outcome, reason = "routed", None
     else:
         reason = "error" if error else _reason(info, chosen)
@@ -126,6 +113,8 @@ async def assign_specialist(
         "kind": kind, "call_id": call_id, "caller_requested_agent": requested or named,
         "decision_model": info.get("model"), "outcome": outcome, "fallback_reason": reason,
         "decision_pick": chosen, "confidence": info.get("confidence"), "latency_ms": latency,
-        "coding": coding, "final_agent": final, "flag": _flag(requested or named),
+        "coding": {"category": None, "heuristic_pick": None, "overridden": False,
+                   "from": None, "to": None},
+        "final_agent": final, "flag": _flag(requested or named),
     })
     return final

@@ -3095,6 +3095,16 @@ def test_no_preset_description_carries_operator_instructions() -> None:
         assert not found, f"{key}: {found} is addressed to a person, not to the dispatching model"
 
 
+@pytest.mark.parametrize("key", ["claude_code", "codex", "github_copilot", "dsh", "hermes"])
+def test_coding_harness_preset_describes_host_work(key: str) -> None:
+    from raven.agent.subagent.presets import third_party_subagent_preset
+
+    description = third_party_subagent_preset(key)["description"].lower()
+    assert len(description) >= 150
+    assert all(word in description for word in ("coding", "files", "workspace"))
+    assert "on this host" not in description
+
+
 def test_every_install_hint_names_a_row_that_defers_to_a_local_install() -> None:
     """A hint keyed by a name no preset has would never match, and say nothing.
 

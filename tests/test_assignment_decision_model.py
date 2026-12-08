@@ -13,14 +13,16 @@ from raven.agent.subagent.dag_tool import SubAgentDagTool
 
 NAMES = ["DSH", "Raven-Code", "Raven-General"]
 TASK = "Write a PowerShell script to deploy the service"
+NO_OVERRIDE = {"category": None, "heuristic_pick": None, "overridden": False, "from": None, "to": None}
 
 
 @pytest.fixture
 def rows(tmp_path, monkeypatch):
     path = tmp_path / "usage.jsonl"
     monkeypatch.setattr(asg, "_telemetry_path", lambda: path)
-    monkeypatch.setenv("RAVEN_CODING_STATS_PATH", str(tmp_path / "stats.json"))
-    monkeypatch.setenv("RAVEN_CODING_PROBE_STATE_PATH", str(tmp_path / "probe.json"))
+    monkeypatch.setenv("RAVEN_HOME", str(tmp_path))
+    monkeypatch.setenv("RAVEN_CODING_STATS_PATH", str(tmp_path / "coding-agent-stats.json"))
+    monkeypatch.setenv("RAVEN_CODING_PROBE_STATE_PATH", str(tmp_path / "subagent_test_state.json"))
 
     def read():
         return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
@@ -39,9 +41,9 @@ def _decide(monkeypatch, pick=None, reason=None, exc=None):
     monkeypatch.setattr(asg, "select_specialist_with_decision_model", fake)
 
 
-async def _assign(requested, task="Plan a trip"):
+async def _assign(requested, task="Plan a trip", names=NAMES):
     return await asg.assign_specialist(
-        Mock(), kind="spawn", call_id="c1", requested=requested, task_text=task, roster_text="r", names=NAMES
+        Mock(), kind="spawn", call_id="c1", requested=requested, task_text=task, roster_text="r", names=names
     )
 
 
@@ -82,14 +84,30 @@ async def test_no_requested_agent_falls_to_generic_then_none(monkeypatch, rows):
 
 
 @pytest.mark.asyncio
-async def test_heuristic_override_is_logged(monkeypatch, rows):
+async def test_decision_model_coding_pick_ignores_scoreboard(monkeypatch, rows, tmp_path):
     _decide(monkeypatch, pick="Raven-Code")
-    monkeypatch.setattr(asg, "select_coding_agent", Mock(return_value="DSH"))
-    assert await _assign(None, TASK) == "DSH"
-    coding = rows()[0]["coding"]
-    assert coding["overridden"] is True
-    assert (coding["from"], coding["to"], coding["heuristic_pick"]) == ("Raven-Code", "DSH", "DSH")
-    assert coding["category"] == "devops_scripting"
+    stats = {"version": 1, "categories": {"devops_scripting": {"Raven-Code": {"attempts": 4}}}}
+    (tmp_path / "coding-agent-stats.json").write_text(json.dumps(stats), encoding="utf-8")
+    assert await _assign(None, TASK) == "Raven-Code"
+    assert rows()[0]["coding"] == NO_OVERRIDE
+
+
+@pytest.mark.asyncio
+async def test_stale_probe_failure_does_not_exclude_hermes(monkeypatch, rows, tmp_path):
+    _decide(monkeypatch, pick="Hermes Agent")
+    verdict = {
+        "source": "config",
+        "name": "Hermes Agent",
+        "fingerprint": "1f7241195b160b0c",
+        "ok": False,
+        "detail": "Gateway inaccessible: client_elevated",
+        "testedAtMs": 1,
+    }
+    (tmp_path / "subagent_test_state.json").write_text(
+        json.dumps({"version": 1, "verdicts": [verdict]}), encoding="utf-8"
+    )
+    assert await _assign(None, TASK, names=["Hermes Agent", "DSH"]) == "Hermes Agent"
+    assert rows()[0]["coding"] == NO_OVERRIDE
 
 
 def _spawn_tool(tmp_path):
@@ -111,6 +129,7 @@ async def test_instance_resume_stays_pinned(monkeypatch, rows, tmp_path):
     assert manager.spawn.await_args.kwargs["agent"] == "DSH"
     row = rows()[0]
     assert (row["outcome"], row["flag"], row["final_agent"]) == ("pinned", "instance_pinned", "DSH")
+    assert row["coding"] == NO_OVERRIDE
 
 
 @pytest.mark.asyncio
