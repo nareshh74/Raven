@@ -33,9 +33,11 @@ import logging
 import math
 import re
 import sys
+import threading
 import time
 import weakref
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from enum import Enum
 from types import SimpleNamespace
@@ -242,7 +244,13 @@ def _add_batches(payload_messages: list[dict[str, Any]]) -> list[list[dict[str, 
 # sized by what the caller loses when they run out: a read that overruns costs
 # the turn its recalled memory, a write that overruns costs that turn's memory
 # permanently, and neither is worth a minute of the user's time.
-_RECALL_TIMEOUT_S: float = 4.0
+_RECALL_TIMEOUT_S: float = 6.0
+# Strictly shorter than the outer deadline so a stalled TCP connect raises
+# httpx.ConnectTimeout (immediate demotion) before wait_for cancels it.
+_RECALL_CONNECT_TIMEOUT_S: float = min(2.0, _RECALL_TIMEOUT_S / 2)
+# /get audit reads keep their pre-recall-change 4s; not tied to the recall deadline.
+_AUDIT_READ_TIMEOUT_S: float = 4.0
+_RECALL_BREAKER_DELAYS_S = (10.0, 30.0, 60.0, 300.0)
 _STORE_TIMEOUT_S: float = 10.0
 # ...and an append is not flat work: EverOS may carve a boundary out of any
 # add, which runs a model, so the cost follows how much is handed over. A turn
@@ -413,10 +421,21 @@ class _HttpEverosAdapter:
         self._base_url = base_url.rstrip("/")
         self._api_key = api_key
         self._owns_client = client is None
-        self._client = client or httpx.AsyncClient(
-            timeout=httpx.Timeout(timeout_s),
-        )
+        if client is not None:
+            self._client = client
+        else:
+            from urllib.parse import urlparse
+
+            timeout = httpx.Timeout(timeout_s, connect=min(timeout_s, _RECALL_CONNECT_TIMEOUT_S))
+            limits = httpx.Limits(keepalive_expiry=60.0)
+            if sys.platform == "win32" and urlparse(self._base_url).hostname == "localhost":
+                # Avoid Windows IPv6 ::1 refusal delay when connecting to IPv4-bound localhost.
+                transport = httpx.AsyncHTTPTransport(local_address="0.0.0.0", limits=limits)
+                self._client = httpx.AsyncClient(timeout=timeout, transport=transport)
+            else:
+                self._client = httpx.AsyncClient(timeout=timeout, limits=limits)
         self._caps: dict[str, bool] | None = None
+        self._caps_lock: asyncio.Lock | None = None
 
     async def aclose(self) -> None:
         """Close the underlying client if we own it. Idempotent."""
@@ -427,6 +446,20 @@ class _HttpEverosAdapter:
         if self._api_key:
             return {"Authorization": f"Bearer {self._api_key}"}
         return {}
+
+    def _capped_timeout(self, cap: float) -> httpx.Timeout:
+        """Per-phase ``min(configured, cap)``; connect is also capped by the recall connect cap."""
+        cfg = self._client.timeout
+
+        def phase(v: float | None, c: float) -> float:
+            return c if v is None else min(v, c)
+
+        return httpx.Timeout(
+            connect=phase(cfg.connect, min(cap, _RECALL_CONNECT_TIMEOUT_S)),
+            read=phase(cfg.read, cap),
+            write=phase(cfg.write, cap),
+            pool=phase(cfg.pool, cap),
+        )
 
     async def _capabilities(self) -> dict[str, bool]:
         """What the server built, from ``/health``, cached for this adapter.
@@ -440,14 +473,20 @@ class _HttpEverosAdapter:
         Cached because everos documents a tier change as requiring a server
         restart, and the adapter does not outlive one.
         """
-        if self._caps is None:
+        if self._caps is not None:
+            return self._caps
+        if self._caps_lock is None:
+            self._caps_lock = asyncio.Lock()
+        async with self._caps_lock:
+            if self._caps is not None:
+                return self._caps
             caps = await self._probe_capabilities()
             if not caps:
                 # Not an answer, so not cached: the next call asks again rather
                 # than sending untuned requests for the life of the adapter.
                 return {}
             self._caps = caps
-        return self._caps
+            return self._caps
 
     async def _probe_capabilities(self) -> dict[str, bool]:
         from raven_everos.health import HEALTH_TIMEOUT_S, parse_capabilities
@@ -459,10 +498,12 @@ class _HttpEverosAdapter:
             r = await self._client.get(
                 f"{self._base_url}/health",
                 headers=self._headers(),
-                timeout=HEALTH_TIMEOUT_S,
+                timeout=self._capped_timeout(HEALTH_TIMEOUT_S),
             )
             r.raise_for_status()
             payload = r.json()
+        except (httpx.ConnectError, httpx.ConnectTimeout):
+            raise  # unreachable daemon: let recall()'s breaker demote on strike 1
         except Exception as exc:
             logger.warning("everos health probe failed (%s); leaving search parameters untouched", _format_exc(exc))
             return {}
@@ -520,7 +561,9 @@ class _HttpEverosAdapter:
             body["agent_id"] = agent_id
         body.update(await self._search_tuning(agent_id=agent_id))
         url = f"{self._base_url}/api/v2/memory/search"
-        r = await self._client.post(url, json=body, headers=self._headers())
+        r = await self._client.post(
+            url, json=body, headers=self._headers(), timeout=self._capped_timeout(_RECALL_TIMEOUT_S)
+        )
         r.raise_for_status()
         payload = r.json() or {}
         # Server returns ``{request_id, data: {episodes, profiles, ...}}``.
@@ -599,7 +642,7 @@ class _HttpEverosAdapter:
                     "page_size": _SESSION_PAGE_SIZE,
                 },
                 headers=self._headers(),
-                timeout=_RECALL_TIMEOUT_S,
+                timeout=_AUDIT_READ_TIMEOUT_S,
             )
             r.raise_for_status()
             data = (r.json() or {}).get("data") or {}
@@ -733,8 +776,17 @@ class EverosBackend:
         self._proc: Any | None = None
         self._reported: set[ServiceState] = set()
         self._probe_task: asyncio.Task | None = None
+        self._probe_executor: ThreadPoolExecutor | None = None
+        self._probe_slots = threading.BoundedSemaphore(2)
         self._last_probe_at: float = 0.0
         self._last_respawn_at = 0.0
+        self._recall_failures = 0
+        self._consecutive_recall_timeouts = 0
+        self._recall_retry_at = 0.0
+        self._recall_canary = False
+        self._store_failures = 0
+        self._store_retry_at = 0.0
+        self._recall_generation = 0
         # Whether ``start()`` has returned. Until then the spawn is its to make.
         self._started = False
         self._store_inflight: set[asyncio.Task] = set()
@@ -767,7 +819,7 @@ class EverosBackend:
 
     # ── Service state ───────────────────────────────────────────────
 
-    def _apply_probe(self, result: Any) -> None:
+    def _apply_probe(self, result: Any, *, caps: dict[str, bool] | None = None) -> None:
         """Move the state to whatever the probe just proved.
 
         ``REFUSED`` is the only result that needs a second question. Nothing is
@@ -781,6 +833,11 @@ class EverosBackend:
         if self._state in _TERMINAL_STATES:
             return
         if result is ProbeVerdict.OK:
+            if isinstance(self._adapter, _HttpEverosAdapter):
+                if caps:
+                    self._adapter._caps = dict(caps)
+                elif self._state is not ServiceState.READY:
+                    self._adapter._caps = None
             self._state = ServiceState.READY
             return
         if result is ProbeVerdict.TIMEOUT:
@@ -823,7 +880,7 @@ class EverosBackend:
         """
         import time as _time
 
-        if self._state in _TERMINAL_STATES:
+        if self._stopping or self._state in _TERMINAL_STATES:
             return
         if self._probe_task is not None and not self._probe_task.done():
             return
@@ -837,11 +894,28 @@ class EverosBackend:
             self._probe_task = None
 
     async def _probe_once(self) -> None:
-        from raven_everos.server import ProbeVerdict, probe_health
+        from raven_everos.server import ProbeVerdict, _probe_caps_seq, _take_probe_caps, probe_health
 
         base_url = self._config.get("base_url") or DEFAULT_EVEROS_BASE_URL
-        result = await asyncio.to_thread(probe_health, base_url)
-        self._apply_probe(result)
+        if self._stopping or not self._probe_slots.acquire(blocking=False):
+            return
+        before_seq = _probe_caps_seq()
+        try:
+            if self._probe_executor is None:
+                self._probe_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="everos-probe")
+            future = self._probe_executor.submit(probe_health, base_url)
+        except BaseException:
+            self._probe_slots.release()
+            raise
+        # Cancelling the asyncio waiter cannot stop a running worker. Keep its
+        # slot until the actual work ends so the executor queue stays bounded.
+        slots = self._probe_slots
+        future.add_done_callback(lambda _future: slots.release())
+        result = await asyncio.wrap_future(future)
+        if self._stopping:
+            return
+        caps = _take_probe_caps(base_url, after_seq=before_seq) if result is ProbeVerdict.OK else None
+        self._apply_probe(result, caps=caps)
         # TIMEOUT as well as REFUSED: on Windows a connection to a port nobody
         # listens on can take longer to be refused than the probe waits, and
         # the verdict then reads "slow", not "gone". A server that is merely
@@ -888,6 +962,8 @@ class EverosBackend:
                 "EverosBackend: could not restart the memory service (%s); state=%s", _format_exc(e), self._state.value
             )
             return
+        if isinstance(self._adapter, _HttpEverosAdapter):
+            self._adapter._caps = None
         self._state = ServiceState.READY
         self._logger.info("EverosBackend: memory service restarted at %s", base_url)
 
@@ -1272,8 +1348,14 @@ class EverosBackend:
     async def stop(self) -> None:
         self._logger.info("EverosBackend.stop")
         self._stopping = True
-        if self._probe_task is not None and not self._probe_task.done():
-            self._probe_task.cancel()
+        try:
+            if self._probe_task is not None and not self._probe_task.done():
+                self._probe_task.cancel()
+                await asyncio.gather(self._probe_task, return_exceptions=True)
+        finally:
+            if self._probe_executor is not None:
+                self._probe_executor.shutdown(wait=False, cancel_futures=True)
+                self._probe_executor = None
         # Reporting a dropped write to the user is the AgentLoop's job now
         # (its ``_store_dropped`` is the only count that survives a retry
         # succeeding) -- this backend only still flushes what it buffered.
@@ -1472,6 +1554,9 @@ class EverosBackend:
 
         Adapter exceptions are caught and logged so a transient EverOS
         failure doesn't cascade into the AgentLoop turn pipeline.
+        Service failures back off for 10, 30, 60, then 300 seconds. A health
+        probe only permits a single canary after that delay; only a successful
+        recall can close the breaker.
         """
         if not query.strip():
             return []  # the server refuses an empty query; an attachment-only turn has nothing to ask
@@ -1484,7 +1569,7 @@ class EverosBackend:
             )
             return []
         owner_type: _OwnerType = "user" if user_id is not None else "agent"
-        if self._adapter is None:
+        if self._stopping or self._adapter is None:
             return []  # adapter still building (start() not finished); degrade to no hits
         if self._state is not ServiceState.READY:
             # Nothing to wait for and nothing to pay: the turn gets no memory,
@@ -1493,6 +1578,12 @@ class EverosBackend:
             # chance of recovering the moment one start failed.
             self._kick_probe()
             return []
+        canary = self._recall_failures > 0
+        if canary:
+            if time.monotonic() < self._recall_retry_at or self._recall_canary:
+                return []
+            self._recall_canary = True
+        generation = self._recall_generation
         try:
             data = await asyncio.wait_for(
                 self._adapter.search(
@@ -1504,13 +1595,44 @@ class EverosBackend:
                 timeout=_RECALL_TIMEOUT_S,
             )
         except (Exception, asyncio.TimeoutError) as e:
-            self._demote_from_exception(e)
+            if generation == self._recall_generation:
+                service_failure = (
+                    canary
+                    or not isinstance(e, httpx.HTTPStatusError)
+                    or e.response.status_code == 429
+                    or e.response.status_code >= 500
+                )
+                if service_failure:
+                    delay = _RECALL_BREAKER_DELAYS_S[min(self._recall_failures, len(_RECALL_BREAKER_DELAYS_S) - 1)]
+                    self._recall_failures += 1
+                    self._recall_retry_at = time.monotonic() + delay
+                    self._recall_generation += 1
+                # One slow recall (embed / LanceDB prune) is throttled by the
+                # breaker above; only repeated timeouts mean the service is hung.
+                # Connect timeouts mean the daemon is unreachable: demote at once.
+                # Only read-side timeouts count, separately from 429/5xx backoff.
+                is_timeout = isinstance(e, (httpx.TimeoutException, asyncio.TimeoutError)) and not isinstance(
+                    e, httpx.ConnectTimeout
+                )
+                self._consecutive_recall_timeouts = self._consecutive_recall_timeouts + 1 if is_timeout else 0
+                transient = is_timeout and self._consecutive_recall_timeouts < 2
+                if not transient:
+                    self._demote_from_exception(e)
             self._logger.warning(
                 "EverosBackend.recall failed (%s); state=%s; returning empty",
                 _format_exc(e),
                 self._state.value,
             )
             return []
+        finally:
+            if canary:
+                self._recall_canary = False
+        # Any success proves the service responsive, even a stale-generation one.
+        self._consecutive_recall_timeouts = 0
+        if canary and generation == self._recall_generation:
+            self._recall_failures = 0
+            self._recall_retry_at = 0.0
+            self._recall_generation += 1
         if data is None:
             return []
         # The profile row rides outside the server's top_k; the contract bound
@@ -1595,6 +1717,8 @@ class EverosBackend:
         if self._state is not ServiceState.READY:
             self._kick_probe()
             return False
+        if time.monotonic() < self._store_retry_at:
+            return False  # write breaker open: skip until the recovery attempt
         if metadata and metadata.get("flush"):
             # The caller is handing over a conversation that has already
             # ended and will read the result back now. Waiting for the turn
@@ -1645,6 +1769,7 @@ class EverosBackend:
                 timeout=budget,
             )
         except asyncio.TimeoutError:
+            self._trip_store_breaker()
             # Deliberately not a demotion: an extraction that outran its budget
             # is slow, not absent, and demoting would drop the next write too --
             # turning one slow batch into the loss of the batch behind it.
@@ -1668,6 +1793,8 @@ class EverosBackend:
                     _not_indexed(len(payload)),
                 )
                 return False
+            if not isinstance(e, httpx.HTTPStatusError) or e.response.status_code >= 500:
+                self._trip_store_breaker()
             self._demote_from_exception(e)
             self._logger.warning(
                 "EverosBackend.store failed (%s); state=%s; %s",
@@ -1676,9 +1803,16 @@ class EverosBackend:
                 _not_indexed(len(payload)),
             )
             return False
+        self._store_failures = 0
+        self._store_retry_at = 0.0
         if is_final:
             self._unflushed.discard(session_id)
         return True
+
+    def _trip_store_breaker(self) -> None:
+        delay = _RECALL_BREAKER_DELAYS_S[min(self._store_failures, len(_RECALL_BREAKER_DELAYS_S) - 1)]
+        self._store_failures += 1
+        self._store_retry_at = time.monotonic() + delay
 
     async def recall_session(
         self,

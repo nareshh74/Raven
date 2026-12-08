@@ -1565,7 +1565,7 @@ class TestRecallNeverBlocks:
             await b.recall("q", user_id="u", top_k=5)
         kick.assert_called_once()
 
-    async def test_a_timeout_demotes_so_the_next_turn_is_free(self) -> None:
+    async def test_repeated_timeouts_demote_so_the_next_turn_is_free(self) -> None:
         import httpx
 
         from raven_everos.backend import ServiceState
@@ -1573,6 +1573,9 @@ class TestRecallNeverBlocks:
         adapter = MagicMock()
         adapter.search = AsyncMock(side_effect=httpx.ReadTimeout("hung"))
         b = self._backend(ServiceState.READY, adapter)
+        assert await b.recall("q", user_id="u", top_k=5) == []
+        assert b._state is ServiceState.READY  # one slow recall is throttled, not fatal
+        b._recall_retry_at = 0.0
         assert await b.recall("q", user_id="u", top_k=5) == []
         assert b._state is ServiceState.UNRESPONSIVE
 
@@ -2833,7 +2836,7 @@ class TestHealth:
         config.json by hand."""
         self._patch(monkeypatch, configured=("llm",))
         h = await _backend(tmp_path).health()
-        assert any(c.label == "memories" and c.hint == "/root/everos" for c in h.checks)
+        assert any(c.label == "memories" and c.hint == str(Path("/root/everos")) for c in h.checks)
 
     async def test_an_unconfigured_optional_role_names_what_it_costs(self, tmp_path, monkeypatch):
         """Per role rather than one blanket "optional": they degrade

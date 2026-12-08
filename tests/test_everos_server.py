@@ -2260,3 +2260,177 @@ def test_the_plugin_says_whether_it_starts_the_server_on_demand(monkeypatch: pyt
     monkeypatch.setattr("raven_everos.config.everos_owned", lambda: owned)
 
     assert everos_server.server_starts_on_demand() is owned
+
+
+class TestOmeLockSpawnGuard:
+    @pytest.fixture(autouse=True)
+    def _env(self, everos_toml, tmp_path, monkeypatch):
+        _pin_llm_role(everos_toml)
+        monkeypatch.setattr("raven_everos.server.get_logs_dir", lambda: tmp_path)
+        monkeypatch.setattr("raven_everos.server.get_data_dir", lambda: tmp_path)
+        monkeypatch.setattr("raven_everos.server._everos_executable", lambda: "/bin/true")
+        monkeypatch.setattr("raven_everos.server._POLL_INTERVAL", 0.02)
+        self.root = everos_toml.parent
+        self.lock_path = self.root / ".index" / "sqlite" / "ome.db.lock"
+        self.lock_path.parent.mkdir(parents=True, exist_ok=True)
+        self.lock_path.touch()
+        self.spawns: list[list[str]] = []
+
+        def _popen(argv, **_kw):
+            self.spawns.append(argv)
+            proc = _live_child()
+            proc.pid = 5100 + len(self.spawns)
+            return proc
+
+        monkeypatch.setattr("subprocess.Popen", _popen)
+
+    @pytest.mark.asyncio
+    async def test_held_ome_lock_and_slow_health_skips_spawn_and_returns_healthy(self) -> None:
+        from loguru import logger
+
+        from raven.utils.portable_lock import file_lock
+
+        ome_logs: list[str] = []
+        sink_id = logger.add(
+            lambda msg: ome_logs.append(str(msg)),
+            level="INFO",
+            filter=lambda rec: "everos OME lock" in rec["message"],
+        )
+        probes = iter([False, False, False, True])
+        try:
+            with (
+                file_lock(self.lock_path, blocking=False),
+                patch("raven_everos.server._probe_health", side_effect=lambda _url: next(probes)),
+            ):
+                proc = await ensure_everos_server("http://localhost:18791", timeout=0.5)
+        finally:
+            logger.remove(sink_id)
+
+        assert proc is None
+        assert self.spawns == []
+        assert len(ome_logs) == 1
+
+    @pytest.mark.asyncio
+    async def test_held_ome_lock_and_deadline_expiry_skips_spawn_and_raises_timeout(self) -> None:
+        from raven.utils.portable_lock import file_lock
+
+        with (
+            file_lock(self.lock_path, blocking=False),
+            patch("raven_everos.server._probe_health", return_value=False),
+            pytest.raises(EverosStillStartingError, match="is still starting"),
+        ):
+            await ensure_everos_server("http://localhost:18791", timeout=0.06)
+
+        assert self.spawns == []
+
+    @pytest.mark.asyncio
+    async def test_held_ome_lock_released_mid_wait_spawns_once_free_and_recovers(self, monkeypatch) -> None:
+        state = {"held": True, "probes": 0}
+        on_proc_calls: list[object] = []
+
+        def _held(_root) -> bool:
+            return state["held"]
+
+        def _probe(_url) -> bool:
+            state["probes"] += 1
+            if state["probes"] == 2:
+                state["held"] = False
+            return bool(self.spawns) and state["probes"] >= 4
+
+        monkeypatch.setattr("raven_everos.server.ome_lock_held", _held)
+        with patch("raven_everos.server._probe_health", side_effect=_probe):
+            proc = await ensure_everos_server(
+                "http://localhost:18791",
+                timeout=0.5,
+                on_proc=on_proc_calls.append,
+            )
+
+        assert len(self.spawns) == 1
+        assert proc is not None
+        assert on_proc_calls == [proc]
+
+    @pytest.mark.asyncio
+    async def test_free_ome_lock_spawns_normally(self) -> None:
+        probes = iter([False, True])
+        with patch("raven_everos.server._probe_health", side_effect=lambda _url: next(probes)):
+            proc = await ensure_everos_server("http://localhost:18791", timeout=0.5)
+
+        assert len(self.spawns) == 1
+        assert proc is not None
+
+    @pytest.mark.asyncio
+    async def test_concurrent_callers_with_held_lock_and_slow_health_do_not_spawn(self) -> None:
+        from raven.utils.portable_lock import file_lock
+
+        ready = False
+
+        async def _mark_ready() -> None:
+            nonlocal ready
+            await asyncio.sleep(0.06)
+            ready = True
+
+        with (
+            file_lock(self.lock_path, blocking=False),
+            patch("raven_everos.server._probe_health", side_effect=lambda _url: ready),
+        ):
+            ready_task = asyncio.create_task(_mark_ready())
+            results = await asyncio.gather(
+                ensure_everos_server("http://localhost:18791", timeout=0.5),
+                ensure_everos_server("http://localhost:18791", timeout=0.5),
+                ensure_everos_server("http://localhost:18791", timeout=0.5),
+            )
+            await ready_task
+
+        assert results == [None, None, None]
+        assert self.spawns == []
+
+    @pytest.mark.asyncio
+    async def test_concurrent_cold_boot_sibling_does_not_respawn_before_ome_lock_acquired(self, monkeypatch) -> None:
+        import contextlib
+        import threading
+
+        from raven.utils.portable_lock import LockTimeoutError, file_lock
+
+        lock_entered = threading.Event()
+        caller2_tried_lock = threading.Event()
+        real_file_lock = file_lock
+        lock_attempts = {"n": 0}
+        probe_count = {"n": 0}
+
+        @contextlib.contextmanager
+        def _coordinated_lock(path, *, blocking=True):
+            lock_attempts["n"] += 1
+            if lock_attempts["n"] == 1:
+                with real_file_lock(path, blocking=blocking):
+                    lock_entered.set()
+                    assert caller2_tried_lock.wait(timeout=2.0)
+                    yield
+                return
+            if lock_attempts["n"] == 2:
+                caller2_tried_lock.set()
+                raise LockTimeoutError(f"lock already held: {path}")
+            with real_file_lock(path, blocking=blocking):
+                yield
+
+        monkeypatch.setattr("raven_everos.server.file_lock", _coordinated_lock)
+        monkeypatch.setattr("raven_everos.server.ome_lock_held", lambda _root: False)
+
+        def _probe(_url) -> bool:
+            probe_count["n"] += 1
+            return probe_count["n"] >= 7
+
+        async def _run_c2():
+            await asyncio.to_thread(lock_entered.wait, 2.0)
+            return await ensure_everos_server("http://localhost:18791", timeout=0.5)
+
+        with patch("raven_everos.server._probe_health", side_effect=_probe):
+            res1, res2 = await asyncio.gather(
+                ensure_everos_server("http://localhost:18791", timeout=0.5),
+                _run_c2(),
+            )
+
+        assert res1 is not None
+        assert res2 is None
+        assert len(self.spawns) == 1
+        assert lock_attempts["n"] == 2
+        assert probe_count["n"] >= 7
