@@ -1482,8 +1482,9 @@ class MCPOAuthConfig(Base):
 
 
 # Where an MCP server came from: the host's own configuration, a portable
-# Agent Plugins package, or a definition a playbook carries with it.
-_SOURCES = Literal["host", "package", "playbook"]
+# Agent Plugins package, a definition a playbook carries with it, or a stanza
+# an ACP client sent for one session (untrusted: never expands host env).
+_SOURCES = Literal["host", "package", "playbook", "acp"]
 
 
 class MCPServerConfig(Base):
@@ -1510,7 +1511,8 @@ class MCPServerConfig(Base):
     auth: Literal["none", "apikey", "oauth"] = "none"
     oauth: MCPOAuthConfig = Field(default_factory=MCPOAuthConfig)
     # Who configured the server: the host's own configuration, a portable
-    # Agent Plugins package, or a definition a playbook carries with it. The
+    # Agent Plugins package, a definition a playbook carries with it, or a stanza
+    # an ACP client sent for one session (untrusted: never expands host env). The
     # registry probe reads a host server's project .npmrc (it runs in the
     # server's cwd) but stays out of a package root and out of a directory a
     # playbook definition names. Raven composes this marker; it is not a

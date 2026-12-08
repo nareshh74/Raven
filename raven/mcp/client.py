@@ -2,15 +2,19 @@
 
 import asyncio
 import os
+import re
 import sys
 import time
-from collections.abc import Container
+from collections.abc import Awaitable, Callable, Container
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
+import anyio
 import httpx2
 from loguru import logger
+from mcp.shared.exceptions import MCPError
+from mcp.types import CONNECTION_CLOSED
 
 from raven.agent.tools import media
 from raven.agent.tools.registry import ToolRegistry
@@ -19,14 +23,76 @@ from raven.mcp.naming import MCPToolRef, tool_name
 from raven.mcp.paging import walk_tools
 from raven.sandbox import SandboxInitError
 from raven.utils import mirrors
+from raven.utils.win_env import win_registry_env as _win_registry_env
 
 if TYPE_CHECKING:
     from raven.sandbox import SandboxExecutor
+
+_ENV_REF = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
+
+
+def _expand_env(env: dict[str, str] | None) -> dict[str, str]:
+    """Expand ${VAR} in server env values from the host environment.
+
+    A value that still names an unresolved variable is dropped, with a warning: the
+    child would otherwise read the literal ``${VAR}`` (firecrawl-mcp posted to it as a URL).
+    """
+    out: dict[str, str] = {}
+    for k, v in (env or {}).items():
+        missing: list[str] = []
+
+        def sub(m: re.Match[str]) -> str:
+            val = os.environ.get(m.group(1))
+            if val is None:
+                val = _win_registry_env(m.group(1))
+            if val is None:
+                missing.append(m.group(1))
+                return m.group(0)
+            return val
+
+        expanded = _ENV_REF.sub(sub, v)
+        if missing:
+            logger.warning("MCP env {} dropped: host variable(s) unset: {}", k, ", ".join(missing))
+            continue
+        out[k] = expanded
+    return out
+
 
 _NOT_NARROWED = (
     "Error: the MCP tool was not run: its sandbox has not loaded a network change that allows less than before. "
     "It is retried before the next call; if this repeats, tell the user."
 )
+
+
+_TRANSPORT_ERRORS: tuple[type[BaseException], ...] = (
+    anyio.ClosedResourceError,
+    anyio.BrokenResourceError,
+    BrokenPipeError,
+    ConnectionResetError,
+    EOFError,
+)
+
+
+def is_transport_closed(exc: BaseException, session: Any = None) -> bool:
+    """Recognize the SDK's close signal, excluding JSON-RPC application errors."""
+    if isinstance(exc, _TRANSPORT_ERRORS):
+        return True
+    if isinstance(exc, MCPError):
+        return (
+            exc.error.code == CONNECTION_CLOSED
+            and exc.error.message == "Connection closed"
+            and (
+                getattr(session, "_dispatcher", None) is None
+                or _session_transport_dead(session)
+                or isinstance(exc.__context__, (anyio.ClosedResourceError, anyio.BrokenResourceError))
+            )
+        )
+    return False
+
+
+def _session_transport_dead(session: Any) -> bool:
+    """Use the SDK dispatcher's EOF flag before attempting a request."""
+    return getattr(getattr(session, "_dispatcher", None), "_closed", None) is True
 
 
 class MCPToolWrapper(Tool):
@@ -42,8 +108,14 @@ class MCPToolWrapper(Tool):
         tool_timeout: int = 30,
         taken: Container[str] = frozenset(),
         executor: Any = None,
+        reconnect: Callable[[str, Any, str], Awaitable[Any]] | None = None,
+        on_dead: Callable[[str, Any, str], Awaitable[None]] | None = None,
     ):
         self._session = session
+        # ``reconnect(server, failed_session, reason)`` -> fresh session or None;
+        # ``on_dead`` records a server whose retry died too. Both optional.
+        self._reconnect = reconnect
+        self._on_dead = on_dead
         # The sandbox the server runs in, when it runs in one: what it was
         # refused during a call is read from there, since no command result
         # carries a long-lived server's refusals.
@@ -54,6 +126,11 @@ class MCPToolWrapper(Tool):
         self._description = tool_def.description or tool_def.name
         self._parameters = tool_def.input_schema or {"type": "object", "properties": {}}
         self._tool_timeout = tool_timeout
+
+    def bind_recovery(self, reconnect, on_dead) -> None:
+        """Attach the manager's dead-session recovery (set at commit)."""
+        self._reconnect = reconnect
+        self._on_dead = on_dead
 
     @property
     def name(self) -> str:
@@ -116,30 +193,69 @@ class MCPToolWrapper(Tool):
         )
 
     async def _call(self, **kwargs: Any) -> str | ToolResult:
-        try:
-            result = await asyncio.wait_for(
-                self._session.call_tool(self._original_name, arguments=kwargs),
-                timeout=self._tool_timeout,
-            )
-        except asyncio.TimeoutError:
-            logger.warning("MCP tool '{}' timed out after {}s", self._name, self._tool_timeout)
-            return ToolResult(model_text=f"(MCP tool call timed out after {self._tool_timeout}s)", ok=False)
-        except asyncio.CancelledError:
-            # MCP SDK's anyio cancel scopes can leak CancelledError on timeout/failure.
-            # Re-raise only if our task was externally cancelled (e.g. /stop).
-            task = asyncio.current_task()
-            if task is not None and task.cancelling() > 0:
-                raise
-            logger.warning("MCP tool '{}' was cancelled by server/SDK", self._name)
-            return ToolResult(model_text="(MCP tool call was cancelled)", ok=False)
-        except Exception as exc:
-            logger.exception(
-                "MCP tool '{}' failed: {}: {}",
-                self._name,
-                type(exc).__name__,
-                exc,
-            )
-            return ToolResult(model_text=f"(MCP tool call failed: {type(exc).__name__})", ok=False)
+        # Capture the attempt-local session so concurrent callers swapping
+        # self._session never report a newer session as failed or retry on an
+        # unrelated one.
+        session = self._session
+        reconnected = False
+        if self._reconnect is not None and _session_transport_dead(session):
+            logger.warning("MCP tool '{}': transport already closed before call, reconnecting once", self._name)
+            fresh = await self._reconnect(self._server_name, session, "transport already closed")
+            if fresh is None:
+                return ToolResult(
+                    model_text=f"(MCP server '{self._server_name}' connection lost; reconnect failed)",
+                    ok=False,
+                )
+            self._session = fresh
+            session = fresh
+            reconnected = True
+
+        while True:
+            try:
+                result = await asyncio.wait_for(
+                    session.call_tool(self._original_name, arguments=kwargs),
+                    timeout=self._tool_timeout,
+                )
+                break
+            except asyncio.TimeoutError:
+                logger.warning("MCP tool '{}' timed out after {}s", self._name, self._tool_timeout)
+                return ToolResult(model_text=f"(MCP tool call timed out after {self._tool_timeout}s)", ok=False)
+            except asyncio.CancelledError:
+                # MCP SDK's anyio cancel scopes can leak CancelledError on timeout/failure.
+                # Re-raise only if our task was externally cancelled (e.g. /stop).
+                task = asyncio.current_task()
+                if task is not None and task.cancelling() > 0:
+                    raise
+                logger.warning("MCP tool '{}' was cancelled by server/SDK", self._name)
+                return ToolResult(model_text="(MCP tool call was cancelled)", ok=False)
+            except Exception as exc:
+                if self._reconnect is not None and is_transport_closed(exc, session):
+                    reason = f"{type(exc).__name__}: {exc}"
+                    if not reconnected:
+                        logger.warning("MCP tool '{}': transport closed, reconnecting once", self._name)
+                        fresh = await self._reconnect(self._server_name, session, reason)
+                        if fresh is not None:
+                            self._session = fresh
+                            return ToolResult(
+                                model_text=(
+                                    f"(MCP server '{self._server_name}' disconnected mid-call; "
+                                    "reconnected for subsequent calls; this call was not replayed)"
+                                ),
+                                ok=False,
+                            )
+                    elif self._on_dead is not None:
+                        await self._on_dead(self._server_name, session, reason)
+                    return ToolResult(
+                        model_text=f"(MCP server '{self._server_name}' connection lost; reconnect failed)",
+                        ok=False,
+                    )
+                logger.exception(
+                    "MCP tool '{}' failed: {}: {}",
+                    self._name,
+                    type(exc).__name__,
+                    exc,
+                )
+                return ToolResult(model_text=f"(MCP tool call failed: {type(exc).__name__})", ok=False)
 
         # str(block) on a pydantic model yields its repr, so an ImageContent used
         # to put its entire base64 payload into the prompt as prose -- the model
@@ -313,22 +429,25 @@ async def open_mcp_transport(
             # market/vetting.py).
             sandboxed = executor is not None and executor.supports_process_spawning
             host_sourced = _host_sourced(cfg)
+            # Only the host's own env may name host variables; a carried config
+            # stays literal (Agent Plugins spec 9.2) so it cannot read host secrets.
+            env = _expand_env(cfg.env) if host_sourced else dict(cfg.env or {})
             probe_cwd = _configured_cwd(cfg) if host_sourced else None
             command, *args = await mirrors.package_launch_async(
                 [cfg.command, *cfg.args],
-                {**os.environ, **(cfg.env or {})},
+                {**os.environ, **env},
                 probe_cwd,
                 local=not sandboxed,
                 project=host_sourced,
             )
             cwd = _configured_cwd(cfg)
             if executor is not None and executor.supports_process_spawning:
-                read, write = await executor.start_process(command, args, env=cfg.env or None, cwd=cwd)
+                read, write = await executor.start_process(command, args, env=env or None, cwd=cwd)
             else:
                 params = StdioServerParameters(
                     command=command,
                     args=args,
-                    env=cfg.env or None,
+                    env=env or None,
                     cwd=cwd,
                 )
                 read, write = await stack.enter_async_context(stdio_client(params, errlog=_child_stderr()))
