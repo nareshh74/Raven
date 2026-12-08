@@ -60,6 +60,7 @@ hosts it has to answer both with ``True``.
 
 from __future__ import annotations
 
+from copy import deepcopy
 from dataclasses import dataclass, field
 from dataclasses import replace as dataclass_replace
 from datetime import datetime
@@ -141,6 +142,8 @@ class _Memo:
 
     record: RequestRecord | None = None
     warned: bool = False
+    exhausted_key: tuple[Any, ...] | None = None
+    stalled_input: tuple[frozenset[int], tuple[dict[str, Any], ...]] | None = None
     prices: dict[int, tuple[dict[str, Any], int]] = field(default_factory=dict)
     """Each ordinal's estimated tokens, with the message they were taken from."""
 
@@ -333,6 +336,25 @@ class CompactingHistoryBuilder:
             plan = dataclass_replace(plan, action="pass")
         ranges = self.planner.split(ledger, plan, generation=generation)
 
+        exhausted_key = None
+        if plan.action == "compact":
+            protected = (set(ranges.head) | set(ranges.tail) | pinned) - retired
+            exhausted_key = (
+                window,
+                headroom_tokens,
+                plan.target_tokens,
+                fixed + standing,
+                tuple((index, session[index]) for index in sorted(protected)),
+            )
+        stalled = (
+            exhausted_key is not None
+            and exhausted_key == memo.exhausted_key
+            and memo.stalled_input is not None
+            and memo.stalled_input == (retired, tuple(session))
+        )
+        if stalled:
+            plan = dataclass_replace(plan, action="pass")
+
         # Pruning rewrites bodies in the middle of the history, so every row
         # after the first one it rewrites leaves the provider's prefix cache.
         # That is worth paying only when the prompt does not fit the window at
@@ -354,6 +376,15 @@ class CompactingHistoryBuilder:
                 plan = dataclass_replace(plan, action="compact")
             ranges = self.planner.split(ledger, plan, generation=generation)
             self._report_prune(ctx.session_key, pruned)
+            if plan.action == "compact":
+                protected = (set(ranges.head) | set(ranges.tail) | pinned) - retired
+                exhausted_key = (
+                    window,
+                    headroom_tokens,
+                    plan.target_tokens,
+                    fixed + standing,
+                    tuple((index, session[index]) for index in sorted(protected)),
+                )
 
         selection = self._select(ledger, ranges, plan, fixed_tokens=fixed + standing, retired=retired)
         removed = frozenset(selection.dropped) - retired
@@ -384,6 +415,21 @@ class CompactingHistoryBuilder:
                 checkpoint_message = self._render(written)
             self._report(ctx.session_key, plan, selection, removed, first=not memo.warned)
             memo.warned = True
+        if not stalled:
+            if selection.exhausted and exhausted_key != memo.exhausted_key:
+                logger.warning(
+                    "Compaction could not reach its target of {} tokens: the protected head and tail already "
+                    "exceed it, so this window cannot host the configured retention policy",
+                    plan.target_tokens,
+                )
+                memo.exhausted_key = deepcopy(exhausted_key)
+            elif not selection.exhausted:
+                memo.exhausted_key = None
+            memo.stalled_input = (
+                deepcopy((retired, tuple(session)))
+                if selection.exhausted and not pruned.changed and not removed
+                else None
+            )
 
         anchor = min(selection.dropped) if written is not None else _anchor(checkpoint)
         estimate_at = _checkpoint_position(selection.kept, None, anchor, checkpoint_message)
@@ -440,7 +486,7 @@ class CompactingHistoryBuilder:
         memo.keys = self._keys(outcome, checkpoint, checkpoint_at)
         memo.view = tuple(comparable(message) for message in plain) if memo.keys else ()
         history = self._marked(outcome, checkpoint_message, checkpoint_at, pinned)
-        if memo.keys and not removed and self.config.cache.compaction_breakpoint:
+        if memo.keys and not removed and not stalled and self.config.cache.compaction_breakpoint:
             # Gated on the keys: without them no request of this turn is kept,
             # so no summary will ever replay the mark. A turn that removed
             # something has just come down to the target, and the next
@@ -1060,12 +1106,6 @@ class CompactingHistoryBuilder:
             plan.prompt_tokens,
             plan.trigger_tokens,
         )
-        if selection.exhausted:
-            logger.warning(
-                "Compaction could not reach its target of {} tokens: the protected head and tail already "
-                "exceed it, so this window cannot host the configured retention policy",
-                plan.target_tokens,
-            )
 
 
 def _anchor(checkpoint: CompactionCheckpoint | None) -> int | None:
