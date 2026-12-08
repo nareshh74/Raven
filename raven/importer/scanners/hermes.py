@@ -27,6 +27,7 @@ from loguru import logger
 
 from raven.i18n import t_in
 from raven.importer.types import ImportMessage, ImportSession, Platform, ScanResult, SourceKind
+from raven.utils.processes import windows_no_window_kwargs
 from raven.utils.text import is_cjk
 
 _MEMORY_SOURCES = (("user-md", "USER.md"), ("memory-md", "MEMORY.md"))
@@ -541,6 +542,7 @@ async def _run_hermes_cli(args: Sequence[str]) -> str:
         *args,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
+        **windows_no_window_kwargs(),
     )
     stdout, stderr = await proc.communicate()
     if proc.returncode != 0:

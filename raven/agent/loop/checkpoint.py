@@ -43,6 +43,8 @@ from typing import Any, Collection
 
 from loguru import logger
 
+from raven.utils.processes import windows_no_window_kwargs
+
 # Committer identity baked into the shadow repo so commits don't depend on the
 # user's global git config (and never touch it).
 _GIT_IDENT = (
@@ -337,6 +339,7 @@ class CheckpointService:
             stderr=asyncio.subprocess.PIPE,
             cwd=str(self._workspace),
             env=env,
+            **windows_no_window_kwargs(),
         )
         try:
             out, err = await asyncio.wait_for(
@@ -615,6 +618,7 @@ class CheckpointService:
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
                 timeout=timeout,
+                **windows_no_window_kwargs(),
             )
         except subprocess.TimeoutExpired:
             logger.debug("checkpoint stage timed out after {}s: {}", timeout, " ".join(args))

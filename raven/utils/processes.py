@@ -75,6 +75,14 @@ def _command_line_posix(pid: int) -> Optional[str]:
     return out.stdout.strip() or None
 
 
+def windows_no_window_kwargs(creationflags: int = 0) -> dict[str, int]:
+    """Return ``creationflags`` with ``CREATE_NO_WINDOW`` on Windows, else ``{}``."""
+    if sys.platform != "win32":
+        return {}
+    flags = creationflags & ~getattr(subprocess, "DETACHED_PROCESS", 0)
+    return {"creationflags": flags | getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)}
+
+
 def _command_line_windows(pid: int) -> Optional[str]:  # pragma: no cover - no Windows CI
     # CIM rather than the legacy WMI class: Win32_Process's getter opens each
     # process it lists, which is seconds of failures on a full table, while
@@ -104,7 +112,7 @@ def _command_line_windows(pid: int) -> Optional[str]:  # pragma: no cover - no W
             encoding="utf-8",
             errors="replace",
             timeout=15,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            **windows_no_window_kwargs(),
         )
     except (OSError, subprocess.SubprocessError):
         return None
@@ -181,4 +189,4 @@ def _has_resident_subcommand(arguments: str) -> bool:
     return match is not None and match.group(1).lower() in _RESIDENT_SUBCOMMANDS
 
 
-__all__ = ["command_line", "looks_like_raven", "raven_identity"]
+__all__ = ["command_line", "looks_like_raven", "raven_identity", "windows_no_window_kwargs"]

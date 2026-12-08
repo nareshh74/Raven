@@ -43,6 +43,7 @@ from rich.console import Console
 from rich.markup import escape
 
 from raven.tracing import config as tracing_config
+from raven.utils.processes import windows_no_window_kwargs
 
 console = Console()
 
@@ -443,6 +444,7 @@ def _open_dashboard(port: int) -> None:
         stdout=log_file,
         stderr=log_file,
         start_new_session=True,
+        **windows_no_window_kwargs(),
     )
     _write_pid_file(proc.pid, port)
     if stuck is not None:

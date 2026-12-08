@@ -29,6 +29,7 @@ from pathlib import Path
 from typing import Any
 
 from raven.ops.connections import LOCAL, password_auth, password_path, transport_of
+from raven.utils.processes import windows_no_window_kwargs
 
 CommandRunner = Callable[[str], tuple[int, str]]
 
@@ -69,6 +70,7 @@ def make_local_runner(cap_seconds: float = 600.0) -> CommandRunner:
             stderr=subprocess.PIPE,
             text=True,
             **_own_group_kwargs(),
+            **windows_no_window_kwargs(),
         )
         try:
             out, err = proc.communicate(timeout=cap_seconds)
@@ -120,6 +122,7 @@ def _kill_process_tree(proc: subprocess.Popen, grace_s: float = 2.0) -> None:
                     stderr=subprocess.DEVNULL,
                     timeout=grace_s + 5,
                     check=False,
+                    **windows_no_window_kwargs(),
                 )
             except (OSError, subprocess.SubprocessError):
                 pass
@@ -528,6 +531,7 @@ def resolve_with_ssh(argv: list[str]) -> SshResolution:
             errors="replace",
             timeout=_RESOLVE_TIMEOUT_S,
             env=env,
+            **windows_no_window_kwargs(),
         )
     except OSError:
         return SshResolution({}, "ssh -G could not be started")
@@ -602,6 +606,7 @@ def make_ssh_runner(
                 # See ``askpass_helper``: no controlling terminal, so no OpenSSH
                 # version can ask it and every one uses the helper.
                 start_new_session=password,
+                **windows_no_window_kwargs(),
             )
         except subprocess.TimeoutExpired as exc:
             got = exc.stdout.decode(errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")

@@ -2638,11 +2638,14 @@ def _step7_import_body(
             cmd = [raven_bin, "import", "run", "--tier", selected_tier.value, "--yes"]
             if platform_flag:
                 cmd.extend(["--platform", platform_flag])
+            from raven.utils.processes import windows_no_window_kwargs
+
             _sp.Popen(
                 cmd,
                 stdout=_sp.DEVNULL,
                 stderr=_sp.DEVNULL,
                 start_new_session=True,
+                **windows_no_window_kwargs(),
             )
             console.print(
                 t(

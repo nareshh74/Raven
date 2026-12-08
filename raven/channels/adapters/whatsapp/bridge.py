@@ -24,6 +24,7 @@ from urllib.parse import urlparse
 from loguru import logger
 
 from raven.utils import mirrors
+from raven.utils.processes import windows_no_window_kwargs
 
 DEFAULT_BRIDGE_PORT = 3001
 _LOCAL_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
@@ -123,11 +124,18 @@ def _build_bridge(npm: str, source: Path, install_dir: Path, fingerprint: str) -
                 check=True,
                 capture_output=True,
                 env={**os.environ, **extra} if extra else None,
+                **windows_no_window_kwargs(),
             )
 
         logger.info("  Building...")
         with progress("tsc compile..."):
-            subprocess.run([npm, "run", "build"], cwd=staging, check=True, capture_output=True)
+            subprocess.run(
+                [npm, "run", "build"],
+                cwd=staging,
+                check=True,
+                capture_output=True,
+                **windows_no_window_kwargs(),
+            )
 
         (staging / _FINGERPRINT_FILE).write_text(fingerprint, encoding="utf-8")
         if install_dir.exists():
@@ -216,7 +224,9 @@ async def spawn_bridge(bridge_dir: Path, token: str, auth_dir: str, port: int) -
     if not node:
         raise RuntimeError("node not found. Please install Node.js >= 20.")
     env = {**os.environ, "BRIDGE_TOKEN": token, "AUTH_DIR": auth_dir, "BRIDGE_PORT": str(port)}
-    return await asyncio.create_subprocess_exec(node, "dist/index.js", cwd=bridge_dir, env=env)
+    return await asyncio.create_subprocess_exec(
+        node, "dist/index.js", cwd=bridge_dir, env=env, **windows_no_window_kwargs()
+    )
 
 
 async def terminate_bridge(proc: asyncio.subprocess.Process, timeout: float = 5.0) -> None:

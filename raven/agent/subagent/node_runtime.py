@@ -27,6 +27,8 @@ import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
+from raven.utils.processes import windows_no_window_kwargs
+
 _ENGINES_FLOOR = re.compile(r">=\s*v?(\d+)(?:\.(\d+))?(?:\.(\d+))?")
 _NODE_VERSION = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)")
 _BATCH_SUFFIXES = (".cmd", ".bat")
@@ -153,7 +155,9 @@ def _declared_floor(script: str) -> tuple[int, int, int] | None:
 
 def _version_of(node: str) -> tuple[int, int, int] | None:
     try:
-        answer = subprocess.run([node, "--version"], capture_output=True, text=True, timeout=5, check=False)
+        answer = subprocess.run(
+            [node, "--version"], capture_output=True, text=True, timeout=5, check=False, **windows_no_window_kwargs()
+        )
     except (OSError, subprocess.SubprocessError):
         return None
     match = _NODE_VERSION.match(answer.stdout.strip())

@@ -44,6 +44,7 @@ from raven.agent import turn_clock
 from raven.contracts.tool import ToolOutput
 from raven.home import raven_home
 from raven.utils.pid import pid_alive
+from raven.utils.processes import windows_no_window_kwargs
 
 _DIRNAME = "background"
 _RECORD_CACHE_LOCK = threading.Lock()
@@ -189,6 +190,7 @@ def start(
             stderr=subprocess.STDOUT,
             stdin=subprocess.DEVNULL,
             start_new_session=True,
+            **windows_no_window_kwargs(),
         )
     finally:
         handle.close()

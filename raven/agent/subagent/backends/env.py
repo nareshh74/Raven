@@ -60,6 +60,7 @@ from collections.abc import Mapping
 from loguru import logger
 
 from raven.utils.paths import resolve_directory_program
+from raven.utils.processes import windows_no_window_kwargs
 
 # Held for the length of every capture, so they run one at a time and the one
 # that lands last is the one that read the shell last.
@@ -444,6 +445,7 @@ def _capture(*, consequence: str) -> dict[str, str] | None:
             # and stops the whole job. A new session gives it no controlling
             # terminal to take.
             start_new_session=True,
+            **windows_no_window_kwargs(),
         )
     except (OSError, subprocess.SubprocessError) as exc:
         logger.warning("Login shell environment capture failed ({}); {}", exc, consequence)

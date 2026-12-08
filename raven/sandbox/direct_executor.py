@@ -16,6 +16,7 @@ import time
 from loguru import logger
 
 from raven.sandbox.interfaces import ExecResult, SandboxExecutor
+from raven.utils.processes import windows_no_window_kwargs
 
 _DEFAULT_TIMEOUT = 60
 _MAX_TIMEOUT = 600
@@ -221,6 +222,7 @@ class DirectExecutor(SandboxExecutor):
                             stderr=subprocess.DEVNULL,
                             timeout=_WIN_TASKKILL_TIMEOUT_S,
                             check=False,
+                            **windows_no_window_kwargs(),
                         )
                         if result.returncode in (0, 128):  # 128: process already gone
                             break
@@ -345,6 +347,7 @@ class DirectExecutor(SandboxExecutor):
                 cwd=cwd,
                 env=env,
                 start_new_session=True,
+                **windows_no_window_kwargs(),
             )
             return asyncio.subprocess.Process(transport, protocol, loop), exited, transport
         if script_path is not None:
@@ -361,6 +364,7 @@ class DirectExecutor(SandboxExecutor):
                 cwd=cwd,
                 env=env,
                 start_new_session=True,
+                **windows_no_window_kwargs(),
             )
             return asyncio.subprocess.Process(transport, protocol, loop), exited, transport
         transport, protocol = await loop.subprocess_shell(
@@ -385,6 +389,7 @@ class DirectExecutor(SandboxExecutor):
             # Own session, so the shell's pid doubles as its group's pgid and a
             # cancelled turn can kill the whole tree instead of only the shell.
             start_new_session=True,
+            **windows_no_window_kwargs(),
         )
         return asyncio.subprocess.Process(transport, protocol, loop), exited, transport
 

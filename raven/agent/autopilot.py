@@ -21,6 +21,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
+from raven.utils.processes import windows_no_window_kwargs
+
 AUTOPILOT_MODES = ("manual", "balanced", "auto")
 DEFAULT_MODE = "balanced"
 SHARED_BRANCHES = ("main", "master", "develop", "release")
@@ -303,7 +305,9 @@ def _git_sub(toks: list[str], cwd: str | None) -> tuple[str, list[str], str | No
 
 def _run_git(args: list[str], cwd: str | None) -> str:
     try:
-        r = subprocess.run(["git", *args], cwd=cwd or None, capture_output=True, text=True, timeout=5)
+        r = subprocess.run(
+            ["git", *args], cwd=cwd or None, capture_output=True, text=True, timeout=5, **windows_no_window_kwargs()
+        )
         return r.stdout.strip() if r.returncode == 0 else ""
     except Exception:
         return ""

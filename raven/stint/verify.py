@@ -29,6 +29,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Mapping, Sequence
 
+from raven.utils.processes import windows_no_window_kwargs
+
 DEFAULT_TIMEOUT_SEC = 1800.0
 _TAIL_CHARS = 4000
 _SEED_ENV = "STINT_SEED"
@@ -196,6 +198,7 @@ def start_display(
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
         start_new_session=True,
+        **windows_no_window_kwargs(),
     )
     time.sleep(1.0)
     return Display(name=name, provider="xvfb", started=True), process
@@ -318,6 +321,7 @@ def run_check(
             stderr=err,
             env=environment,
             start_new_session=True,
+            **windows_no_window_kwargs(),
         )
         # Read while it is alive: after the process is reaped its group can no
         # longer be looked up, and the group is the thing that has to be ended.

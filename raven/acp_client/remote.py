@@ -55,6 +55,7 @@ from raven.ops.transport import (
     ssh_env,
     ssh_target,
 )
+from raven.utils.processes import windows_no_window_kwargs
 
 #: Where an agent works on its machine when its entry names nowhere else
 #: (:data:`raven.ops.remote_path.DEFAULT_ROOT`, which the file tools read from
@@ -392,7 +393,13 @@ def push(target: Machine, command: str, data: bytes, *, timeout: float = 300.0) 
         # `start_new_session` for a password: no controlling terminal for ssh to
         # ask on, so OpenSSH before 8.4 reaches the helper too (transport.askpass_helper).
         done = subprocess.run(
-            argv, input=data, capture_output=True, timeout=timeout, env=env, start_new_session=password
+            argv,
+            input=data,
+            capture_output=True,
+            timeout=timeout,
+            env=env,
+            start_new_session=password,
+            **windows_no_window_kwargs(),
         )
     except subprocess.TimeoutExpired:
         return TIMED_OUT_RC, ""
@@ -469,6 +476,7 @@ async def tunnel(
                 env=env,
                 # A password tunnel gets no controlling terminal either.
                 start_new_session=password,
+                **windows_no_window_kwargs(),
             )
         except OSError as exc:
             raise RemoteMachineError(f"machine {target.label}: ssh could not be started: {exc}") from None

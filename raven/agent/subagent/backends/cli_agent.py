@@ -79,6 +79,7 @@ from raven.agent.tools.snapshot import take as take_snapshot
 from raven.spine.message import Media
 from raven.utils import mirrors
 from raven.utils.commands import command_argv
+from raven.utils.processes import windows_no_window_kwargs
 
 if TYPE_CHECKING:
     from raven.contracts.llm_provider import LLMProvider
@@ -458,6 +459,7 @@ class CliAgentBackend:
                         stderr=subprocess.DEVNULL,
                         timeout=_TASKKILL_TIMEOUT_S,
                         check=False,
+                        **windows_no_window_kwargs(),
                     )
                 except (OSError, RuntimeError, subprocess.SubprocessError):
                     pass
@@ -645,6 +647,7 @@ class CliAgentBackend:
                 # New session/process-group leader, so a manual stop can kill
                 # the whole tree with killpg instead of only this launcher.
                 start_new_session=True,
+                **windows_no_window_kwargs(),
             )
             # Captured now, not re-derived later: `start_new_session=True`
             # makes the launcher's pid double as the group's pgid, and this

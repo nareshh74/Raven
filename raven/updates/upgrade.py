@@ -31,6 +31,7 @@ import httpx
 
 from raven.security.tls import system_ca_in_use
 from raven.updates import install_guard as _install_guard
+from raven.utils.processes import windows_no_window_kwargs
 
 LATEST_RELEASE_API = "https://api.github.com/repos/EverMind-AI/Raven/releases/latest"
 LATEST_RELEASE_WEB = "https://github.com/EverMind-AI/Raven/releases/latest"
@@ -406,11 +407,21 @@ def uv_environment(uv_path):
     return env
 
 
+def _no_window_kwargs(*, detached_only=False):
+    if sys.platform != "win32":
+        return {}
+    if detached_only and os.environ.get("RAVEN_UPGRADE_DETACHED") != "1":
+        return {}
+    return {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)}
+
+
 def uv_version(uv_path):
     # `uv 0.12.3 (...)` reads as (0, 12); one that cannot be read as (0,),
     # older than every release.
     try:
-        out = subprocess.run([uv_path, "--version"], capture_output=True, text=True, timeout=30, check=False)
+        out = subprocess.run(
+            [uv_path, "--version"], capture_output=True, text=True, timeout=30, check=False, **_no_window_kwargs()
+        )
         return tuple(int(part) for part in out.stdout.split()[1].split(".")[:2])
     except (OSError, subprocess.SubprocessError, IndexError, ValueError):
         return (0,)
@@ -570,6 +581,7 @@ def stop_leftovers_of(env_dir):
                 text=True,
                 timeout=60,
                 check=False,
+                **_no_window_kwargs(),
             )
         except (OSError, subprocess.SubprocessError):
             return None
@@ -640,7 +652,9 @@ def run(argv=None):
         if plugin_list:
             command += ["--with-requirements", plugin_list]
         command.append(requirement)
-        return subprocess.run(command, check=False, env=uv_environment(uv_path)).returncode
+        return subprocess.run(
+            command, check=False, env=uv_environment(uv_path), **_no_window_kwargs(detached_only=True)
+        ).returncode
 
     def install(requirement, plugin_list):
         # Cheap shape first. `--force` tears the whole environment down and
@@ -691,7 +705,7 @@ def run(argv=None):
         if relaunch is None:
             return True
         try:
-            kwargs = {} if sys.platform == "win32" else {"start_new_session": True}
+            kwargs = _no_window_kwargs() if sys.platform == "win32" else {"start_new_session": True}
             restarted = subprocess.Popen(relaunch, **kwargs)
         except OSError as exc:
             print(f"Could not restart Raven: {exc}.", file=sys.stderr)
@@ -730,7 +744,9 @@ def run(argv=None):
             return
         print("Downloading the word dictionary and parser models...", flush=True)
         try:
-            status = subprocess.run([py, "-m", "raven.resources", "--optional"], check=False).returncode
+            status = subprocess.run(
+                [py, "-m", "raven.resources", "--optional"], check=False, **_no_window_kwargs(detached_only=True)
+            ).returncode
         except OSError as exc:
             print(f"Warning: could not run the resource download: {exc}", file=sys.stderr)
             return
@@ -1385,6 +1401,7 @@ def editable_checkout_status() -> tuple[Path, int, int]:
             text=True,
             timeout=10,
             check=True,
+            **windows_no_window_kwargs(),
         )
         behind, ahead = map(int, result.stdout.split())
     except (OSError, subprocess.SubprocessError, ValueError) as exc:
@@ -1569,6 +1586,7 @@ def _handoff_upgrade(
     env["RAVEN_UPGRADE_MARKER"] = str(_install_guard.write_marker(to_version=release.version))
     trust_copy = _hand_over_system_ca(env)
     env["RAVEN_UPGRADE_KEEP_SANDBOX"] = "1" if _sandbox_sdk_installed() else "0"
+    env.pop("RAVEN_UPGRADE_DETACHED", None)
     argv = [
         str(base_python),
         "-I",
@@ -1667,6 +1685,7 @@ def spawn_detached_upgrade(
     # helper has run its first instruction.
     env["RAVEN_UPGRADE_MARKER"] = str(_install_guard.write_marker(to_version=plan.release.version, port=status_port))
     env["RAVEN_UPGRADE_KEEP_SANDBOX"] = "1" if _sandbox_sdk_installed() else "0"
+    env["RAVEN_UPGRADE_DETACHED"] = "1"
     trust_copy = _hand_over_system_ca(env)
     if extra_env:
         env.update(extra_env)
@@ -1685,7 +1704,7 @@ def spawn_detached_upgrade(
     if relaunch is not None:
         argv.append(json.dumps(relaunch))
 
-    kwargs: dict[str, Any] = {} if sys.platform == "win32" else {"start_new_session": True}
+    kwargs: dict[str, Any] = windows_no_window_kwargs() if sys.platform == "win32" else {"start_new_session": True}
     try:
         subprocess.Popen(argv, env=env, **kwargs)  # noqa: S603 - argv is built from resolved executables
     except OSError as exc:

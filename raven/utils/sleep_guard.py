@@ -13,6 +13,8 @@ from typing import TYPE_CHECKING, Callable, Protocol
 
 from loguru import logger
 
+from raven.utils.processes import windows_no_window_kwargs
+
 if TYPE_CHECKING:
     from raven.config.live import LiveConfig
 
@@ -183,6 +185,7 @@ class _SubprocessBackend:
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
+                **windows_no_window_kwargs(),
             )
             if proc.poll() is not None:
                 logger.debug("sleep_guard: inhibitor exited immediately with rc={}", proc.returncode)

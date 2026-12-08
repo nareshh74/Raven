@@ -47,6 +47,7 @@ from raven.acp_client.protocol import (
 )
 from raven.utils import mirrors
 from raven.utils.commands import command_argv
+from raven.utils.processes import windows_no_window_kwargs
 
 _STDERR_LINES = 200
 
@@ -142,6 +143,7 @@ async def _end(pgid: int, proc: Any) -> None:
                 stderr=subprocess.DEVNULL,
                 timeout=_TEARDOWN_TASKKILL_S,
                 check=False,
+                **windows_no_window_kwargs(),
             )
         except (OSError, RuntimeError, subprocess.SubprocessError):
             pass

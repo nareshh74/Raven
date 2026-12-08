@@ -72,6 +72,7 @@ from raven.providers.usage import image_usage
 from raven.providers.wire import wire_model
 from raven.security.network import guarded_fetch
 from raven.utils.images import ImagePart, image_block
+from raven.utils.processes import windows_no_window_kwargs
 
 if TYPE_CHECKING:
     from raven.config.schema import MediaToolConfig
@@ -1667,6 +1668,7 @@ class SpeechGenerateTool(_OpenRouterMediaTool):
             str(out),
             stdout=asyncio.subprocess.DEVNULL,
             stderr=asyncio.subprocess.PIPE,
+            **windows_no_window_kwargs(),
         )
         _, err = await proc.communicate()
         if proc.returncode != 0 or not out.exists():

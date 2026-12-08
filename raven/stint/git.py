@@ -21,6 +21,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Sequence
 
+from raven.utils.processes import windows_no_window_kwargs
+
 _IGNORED = (
     ".venv/",
     "node_modules/",
@@ -74,6 +76,7 @@ class ProjectGit:
             argv,  # noqa: S607 -- git location varies; PATH lookup intended
             capture_output=True,
             text=True,
+            **windows_no_window_kwargs(),
         )
         if check and completed.returncode != 0:
             raise HistoryError(f"git {' '.join(args)}: {completed.stderr.strip() or completed.stdout.strip()}")

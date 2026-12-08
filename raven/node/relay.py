@@ -20,6 +20,7 @@ import time
 from pathlib import Path
 
 from raven.node import server
+from raven.utils.processes import windows_no_window_kwargs
 
 #: How long a relay waits for a daemon it started to open its socket.
 START_TIMEOUT_S = 20.0
@@ -44,6 +45,7 @@ def start_daemon(root: Path, *, python: str | None = None) -> subprocess.Popen[b
             start_new_session=True,
             close_fds=True,
             cwd=str(Path.home()),
+            **windows_no_window_kwargs(),
         )
     finally:
         log.close()
