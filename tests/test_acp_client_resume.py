@@ -8,6 +8,7 @@ from typing import Any
 
 import pytest
 
+from raven.acp_client import client as client_mod
 from raven.acp_client import remote
 from raven.acp_client.client import AcpClient
 from raven.acp_client.protocol import AcpConnectionError, AcpRemoteError, AcpTimeoutError
@@ -65,6 +66,104 @@ async def pipe():
     client = AcpClient.over(endpoint, name="taken-over")
     yield endpoint, client
     await client.close()
+
+
+@pytest.fixture
+def prompt_budgets(monkeypatch):
+    monkeypatch.setattr(client_mod, "_PROMPT_IDLE_TIMEOUT_S", 0.12, raising=False)
+    monkeypatch.setattr(client_mod, "_PROMPT_TOOL_GRACE_S", 0.4, raising=False)
+    monkeypatch.setattr(client_mod, "_PROMPT_HARD_MAX_S", 1.0, raising=False)
+
+
+async def test_a_silent_prompt_without_an_explicit_timeout_expires(pipe, prompt_budgets):
+    _, client = pipe
+    with pytest.raises(AcpTimeoutError, match="idle lease"):
+        await asyncio.wait_for(client.request("session/prompt", {"sessionId": "s1"}), timeout=0.8)
+    assert not client.prompting
+
+
+async def test_only_the_prompted_sessions_activity_renews_its_idle_lease(pipe, prompt_budgets):
+    endpoint, client = pipe
+    waiting = asyncio.create_task(client.request("session/prompt", {"sessionId": "s1"}))
+    for _ in range(5):
+        await asyncio.sleep(0.04)
+        endpoint.says({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "s1"}})
+    endpoint.says({"jsonrpc": "2.0", "id": 1, "result": {"stopReason": "end_turn"}})
+    assert await waiting == {"stopReason": "end_turn"}
+
+    waiting = asyncio.create_task(client.request("session/prompt", {"sessionId": "s1"}))
+    try:
+        for _ in range(5):
+            await asyncio.sleep(0.04)
+            endpoint.says({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "other"}})
+        with pytest.raises(AcpTimeoutError, match="idle lease"):
+            await asyncio.wait_for(waiting, timeout=0.5)
+    finally:
+        waiting.cancel()
+        await asyncio.gather(waiting, return_exceptions=True)
+
+
+async def test_a_terminal_tool_update_shortens_the_prompt_lease(pipe, prompt_budgets):
+    endpoint, client = pipe
+    waiting = asyncio.create_task(client.request("session/prompt", {"sessionId": "s1"}))
+    try:
+        await asyncio.sleep(0.03)
+        endpoint.says(
+            {
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {"sessionId": "s1", "update": {"sessionUpdate": "tool_call", "toolCallId": "t"}},
+            }
+        )
+        await asyncio.sleep(0.18)
+        assert not waiting.done(), "an unfinished tool gets the longer grace"
+        endpoint.says(
+            {
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "s1",
+                    "update": {"sessionUpdate": "tool_call_update", "toolCallId": "t", "status": "completed"},
+                },
+            }
+        )
+        with pytest.raises(AcpTimeoutError, match="idle lease"):
+            await asyncio.wait_for(waiting, timeout=0.25)
+    finally:
+        waiting.cancel()
+        await asyncio.gather(waiting, return_exceptions=True)
+
+
+async def test_session_activity_does_not_extend_an_explicit_hard_timeout(pipe, prompt_budgets):
+    endpoint, client = pipe
+    waiting = asyncio.create_task(client.request("session/prompt", {"sessionId": "s1"}, timeout=0.2))
+    for _ in range(6):
+        await asyncio.sleep(0.04)
+        endpoint.says({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "s1"}})
+    with pytest.raises(AcpTimeoutError, match="hard ceiling"):
+        await waiting
+
+
+async def test_a_failed_frame_dispatch_does_not_lose_the_next_response(pipe, monkeypatch):
+    endpoint, client = pipe
+    dispatch = client._dispatch
+
+    async def broken(frame):
+        if frame.get("method") == "broken":
+            raise RuntimeError("invalid notification")
+        await dispatch(frame)
+
+    monkeypatch.setattr(client, "_dispatch", broken)
+    waiting = asyncio.create_task(client.request("ping", timeout=0.4))
+    await asyncio.sleep(0.01)
+    endpoint.says({"jsonrpc": "2.0", "method": "broken", "params": {}})
+    endpoint.says({"jsonrpc": "2.0", "id": 1, "result": {"ok": True}})
+    assert await waiting == {"ok": True}
+
+
+def test_remote_errors_show_the_agents_detailed_reason():
+    error = AcpRemoteError("session/prompt", -32603, "Internal error", {"details": "Provider quota exhausted"})
+    assert "Provider quota exhausted" in str(error)
 
 
 async def test_an_answer_to_a_request_another_process_sent_is_awaited_here(pipe):
