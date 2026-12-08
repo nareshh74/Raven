@@ -5,10 +5,11 @@ import hashlib
 import inspect
 import json
 import os
+import threading
 import uuid
 import weakref
 from collections import OrderedDict
-from collections.abc import Collection, Iterator
+from collections.abc import Callable, Collection, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -847,6 +848,87 @@ def read_session_file(path: Path, key: str) -> Session | None:
         return None
 
 
+@dataclass
+class TailView:
+    """The last rows of a stored session, read without parsing the rest of the file."""
+
+    messages: list[dict[str, Any]]
+    metadata: dict[str, Any]
+    total: int  # stored message rows in the whole transcript
+    stamp: tuple[int, int]  # (st_mtime_ns, st_size) the view was read at
+    key: str = ""  # the metadata record's own session key
+
+    @property
+    def oldest_index(self) -> int:
+        return max(0, self.total - len(self.messages))
+
+    @property
+    def has_more(self) -> bool:
+        return self.oldest_index > 0
+
+
+def read_session_tail(path: Path, limit: int) -> TailView | None:
+    """The last ``limit`` message rows of the transcript at ``path`` and its newest metadata.
+
+    Reads the file once and JSON-parses only lines from the end until ``limit`` rows and
+    the newest metadata record are found. ``total`` counts message rows by prefix, no JSON.
+    Undecodable lines are skipped, as in :func:`read_session_file`.
+    """
+    try:
+        with open(path, "rb") as f:
+            st = os.fstat(f.fileno())
+            size = st.st_size
+            data = f.read()
+    except OSError:
+        return None
+    # One sequential read; only the tail is JSON-parsed. Splitting on a raw newline byte never
+    # cuts a multi-byte UTF-8 character; a CRLF leaves a carriage return that strip() drops.
+    lines = data.split(b"\n")
+    total = 0
+    rows: list[dict[str, Any]] = []
+    patches: list[dict] = []
+    metadata: dict[str, Any] | None = None
+    stored_key = ""
+    for line in lines:
+        head = line.lstrip(b"\xef\xbb\xbf \t\r")[:8]
+        if head and not head.startswith(b'{"_type"'):
+            total += 1
+    for raw_line in reversed(lines):
+        if len(rows) >= limit and metadata is not None:
+            break
+        line = raw_line.strip()
+        if not line:
+            continue
+        try:
+            row = json.loads(line.decode("utf-8-sig"))
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            continue
+        if not isinstance(row, dict):
+            continue
+        kind = row.get("_type")
+        if kind == "turn_meta":
+            patches.extend(row.get("patches") or [])
+        elif kind == "metadata":
+            if metadata is None:
+                metadata = row.get("metadata") or {}
+                stored_key = str(row.get("key") or "")
+        elif len(rows) < limit:
+            rows.append(row)
+    rows.reverse()
+    if patches:
+        positions = {str(r.get("_row_id")): i for i, r in enumerate(rows) if r.get("_row_id")}
+        for patch in patches:
+            i = positions.get(str(patch.get("row_id")))
+            keys = patch.get("keys")
+            if i is not None and isinstance(keys, dict):
+                rows[i].update({k: v for k, v in keys.items() if k in _TURN_META_KEYS})
+    for row in rows:
+        row.pop("_row_id", None)
+    return TailView(
+        repair_dangling_tool_calls(rows, mark_synthetic=True), metadata or {}, total, (st.st_mtime_ns, size), stored_key
+    )
+
+
 def _message_rows_moved(session: Session, last: dict[str, Any] | None, count: int) -> bool:
     """Whether the file's message rows are no longer the ones this copy last wrote.
 
@@ -941,6 +1023,84 @@ class SessionManager:
         self._delete_observers: tuple = ()
         self._scan_cache_lock = Lock()
         self._scan_cache: OrderedDict[Path, tuple[int, int, _ScanResult | None]] = OrderedDict()
+        # Warm resume tails of the most recent idle sessions, newest last. Each
+        # is valid only at the (mtime_ns, size) it was read at, so any write --
+        # ours or another process's -- makes it a miss. Running sessions are
+        # served from memory and never enter it (nor are they evicted from _cache).
+        self._tails: OrderedDict[str, tuple[int, TailView]] = OrderedDict()
+        self._tails_lock = threading.Lock()  # peek_tail runs on worker threads
+        self.warm_recent = 10
+        self.resume_tail = 50
+        self.is_running: Callable[[str], bool] = lambda key: False
+
+    def configure_resume_cache(self, warm_recent: int, resume_tail: int) -> None:
+        """Apply the ``sessions`` settings; a smaller ``warm_recent`` or changed tail evicts at once."""
+        with self._tails_lock:
+            if resume_tail != self.resume_tail:
+                self._tails.clear()
+            self.warm_recent, self.resume_tail = max(0, warm_recent), max(0, resume_tail)
+            self._trim_tails()
+
+    def _trim_tails(self) -> None:
+        while len(self._tails) > self.warm_recent:
+            self._tails.popitem(last=False)
+
+    def peek_tail(self, key: str, limit: int) -> TailView | None:
+        """The last ``limit`` rows of ``key`` plus its row count; None when it has no readable transcript.
+
+        A session in memory answers from memory (always current, so a running
+        turn's rows are never stale). Otherwise the warm tail is reused while the
+        file's stamp is unchanged, else the tail is read from disk and kept.
+        Blocking disk work: call from a worker thread.
+        """
+        live = self._live(key)
+        if live is not None:
+            msgs = live.messages
+            return TailView(list(msgs[-limit:]), live.metadata or {}, len(msgs), (0, 0))
+        path = self.session_path(key)
+        try:
+            st = path.stat()
+        except OSError:
+            return None
+        stamp = (st.st_mtime_ns, st.st_size)
+        with self._tails_lock:
+            hit = self._tails.get(key)
+            if hit is not None and hit[1].stamp == stamp and hit[0] >= limit:
+                self._tails.move_to_end(key)
+            else:
+                hit = None
+        if hit is not None:
+            view = hit[1]
+            return (
+                view
+                if len(view.messages) <= limit
+                else TailView(view.messages[-limit:], view.metadata, view.total, stamp)
+            )
+        view = read_session_tail(path, limit)
+        if view is not None:
+            self._keep_tail(key, limit, view)
+        return view
+
+    def _keep_tail(self, key: str, limit: int, view: TailView) -> None:
+        with self._tails_lock:
+            if self.warm_recent > 0 and not self.is_running(key):
+                self._tails[key] = (limit, view)
+                self._tails.move_to_end(key)
+                self._trim_tails()
+
+    def warm_recent_tails(self) -> int:
+        """Read the tails of the newest ``warm_recent`` transcripts into the warm cache; returns how many."""
+        if self.warm_recent <= 0 or self.resume_tail <= 0:
+            return 0
+        files = [p for p in self.sessions_dir.rglob("*.jsonl") if "subagents" not in p.parts]
+        files.sort(key=lambda p: p.stat().st_mtime_ns, reverse=True)
+        done = 0
+        for path in files[: self.warm_recent]:
+            view = read_session_tail(path, self.resume_tail)
+            if view is not None and view.key:
+                self._keep_tail(view.key, self.resume_tail, view)
+                done += 1
+        return done
 
     def set_delete_observers(self, observers: tuple) -> None:
         """Replace the whole deletion-observer tuple. A START-phase verb owned
@@ -1336,7 +1496,7 @@ class SessionManager:
             return
         for key in list(self._cache)[:-1]:
             cached = self._cache.get(key)
-            if cached is not None and _is_clean(cached):
+            if cached is not None and _is_clean(cached) and not self.is_running(key):
                 self._cache.pop(key, None)
                 if len(self._cache) <= _CACHE_LIMIT:
                     return
@@ -1346,6 +1506,13 @@ class SessionManager:
         return read_session_file(self.session_path(key), key)
 
     def append_metadata_patch(self, key: str, patch: dict[str, Any]) -> bool:
+        """Write through: the warm tail for this key is dropped whether or not the write succeeds."""
+        try:
+            return self.append_metadata_patch__inner(key, patch)
+        finally:
+            self._drop_tail(key)
+
+    def append_metadata_patch__inner(self, key: str, patch: dict[str, Any]) -> bool:
         """Fold ``patch`` into a session's metadata by appending one record.
 
         The last metadata record wins on load, so appending is enough -- and
@@ -1398,6 +1565,13 @@ class SessionManager:
         return True
 
     def save(self, session: Session) -> None:
+        """Write through: the warm tail for this key is dropped whether or not the write succeeds."""
+        try:
+            self.save__inner(session)
+        finally:
+            self._drop_tail(session.key)
+
+    def save__inner(self, session: Session) -> None:
         """Save a session to disk.
 
         Appends a fresh metadata record plus the not-yet-persisted messages
@@ -1632,10 +1806,16 @@ class SessionManager:
         # belongs in what it writes, and the record on disk has the say on it.
         return {**base, **(last.get("metadata") or {}), **changed}
 
+    def _drop_tail(self, key: str) -> None:
+        with self._tails_lock:
+            self._tails.pop(key, None)
+
     def invalidate(self, key: str) -> None:
         """Remove a session from the in-memory cache, and from the held map behind it."""
         self._cache.pop(key, None)
         self._held.pop(key, None)
+        with self._tails_lock:
+            self._tails.pop(key, None)
 
     def delete(self, key: str) -> bool:
         """Remove the session file and invalidate the cache and held-map entries.

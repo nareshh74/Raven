@@ -32,6 +32,7 @@ import os
 from collections.abc import Iterator
 from contextlib import contextmanager, nullcontext, suppress
 from datetime import date, datetime, timedelta
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Callable
 
 from loguru import logger
@@ -58,7 +59,7 @@ from raven.rpc.errors import (
 from raven.rpc.methods import turn as turn_module
 from raven.rpc.methods.system import _raven_version
 from raven.session.export import default_export_path, write_transcript
-from raven.session.manager import SessionWriterConflictError, new_chat_id
+from raven.session.manager import SessionWriterConflictError, TailView, new_chat_id
 from raven.session.refs import tool_result_view
 from raven.session.resolve import manager_for
 from raven.session.search import search_sessions
@@ -775,9 +776,46 @@ async def session_resume(
     if session_key:
         try:
             mgr = manager_for(agent_loop, config)
-            raw = mgr.peek(session_key)
+            mgr.is_running = turn_module.is_session_answering
+            cache = load_raven_config().sessions
+            mgr.configure_resume_cache(cache.warm_recent, cache.resume_tail)
+            before, limit = params.get("before"), params.get("limit")
+            tail = mgr.resume_tail
+            if not getattr(mgr, "_warmed", False):
+                mgr._warmed = True  # once per process, off the loop, never awaited
+                asyncio.get_running_loop().run_in_executor(None, mgr.warm_recent_tails)
+            if isinstance(before, int) and before >= 0:
+                # "Load earlier": a page ending just before the oldest row the client holds.
+                raw = await asyncio.to_thread(mgr.peek, session_key)
+                if raw is not None:
+                    size = limit if isinstance(limit, int) and limit > 0 else (tail or 200)
+                    lo = max(0, min(before, len(raw.messages)) - size)
+                    return {
+                        "session_id": session_key,
+                        "info": info,
+                        "messages": _map_to_wire(raw.messages[lo : min(before, len(raw.messages))], session_key),
+                        "total_messages": len(raw.messages),
+                        "oldest_index": lo,
+                        "has_more": lo > 0,
+                    }
+            raw = None
+            view = await asyncio.to_thread(mgr.peek_tail, session_key, tail) if tail > 0 else None
+            if view is not None and not _last_window_reading(view.messages)[0]:
+                # No window reading in the tail: the estimate needs the whole history.
+                # One full read, still served as the tail with its paging fields.
+                raw = await asyncio.to_thread(mgr.peek, session_key)
+                if raw is not None:
+                    total = len(raw.messages)
+                    view = TailView(raw.messages[-tail:], raw.metadata or {}, total, (0, 0))
+                    _fill_resumed_context(info["usage"], raw)
+                    raw = SimpleNamespace(messages=view.messages, metadata=view.metadata, estimated=True)
+            elif view is not None:
+                raw = SimpleNamespace(messages=view.messages, metadata=view.metadata)
+            else:
+                raw = await asyncio.to_thread(mgr.peek, session_key)
             if raw is not None:
-                _fill_resumed_context(info["usage"], raw)
+                if not getattr(raw, "estimated", False):
+                    _fill_resumed_context(info["usage"], raw)
                 if info["running"]:
                     info["running_ms"] = _running_ms(raw.messages)
                 # The banner names what is being resumed. Read from the stored
@@ -787,11 +825,14 @@ async def session_resume(
                 if isinstance(title, str) and title:
                     info["title"] = title
                 await _warm_workdir(agent_loop, session_key)
-                return {
+                result = {
                     "session_id": session_key,
                     "info": info,
                     "messages": _map_to_wire(raw.messages, session_key),
                 }
+                if view is not None and view.has_more:
+                    result.update(total_messages=view.total, oldest_index=view.oldest_index, has_more=view.has_more)
+                return result
         except Exception:
             logger.exception(
                 "session.resume: failed to load {}; falling back to fresh mint",

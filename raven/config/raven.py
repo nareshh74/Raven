@@ -1919,6 +1919,12 @@ class SessionsConfig(_Base):
     """``session.list`` archives an unpinned session whose last message is
     older than this many days. None turns the pass off."""
 
+    warm_recent: int = Field(default=10, ge=0, le=200)
+    """Recent idle conversations whose last messages stay cached (X). Running ones are always kept."""
+
+    resume_tail: int = Field(default=50, ge=0, le=5000)
+    """Last messages cached and served first on resume (Y). 0 serves the whole history."""
+
 
 class SubagentDagConfig(_Base):
     """Judging a finished DAG node, and adjudicating the ones that did not succeed.
