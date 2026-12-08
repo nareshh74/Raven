@@ -1166,3 +1166,61 @@ async def test_the_app_sweeps_import_staging_and_stops_the_runner(tmp_path, monk
     finally:
         await client.close()
     assert stopped == [30]
+
+
+async def test_disconnecting_mid_large_response_leaves_no_unretrieved_task_exception(gateway_client) -> None:
+    """Client disconnect during a >4 KiB WS response must not leak an unretrieved
+    aiohttp writer task exception (`ClientConnectionResetError: Cannot write to closing transport`)."""
+    import asyncio
+    import gc
+
+    from raven.rpc.dispatcher import Dispatcher
+
+    gateway, client = gateway_client
+    gateway.dispatcher = Dispatcher()
+    started = asyncio.Event()
+    release = asyncio.Event()
+    # >4 KiB incompressible random-like payload so aiohttp's permessage-deflate
+    # path would spawn its background compression task if compression were on.
+    big_payload = "".join(chr(33 + ((i * 31 + i // 7) % 90)) for i in range(65_536))
+
+    async def slow_large(_params: dict) -> dict[str, str]:
+        started.set()
+        await release.wait()
+        return {"blob": big_payload}
+
+    gateway.dispatcher.register("test.slow_large", slow_large)
+
+    loop = asyncio.get_running_loop()
+    loop_errors: list[dict] = []
+    prev_handler = loop.get_exception_handler()
+
+    def capture_handler(cur_loop: asyncio.AbstractEventLoop, context: dict) -> None:
+        loop_errors.append(context)
+        if prev_handler is not None:
+            prev_handler(cur_loop, context)
+
+    loop.set_exception_handler(capture_handler)
+    try:
+        ws = await client.ws_connect(
+            "/rpc",
+            headers={"X-Raven-Token": gateway.session_token},
+            compress=15,
+        )
+        for idx in range(8):
+            await ws.send_json({"jsonrpc": "2.0", "id": idx + 1, "method": "test.slow_large", "params": {}})
+        await asyncio.wait_for(started.wait(), timeout=2.0)
+        release.set()
+        await asyncio.sleep(0)
+        transport = ws._response.connection.transport if ws._response.connection else None
+        if transport is not None:
+            transport.abort()
+        ws._response.close()
+        await asyncio.sleep(0.05)
+        gc.collect()
+        await asyncio.sleep(0.05)
+    finally:
+        loop.set_exception_handler(prev_handler)
+
+    assert ws.compress == 0, "Expected WS server to disable permessage-deflate compression"
+    assert loop_errors == [], f"Unexpected unretrieved asyncio loop errors: {loop_errors!r}"

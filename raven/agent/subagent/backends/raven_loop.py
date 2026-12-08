@@ -345,7 +345,7 @@ class RavenLoopBackend:
         media: Sequence[Media] = (),
     ) -> str:
         token = IN_SUBAGENT_RUN.set(True)
-        grant = self.resolve_mcp_grant(mcps)
+        grant = await asyncio.to_thread(self.resolve_mcp_grant, mcps)
         # The in-process half of what ``_meta`` carries over ACP. A forked
         # worker reads its charter off the wire and opens the scope in its own
         # turn; a sub-agent that runs here never crosses a process boundary, so
@@ -440,7 +440,7 @@ class RavenLoopBackend:
         # binding is the fallback it was always meant to be. Read per run
         # because this backend is cached across bindings; a pin that resolves
         # to nothing usable leaves the pair alone (see `live_pin_resolver`).
-        pinned = self._pin() if self._pin is not None else None
+        pinned = await asyncio.to_thread(self._pin) if self._pin is not None else None
         if pinned is not None:
             provider, model = pinned.provider, pinned.model
         # Build subagent tools (no message tool, no spawn tool). The gate is
@@ -518,8 +518,11 @@ class RavenLoopBackend:
         # row or the node left out.
         from raven.memory_engine import LocalSkillCatalog
 
-        skill_catalog = LocalSkillCatalog(
-            self.agent_home, start_watcher=False, blocklist_reader=lambda: skill_blocklist(_LIVE_CONFIG)
+        skill_catalog = await asyncio.to_thread(
+            LocalSkillCatalog,
+            self.agent_home,
+            start_watcher=False,
+            blocklist_reader=lambda: skill_blocklist(_LIVE_CONFIG),
         )
         if allowed("read_skill"):
             from raven.agent.tools.skill_hub import ReadSkillTool
@@ -562,14 +565,14 @@ class RavenLoopBackend:
             web_search = WebSearchTool(
                 api_key=live_key(search_provider), proxy=self.web_proxy, provider=search_provider
             )
-            if web_search.ready:
+            if await asyncio.to_thread(lambda: web_search.ready):
                 tools.register(web_search)
         if self.image_search and allowed("image_search"):
             picture_vendor = image_search_vendor(self.web_search_provider, self._web_key)
             image_search = ImageSearchTool(
                 api_key=live_key(picture_vendor), proxy=self.web_proxy, provider=picture_vendor
             )
-            if image_search.api_key:
+            if await asyncio.to_thread(lambda: image_search.api_key):
                 tools.register(image_search)
         if allowed("web_fetch"):
             # Both halves are read live, as the main loop's fetch tool reads
@@ -600,20 +603,20 @@ class RavenLoopBackend:
         # A resumed instance brings its own history, system prompt included;
         # rebuilding the prompt here would append a second system turn. A
         # fresh run's prompt carries the role's skill whitelist.
-        messages: list[dict[str, Any]] = (
-            list(history)
-            if history
-            else [
-                {
-                    "role": "system",
-                    "content": build_subagent_prompt(
-                        self.agent_home, workspace, tools.tool_names, self.skills_allow, catalog=skill_catalog
-                    ),
-                }
-            ]
-        )
+        if history:
+            messages: list[dict[str, Any]] = list(history)
+        else:
+            prompt = await asyncio.to_thread(
+                build_subagent_prompt,
+                self.agent_home,
+                workspace,
+                tools.tool_names,
+                self.skills_allow,
+                catalog=skill_catalog,
+            )
+            messages = [{"role": "system", "content": prompt}]
         iteration = 0
-        max_iterations = self._resolved_max_iterations()
+        max_iterations = await asyncio.to_thread(self._resolved_max_iterations)
         participants = charter_mod.charter_participants()
         # The question a generated function reads is the task the dispatching
         # model wrote, not the one this lane hands the loop: the charter's
@@ -634,7 +637,7 @@ class RavenLoopBackend:
                 logger.exception("generated charter participant %s raised; treating it as silence", verb)
                 return None
 
-        def participant_step(phase: str, *, response: Any = None) -> StepView:
+        async def participant_step(phase: str, *, response: Any = None) -> StepView:
             return StepView(
                 session_key=session_key or task_id,
                 iteration=iteration,
@@ -647,12 +650,12 @@ class RavenLoopBackend:
                 mode=None,
                 mode_overlay=None,
                 phase=phase,
-                tools=tuple(tools.get_definitions()),
+                tools=tuple(await asyncio.to_thread(tools.get_definitions)),
                 max_iterations=max_iterations,
             )
 
         if participants:
-            intake = await participant_answer("intake", task, participant_step("user_inbound"))
+            intake = await participant_answer("intake", task, await participant_step("user_inbound"))
             if isinstance(intake, Mapping):
                 if intake.get("reply") is not None:
                     return str(intake["reply"])
@@ -711,13 +714,14 @@ class RavenLoopBackend:
                 break
             iteration += 1
             if participants:
-                advice = await participant_answer("advise", participant_step("iteration"))
+                advice = await participant_answer("advise", await participant_step("iteration"))
                 if isinstance(advice, str) and advice:
                     _append_participant_note(messages, advice)
             reply_streamed = False
+            tool_definitions = await asyncio.to_thread(tools.get_definitions)
             if on_delta is None:
                 response = await call_with_usage(
-                    provider.chat_with_retry(messages=messages, tools=tools.get_definitions(), model=model)
+                    provider.chat_with_retry(messages=messages, tools=tool_definitions, model=model)
                 )
                 if response.finish_reason == "error" and not response.has_tool_calls:
                     # The ladder was chat_with_retry's own, so an error here is
@@ -745,7 +749,7 @@ class RavenLoopBackend:
                     stream_llm_call(
                         provider,
                         messages=messages,
-                        tools=tools.get_definitions(),
+                        tools=tool_definitions,
                         model=model,
                         on_token_delta=on_delta,
                         retry_delays=self.retry_delays,
@@ -786,7 +790,7 @@ class RavenLoopBackend:
                         (response.content or "")[:160],
                     )
                     response = await call_with_usage(
-                        provider.chat_with_retry(messages=messages, tools=tools.get_definitions(), model=model)
+                        provider.chat_with_retry(messages=messages, tools=tool_definitions, model=model)
                     )
                     reply_streamed = False
                     if response.finish_reason == "error" and not response.has_tool_calls:
@@ -803,7 +807,7 @@ class RavenLoopBackend:
                 messages.append({"role": "user", "content": LOOP_REDIRECT_NOTE})
                 iteration -= 1
                 continue
-            if (recovered := recover_text_tool_calls(response, tools.get_definitions())) is not None:
+            if (recovered := recover_text_tool_calls(response, tool_definitions)) is not None:
                 logger.warning(
                     "Subagent [{}] read {} <use_mcp_tool> block(s) in the reply as calls",
                     task_id,
@@ -890,9 +894,11 @@ class RavenLoopBackend:
                             len(file_change.after.encode("utf-8")),
                         )
                     if before_files is not None:
-                        activity.record_snapshot_changes(
+                        after_files = await asyncio.to_thread(take_snapshot, exec_root)
+                        await asyncio.to_thread(
+                            activity.record_snapshot_changes,
                             before_files,
-                            await asyncio.to_thread(take_snapshot, exec_root),
+                            after_files,
                             workspace,
                             already=accounted,
                         )
@@ -948,7 +954,9 @@ class RavenLoopBackend:
                             raise SubagentActionAbortedError
                         break
                 if participants:
-                    advice = await participant_answer("advise", participant_step("after_iteration", response=response))
+                    advice = await participant_answer(
+                        "advise", await participant_step("after_iteration", response=response)
+                    )
                     if isinstance(advice, str) and advice:
                         _append_participant_note(messages, advice)
             else:
@@ -1015,7 +1023,7 @@ class RavenLoopBackend:
         if cut_at_ceiling:
             activity.note_output_limit()
         if final_result is None and participants:
-            salvaged = await participant_answer("salvage", participant_step("answerless"))
+            salvaged = await participant_answer("salvage", await participant_step("answerless"))
             final_result = salvaged if isinstance(salvaged, str) and salvaged else None
         if final_result is None:
             # Nothing to hand back. Raised rather than returned, so the node

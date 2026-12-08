@@ -33,6 +33,7 @@ and the fold on ``tools.tool_search.enabled``.
 
 from __future__ import annotations
 
+import asyncio
 import json
 from itertools import zip_longest
 from typing import TYPE_CHECKING, Any, NamedTuple
@@ -367,7 +368,7 @@ class ToolSearchController:
             if parsed is None:
                 return "Error: 'arguments' must be a JSON object."
             arguments = parsed
-        target = self.resolve_target(name)
+        target = await asyncio.to_thread(self.resolve_target, name)
         if target.refusal is not None:
             return target.refusal
         return await self._registry.execute(name, arguments or {})
@@ -412,7 +413,7 @@ class ToolSearchTool(Tool):
         }
 
     async def execute(self, query: str, limit: int | None = None) -> str:
-        hits = self._ctrl.search(query, limit)
+        hits = await asyncio.to_thread(self._ctrl.search, query, limit)
         if not hits:
             return f"No tools matched '{query}'. Try broader or different keywords."
         return json.dumps(hits, ensure_ascii=False)

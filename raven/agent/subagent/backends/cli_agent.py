@@ -1006,7 +1006,7 @@ class CliAgentBackend:
         # the child did between them -- no tool results, no protocol -- so its
         # whole account of the files is the directory before the process started
         # against the directory after it exited, taken once for the run.
-        before_files = take_snapshot(cwd)
+        before_files = await asyncio.to_thread(take_snapshot, cwd)
 
         try:
             return await self._launch(
@@ -1023,7 +1023,8 @@ class CliAgentBackend:
                 mcp_file=mcp_file,
             )
         finally:
-            activity.record_snapshot_changes(before_files, take_snapshot(cwd), cwd)
+            after_files = await asyncio.to_thread(take_snapshot, cwd)
+            await asyncio.to_thread(activity.record_snapshot_changes, before_files, after_files, cwd)
 
     async def _dispatch_there(
         self,

@@ -20,6 +20,7 @@ prints; ``reloaded``/``tools_changed`` are for callers that want the detail):
 
 from __future__ import annotations
 
+import asyncio
 from typing import TYPE_CHECKING, Any
 
 from loguru import logger
@@ -61,7 +62,7 @@ async def reload_mcp(params: dict, *, agent_loop_factory: Any = None) -> dict:
     from raven.config.loader import load_config
 
     try:
-        servers = load_config().tools.mcp_servers
+        servers = (await asyncio.to_thread(load_config)).tools.mcp_servers
     except (ValueError, OSError) as e:
         return _noop(f"config could not be read: {e}")
 

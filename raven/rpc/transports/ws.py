@@ -672,7 +672,10 @@ class WsGateway:
         # and it capped them by killing the socket, which reached the page as a
         # reconnect rather than as a reason. Derived so that raising one limit
         # can never again leave the other behind.
-        ws = web.WebSocketResponse(heartbeat=30, max_msg_size=frame_ceiling_for_upload())
+        # Disable permessage-deflate: for frames >4 KiB aiohttp spawns an
+        # unmonitored background compression task that leaks an unretrieved
+        # ClientConnectionResetError if the client disconnects mid-send.
+        ws = web.WebSocketResponse(heartbeat=30, max_msg_size=frame_ceiling_for_upload(), compress=False)
         await ws.prepare(request)
         self._sockets.add(ws)
         logger.info("serve: ws client connected ({} active)", len(self._sockets))
@@ -931,7 +934,7 @@ def build_app(
             """
             if _request.path == "/" or _request.path.startswith("/assets/"):
                 response.headers.setdefault("Cache-Control", "no-cache")
-            if _request.path == "/" and page_behind is not None and page_behind():
+            if _request.path == "/" and page_behind is not None and await asyncio.to_thread(page_behind):
                 response.headers["X-Raven-Page-Behind"] = "sources"
 
         app.on_response_prepare.append(revalidate)

@@ -713,9 +713,11 @@ class _TurnCollector:
             accounted.append(path)
             self._record_blocks(path, group, before)
         if before is not None:
-            activity.record_snapshot_changes(
+            after = await self._listing()
+            await asyncio.to_thread(
+                activity.record_snapshot_changes,
                 before,
-                await self._listing(),
+                after,
                 self._workspace,
                 already=accounted,
                 run=self._run,
