@@ -852,6 +852,15 @@ async def test_read_skill_bare_id_and_hash_heading(tmp_path: Path) -> None:
     assert "no" not in str(out).split("STEP-X")[-1]
 
 
+async def test_read_skill_bare_dir_key_differs_from_display_name(tmp_path: Path) -> None:
+    reg = _registry_with(tmp_path, workspace=["dirkey"])
+    md = tmp_path / "home" / "skills" / "dirkey" / "SKILL.md"
+    md.write_text("---\nname: Pretty Name\ndescription: d\n---\n\nBODY-K\n", encoding="utf-8")
+    out = await ReadSkillTool(registry=reg).execute(skill_id="dirkey")
+    assert not str(out).startswith("Error")
+    assert "BODY-K" in str(out)
+
+
 async def test_read_skill_cross_prefix_and_ambiguity(tmp_path: Path) -> None:
     from raven.agent.tools.skill_gates import DEFAULT_SESSION_KEY, SkillReadTracker
 

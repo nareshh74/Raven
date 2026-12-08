@@ -423,7 +423,11 @@ class ReadSkillTool(Tool):
             if cached_metas is None:
                 list_all = getattr(self._registry, "list_all", None)
                 cached_metas = list_all() if list_all is not None else ()
-            matches = {m.id: m for m in cached_metas if m.name == native or m.id == skill_id}
+            matches = {
+                m.id: m
+                for m in cached_metas
+                if m.name == native or m.id == skill_id or m.id.rsplit("/", 1)[-1] == native
+            }
             if skill_id in matches:
                 meta = matches[skill_id]
             elif len(matches) > 1:
