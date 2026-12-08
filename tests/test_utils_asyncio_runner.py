@@ -536,3 +536,55 @@ def test_bounded_runner_downgrades_benign_proactor_reset_and_delegates_other_err
     assert len(delegated) == 2
     assert delegated[0]["message"] == "Task exception was never retrieved"
     assert delegated[1]["message"] == "Exception in callback worker_cb()"
+
+
+def test_bounded_runner_chains_preinstalled_custom_exception_handler() -> None:
+    """A pre-installed loop exception handler receives non-suppressed errors."""
+    from loguru import logger
+
+    from raven.utils import asyncio_runner as bounded_asyncio
+
+    debug_records: list[str] = []
+    delegated: list[dict[str, object]] = []
+    default_called: list[dict[str, object]] = []
+    sink_id = logger.add(lambda m: debug_records.append(m.record["message"]), level="DEBUG")
+
+    orig_policy = asyncio.get_event_loop_policy()
+
+    class _CustomPolicy(type(orig_policy)):  # type: ignore[misc]
+        def new_event_loop(self) -> asyncio.AbstractEventLoop:
+            loop = super().new_event_loop()
+            loop.set_exception_handler(lambda _loop, ctx: delegated.append(ctx))
+            return loop
+
+    async def main() -> None:
+        loop = asyncio.get_running_loop()
+        orig_default = loop.default_exception_handler
+        loop.default_exception_handler = default_called.append  # type: ignore[method-assign]
+        try:
+            loop.call_exception_handler(
+                {
+                    "message": "Exception in callback _ProactorBasePipeTransport._call_connection_lost(None)",
+                    "exception": _make_win10054_reset(),
+                }
+            )
+            loop.call_exception_handler(
+                {
+                    "message": "Exception in callback worker_cb()",
+                    "exception": RuntimeError("real error"),
+                }
+            )
+        finally:
+            loop.default_exception_handler = orig_default  # type: ignore[method-assign]
+
+    asyncio.set_event_loop_policy(_CustomPolicy())
+    try:
+        bounded_asyncio.run(main())
+    finally:
+        asyncio.set_event_loop_policy(orig_policy)
+        logger.remove(sink_id)
+
+    assert any("_ProactorBasePipeTransport._call_connection_lost" in msg for msg in debug_records)
+    assert default_called == []
+    assert len(delegated) == 1
+    assert delegated[0]["message"] == "Exception in callback worker_cb()"
