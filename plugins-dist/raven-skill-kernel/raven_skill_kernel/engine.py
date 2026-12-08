@@ -828,7 +828,11 @@ class V2SkillEngine:
                 ), timeout=max(0.0, inner_deadline - time.monotonic()) + 0.25,
             )
             if selected is None:
-                raise RuntimeError("decision model unavailable")
+                if probing:
+                    with self._semantic_lock:
+                        self._semantic_probe = False
+                _LOG.debug("Skill decision model returned fallback; keeping base plan")
+                return base_plan
         except asyncio.CancelledError:
             if probing:
                 with self._semantic_lock:

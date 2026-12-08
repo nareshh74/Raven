@@ -327,3 +327,87 @@ def test_a_line_carrying_no_credential_is_untouched(tmp_logs: Path) -> None:
     logger.info("channel=whatsapp status=ready keys=3")
 
     assert "channel=whatsapp status=ready keys=3" in _flush_and_read(log_path)
+
+
+def test_httpcore_debug_local_protocol_error_header_is_redacted(tmp_logs: Path) -> None:
+    """httpcore DEBUG traces log ``LocalProtocolError("Illegal header value ...")``
+    even with embedded quotes; the logging boundary must strip the entire
+    exception payload to ``exception=<Class>(<redacted>)``."""
+    httpcore_logger = logging.getLogger("httpcore.http11")
+    saved_level = httpcore_logger.level
+    log_path = redirect_loguru_to_file("gateway.log", file_level="DEBUG", terminal_level=None)
+    try:
+        httpcore_logger.setLevel(logging.DEBUG)
+        httpcore_logger.debug(
+            'send_request_headers.failed exception=LocalProtocolError("Illegal header value b\\"Bearer \'ab\'cd\\"")'
+        )
+        httpcore_logger.debug("Authorization: Bearer s123 X-API-Key: k999")
+        text = _flush_and_read(log_path)
+    finally:
+        httpcore_logger.setLevel(saved_level)
+
+    assert "send_request_headers.failed exception=LocalProtocolError(<redacted>)" in text
+    assert "'ab'" not in text and "cd" not in text
+    assert "s123" not in text and "k999" not in text
+
+
+def test_httpcore_debug_receive_response_headers_omits_reason_and_headers(tmp_logs: Path) -> None:
+    """httpcore DEBUG ``receive_response_headers.complete`` logs raw proxy CONNECT
+    reason phrases and response headers; strip them down to status only."""
+    httpcore_logger = logging.getLogger("httpcore.http11")
+    saved_level = httpcore_logger.level
+    log_path = redirect_loguru_to_file("gateway.log", file_level="DEBUG", terminal_level=None)
+    try:
+        httpcore_logger.setLevel(logging.DEBUG)
+        httpcore_logger.debug(
+            "receive_response_headers.complete return_value=(407, b'Proxy Auth secret-proxy-cred', "
+            "[(b'proxy-authenticate', b'Basic realm=\"secret\"')])"
+        )
+        httpcore_logger.debug(
+            "receive_response_headers.complete return_value=(b'HTTP/1.1', 407, b'Proxy Auth reason2', "
+            "[(b'Proxy-Authenticate', b'Basic realm=\"secret2\"')])"
+        )
+        text = _flush_and_read(log_path)
+    finally:
+        httpcore_logger.setLevel(saved_level)
+
+    assert "receive_response_headers.complete return_value=(407, <redacted>)" in text
+    assert "secret-proxy-cred" not in text
+    assert "secret" not in text
+    assert "reason2" not in text
+    assert "secret2" not in text
+
+
+def test_httpx_info_summary_strips_reason_and_redacts_query(tmp_logs: Path) -> None:
+    """HTTPX INFO summaries include peer-supplied reason phrases; strip the
+    reason while keeping protocol version, status code, and query redaction."""
+    from raven.cli._log_file import _no_secrets
+
+    direct = _no_secrets(
+        'HTTP Request: POST http://127.0.0.1:3002/v1/search?api_key=abc "HTTP/1.1 407 Proxy Auth secret-reason"',
+        transport=True,
+    )
+    assert direct == 'HTTP Request: POST http://127.0.0.1:3002/v1/search?api_key=<redacted> "HTTP/1.1 407"'
+
+    httpx_logger = logging.getLogger("httpx")
+    saved_level = httpx_logger.level
+    log_path = redirect_loguru_to_file("gateway.log", file_level="INFO", terminal_level=None)
+    try:
+        httpx_logger.setLevel(logging.INFO)
+        httpx_logger.info(
+            'HTTP Request: POST http://127.0.0.1:3002/v1/search?api_key=abc "HTTP/1.1 407 Proxy Auth secret-reason"'
+        )
+        httpx_logger.info(
+            'HTTP Request: GET https://vendor.test/v2?token=tok1 "HTTP/2 403 Forbidden \\"quoted\\"\\nline2"'
+        )
+        text = _flush_and_read(log_path)
+    finally:
+        httpx_logger.setLevel(saved_level)
+
+    assert '"HTTP/1.1 407"' in text
+    assert '"HTTP/2 403"' in text
+    assert "<redacted>" in text or "REDACTED" in text
+    assert "api_key=abc" not in text
+    assert "secret-reason" not in text
+    assert "tok1" not in text
+    assert "line2" not in text

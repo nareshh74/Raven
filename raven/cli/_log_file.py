@@ -27,23 +27,76 @@ _SECRET_QUERY = re.compile(
     r"([?&](?:api[_-]?key|key|token|secret|password|access[_-]?token|auth)=)[^&\s\"']+",
     re.IGNORECASE,
 )
+# HTTPX/httpcore DEBUG traces log ``<event>.failed exception=<ExcClass>(...)``
+# (echoing malformed header values or proxy reasons) and
+# ``receive_response_headers.complete return_value=(...)`` (echoing proxy
+# CONNECT reason phrases and raw response headers) before callers catch them.
+# Strip the entire trailing argument payload rather than parsing quotes.
+_TRANSPORT_EXCEPTION_TAIL = re.compile(
+    r"(\bexception=)([A-Za-z_][A-Za-z0-9_.]*)\(.*\)\s*$",
+    re.DOTALL,
+)
+_TRANSPORT_RESPONSE_HEADERS = re.compile(
+    r"^(receive_response_headers\.complete\s+return_value=)\((?:b?['\"][^'\"]*['\"],\s*)?(\d{3})\b.*\)\s*$",
+    re.DOTALL,
+)
+_TRANSPORT_RETURN_FALLBACK = re.compile(
+    r"^(receive_response_headers\.complete\s+return_value=).+$",
+    re.DOTALL,
+)
+# HTTPX INFO summaries log ``HTTP Request: <METHOD> <URL> "<HTTP/x> <STATUS> <peer reason>"``;
+# strip the peer-supplied reason phrase while keeping protocol version and status code.
+_TRANSPORT_HTTPX_SUMMARY = re.compile(
+    r'^(HTTP Request:\s+\S+\s+\S+\s+"HTTP/[0-9.]+\s+\d{3})(?:\s+.*)?("\s*)$',
+    re.DOTALL,
+)
+_HEADER_SECRET = re.compile(
+    r"(\b(?:Authorization|Proxy-Authorization|X-API-Key|X-Subscription-Token)\s*[:=]\s*"
+    r"(?:Bearer\s+|Basic\s+|Token\s+)?)[^\s\"',;)}\]]+",
+    re.IGNORECASE,
+)
+_BEARER_VALUE = re.compile(r"(\bBearer\s+)[^\s\"',;)}\]]+", re.IGNORECASE)
 
 
-def _no_secrets(message: str) -> str:
-    """Blank out a credential carried in a URL query string.
+def _is_transport_record(record: dict) -> bool:
+    name = str(record.get("extra", {}).get("_stdlib_logger") or record.get("name") or "")
+    return name == "httpcore" or name.startswith("httpcore.") or name == "httpx" or name.startswith("httpx.")
+
+
+def _sanitize_transport_trace(message: str) -> str:
+    """Omit raw exception text, reason phrases, and headers from httpcore/httpx logs."""
+    message = _TRANSPORT_EXCEPTION_TAIL.sub(r"\1\2(<redacted>)", message)
+    if _TRANSPORT_RESPONSE_HEADERS.match(message):
+        message = _TRANSPORT_RESPONSE_HEADERS.sub(r"\1(\2, <redacted>)", message)
+    elif _TRANSPORT_RETURN_FALLBACK.match(message):
+        message = _TRANSPORT_RETURN_FALLBACK.sub(r"\1<redacted>", message)
+    if _TRANSPORT_HTTPX_SUMMARY.match(message):
+        message = _TRANSPORT_HTTPX_SUMMARY.sub(r"\1\2", message)
+    return message
+
+
+def _no_secrets(message: str, *, transport: bool = False) -> str:
+    """Blank out credentials carried in URL query strings or transport header traces.
 
     A vendor that takes its key as a query parameter puts it in every URL, and
     httpx logs each request at INFO on the success path, so the key reaches the
-    retained file without any exception being raised. Redacting rather than
-    dropping the record keeps the host, path, query and status readable.
+    retained file without any exception being raised. Under DEBUG/verbose mode,
+    httpcore can also echo malformed header values, proxy CONNECT failure
+    reasons, and raw response headers in trace lines. Redacting at the logging
+    boundary keeps the event name, host, path, query and status readable.
     """
-    return _SECRET_QUERY.sub(r"\1<redacted>", message)
+    if transport:
+        message = _sanitize_transport_trace(message)
+    message = _SECRET_QUERY.sub(r"\1<redacted>", message)
+    message = _HEADER_SECRET.sub(r"\1<redacted>", message)
+    message = _BEARER_VALUE.sub(r"\1<redacted>", message)
+    return message
 
 
 def _redact_record(record: dict) -> None:
-    """Keep agent content intact while filtering credentials in host-generated URLs."""
+    """Keep agent content intact while filtering credentials in host-generated logs."""
     if not record.get("extra", {}).get("agent_output"):
-        record["message"] = _no_secrets(record["message"])
+        record["message"] = _no_secrets(record["message"], transport=_is_transport_record(record))
 
 
 def redirect_loguru_to_file(
@@ -114,7 +167,9 @@ def _intercept_stdlib_logging(logger) -> None:
             while frame and frame.f_code.co_filename == _stdlib_logging.__file__:
                 frame = frame.f_back
                 depth += 1
-            logger.opt(depth=depth, exception=record.exc_info).log(level, record.getMessage())
+            logger.bind(_stdlib_logger=record.name).opt(depth=depth, exception=record.exc_info).log(
+                level, record.getMessage()
+            )
 
     _stdlib_logging.basicConfig(handlers=[_InterceptHandler()], level=0, force=True)
 
