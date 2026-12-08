@@ -56,6 +56,7 @@ __all__ = ["FindSkillTool", "ReadSkillTool", "UseSkillTool", "registry_source", 
 if TYPE_CHECKING:
     from collections.abc import Iterable
     from raven.memory_engine import ProjectSkills, SkillRegistry
+    from raven.memory_engine.skill_local.registry import SkillMeta
     from raven.skill_hub import SkillHubClient
 
 logger = logging.getLogger(__name__)
@@ -328,7 +329,7 @@ class ReadSkillTool(Tool):
 
     async def execute(self, skill_id: Any = None, section: Any = None, **_: Any) -> str | ToolResult:
         result = await self._read_full(skill_id)
-        full, path = result if isinstance(result, tuple) else (result, None)
+        full, path, meta = result if isinstance(result, tuple) else (result, None, None)
         if full.startswith("Error:"):
             return full
         # Models pass the heading as written ('## After you submit'); drop the markers.
@@ -350,11 +351,11 @@ class ReadSkillTool(Tool):
             if callable(mark_read):
                 from raven.memory_engine.skill_local.registry import compute_skill_digest
 
-                meta = lookup_on_disk(self._registry, source, native) if source != "hub" else None
-                digest = str(getattr(meta, "content_digest", "") or "") or compute_skill_digest(full)
+                digest = getattr(meta, "content_digest", "") or compute_skill_digest(full)
+                canonical_id = getattr(meta, "id", None) or f"{source}/{native}"
                 mark_read(
-                    native,
-                    canonical_id=skill_id,
+                    getattr(meta, "name", native),
+                    canonical_id=canonical_id,
                     content_digest=digest,
                     section=section or None,
                 )
@@ -394,32 +395,45 @@ class ReadSkillTool(Tool):
             "injection_source": "read_skill_tool",
         })
 
-    async def _read_full(self, skill_id: Any) -> str | tuple[str, Path | None]:
+    async def _read_full(self, skill_id: Any) -> str | tuple[str, Path | None, SkillMeta]:
         if not skill_id or not isinstance(skill_id, str):
             return "Error: 'skill_id' is required — a skill's qualified id like 'local/<name>' or 'hub/<slug>'."
         source, native = split_qualified_id(skill_id)
-        # Bare id that names an on-disk skill: read it as 'local/<id>' instead of failing as Hub.
-        if "/" not in skill_id and lookup_on_disk(self._registry, "local", native) is not None:
-            source = "local"
-
+        blocked = self._policy.blocked_now()
         if self._allow is not None and native not in self._allow:
             return f"Error: skill {native!r} is not in this agent's skill allow-list and cannot be read."
-        if source == "hub" and self._enabled_reader is not None and not self._enabled_reader():
-            return "Error: Skill Hub retrieval is turned off in Settings."
-        if is_blocked(self._policy.blocked_now(), native):
+        if is_blocked(blocked, native):
             return f"Error: skill {native!r} is on the operator blocklist (skillForge.blocklist) and cannot be read."
 
         if source == "project":
             return await self._read_project(native)
 
-        if source != "hub":
-            meta = lookup_on_disk(self._registry, source, native)
-            if meta is None:
-                if source == "local":
-                    hint = _local_miss_hint(self._registry, native, self._policy.blocked_now())
-                    return f"Error: no local skill {native!r} found. {hint}"
-                return self._read_held(skill_id, source, native)
-            if is_blocked(self._policy.blocked_now(), meta.name):
+        meta = lookup_on_disk(self._registry, source, native) if source != "hub" else None
+        if meta is None and source not in ("hub", "local"):
+            hit = self._held_hit(skill_id) if self._held_hit is not None else None
+            if hit is not None and hit.content:
+                if is_blocked(blocked, hit.name):
+                    return f"Error: skill {hit.name!r} is on the operator blocklist (skillForge.blocklist) and cannot be read."
+                return f"## {hit.name}\n\n{hit.content}"
+
+        # Explicit Hub/project and exact layer IDs keep their meaning. A bare
+        # name, local/ alias, or missing prefix match must identify one skill.
+        if (meta is None or source == "local") and (source != "hub" or "/" not in skill_id) and self._registry is not None:
+            cached_metas = getattr(self._registry, "_metas_cache", None)
+            if cached_metas is None:
+                list_all = getattr(self._registry, "list_all", None)
+                cached_metas = list_all() if list_all is not None else ()
+            matches = {m.id: m for m in cached_metas if m.name == native or m.id == skill_id}
+            if skill_id in matches:
+                meta = matches[skill_id]
+            elif len(matches) > 1:
+                choices = ", ".join(sorted(matches))
+                return f"Error: skill {native!r} is ambiguous; use one of: {choices}."
+            elif matches:
+                meta = next(iter(matches.values()))
+
+        if meta is not None:
+            if is_blocked(blocked, meta.name):
                 return f"Error: skill {meta.name!r} is on the operator blocklist (skillForge.blocklist) and cannot be read."
             # The renderer context injection uses, so a body fetched here names its
             # directory and links its bundled files absolute. The raw body left
@@ -430,8 +444,16 @@ class ReadSkillTool(Tool):
 
             raw_path = getattr(meta, "path", None)
             skill_path = Path(raw_path) if raw_path else None
-            return render_skill_body(meta), skill_path
+            return render_skill_body(meta), skill_path, meta
 
+        if source == "local":
+            hint = _local_miss_hint(self._registry, native, blocked)
+            return f"Error: no local skill {native!r} found. {hint}"
+        if source != "hub":
+            return _held_miss(self._held_hit, source, native)
+
+        if self._enabled_reader is not None and not self._enabled_reader():
+            return "Error: Skill Hub retrieval is turned off in Settings."
         if self._client is None:
             # A bare id (no '<source>/') lands here, so name the local form:
             # this tool now serves on-disk skills too, and a dropped prefix is
@@ -464,7 +486,7 @@ class ReadSkillTool(Tool):
             head += "\n" + _external_paths_note(flagged)
         return f"{head}\n\n{body}" if body else f"{head}\n[no body returned]"
 
-    async def _read_project(self, native: str) -> str | tuple[str, Path | None]:
+    async def _read_project(self, native: str) -> str | tuple[str, Path | None, SkillMeta]:
         """Resolve a ``project/<name>`` id against the turn's project index.
 
         The router is shared by every session of a gateway, so a held project
@@ -495,17 +517,9 @@ class ReadSkillTool(Tool):
         else:
             rendered = f"### Skill: {meta.name}\n\n{meta.content}"
         flagged = lint_external_paths(meta.content)
-        if not flagged:
-            return rendered, skill_path
-        return f"{_external_paths_note(flagged)}\n\n{rendered}", skill_path
-
-    def _read_held(self, skill_id: str, source: str, native: str) -> str:
-        hit = self._held_hit(skill_id) if self._held_hit is not None else None
-        if hit is None or not hit.content:
-            return _held_miss(self._held_hit, source, native)
-        if is_blocked(self._policy.blocked_now(), hit.name):
-            return f"Error: skill {hit.name!r} is on the operator blocklist (skillForge.blocklist) and cannot be read."
-        return f"## {hit.name}\n\n{hit.content}"
+        if flagged:
+            rendered = f"{_external_paths_note(flagged)}\n\n{rendered}"
+        return rendered, skill_path, meta
 
 
 class UseSkillTool(Tool):

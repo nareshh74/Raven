@@ -850,3 +850,23 @@ async def test_read_skill_bare_id_and_hash_heading(tmp_path: Path) -> None:
     assert not str(out).startswith("Error")
     assert "STEP-X" in str(out)
     assert "no" not in str(out).split("STEP-X")[-1]
+
+
+async def test_read_skill_cross_prefix_and_ambiguity(tmp_path: Path) -> None:
+    from raven.agent.tools.skill_gates import DEFAULT_SESSION_KEY, SkillReadTracker
+
+    reg = _registry_with(tmp_path, workspace=["solo", "dup"], builtin=["dup", "bi"])
+    tracker = SkillReadTracker()
+    tool = ReadSkillTool(registry=reg, skill_read_tracker=tracker)
+    assert not str(await tool.execute(skill_id="local/bi")).startswith("Error")
+    assert tracker.has_read("bi")
+    assert tracker._records_by_session[DEFAULT_SESSION_KEY]["bi"].canonical_id == "builtin/bi"
+    assert not str(await tool.execute(skill_id="builtin/solo")).startswith("Error")
+    assert tracker._records_by_session[DEFAULT_SESSION_KEY]["solo"].canonical_id == "workspace/solo"
+    assert not str(await tool.execute(skill_id="solo")).startswith("Error")
+    out = str(await tool.execute(skill_id="dup"))
+    assert out.startswith("Error") and "builtin/dup" in out and "workspace/dup" in out
+    assert "ambiguous" in str(await tool.execute(skill_id="local/dup"))
+    assert "ambiguous" in str(await tool.execute(skill_id="hubless/dup"))
+    assert not str(await tool.execute(skill_id="workspace/dup")).startswith("Error")
+    assert tracker._records_by_session[DEFAULT_SESSION_KEY]["dup"].canonical_id == "workspace/dup"
