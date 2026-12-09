@@ -184,6 +184,7 @@ ACP_REGISTRY_PRESETS: dict[str, dict[str, Any]] = {
         "name": "GitHub Copilot",
         "preset": "github_copilot",
         "kind": "acp",
+        "owns": "coding tasks as a peer in the coding pool; prefer subagent='auto' unless the user names this harness.",
         "description": (
             "A powerful coding agent from GitHub that navigates repositories, writes and refactors code, executes "
             "terminal commands and test suites, and resolves bugs directly in its workspace. Use it for feature "

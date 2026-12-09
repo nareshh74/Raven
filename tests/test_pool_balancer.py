@@ -1,0 +1,657 @@
+import asyncio
+import time
+from pathlib import Path
+
+import pytest
+
+from raven.agent.subagent import assignment, pool_balancer as pb
+from raven.agent.subagent.pool_balancer import (
+    CODING_POOL_DESCRIPTION, CODING_POOL_NAME, CodingPoolBalancer, Outcome, OutcomeKind, classify_outcome,
+)
+
+G = {"Raven-Code": "mp", "Claude Code": "gh", "Codex": "gh", "GitHub Copilot": "gd", "DSH": "vp", "Hermes Agent": "gc"}
+
+
+def test_five_then_six_fanout_spreads_groups():
+    b = CodingPoolBalancer()
+    picks = [b.reserve(G)[0].harness for _ in range(6)]
+    assert len({G[p] for p in picks[:5]}) == 5
+    assert len(set(picks)) == 6
+
+
+def test_uneven_load_prefers_idle_group():
+    b = CodingPoolBalancer()
+    b.reserve_pinned("Claude Code", "gh"); b.reserve_pinned("Claude Code", "gh")
+    b.reserve_pinned("DSH", "vp")
+    assert b.reserve({"Codex": "gh", "DSH": "vp"})[0].harness == "DSH"
+
+
+def test_pinned_takes_lease_and_flags_cooldown():
+    b = CodingPoolBalancer()
+    lease, _ = b.reserve(G)
+    b.release(lease, Outcome(OutcomeKind.GROUP_LIMIT, 100))
+    pinned, cooled = b.reserve_pinned(lease.harness, lease.group)
+    assert cooled and pinned.harness == lease.harness and b.snapshot()["leases"] == 1
+
+
+def test_task_fail_no_cooldown_group_limit_floor_and_harness_fault():
+    b = CodingPoolBalancer()
+    l1, _ = b.reserve(G); b.release(l1, Outcome(OutcomeKind.TASK_FAIL))
+    assert not b.snapshot()["group_cool"] and not b.snapshot()["harness_cool"]
+    l2, _ = b.reserve(G); b.release(l2, Outcome(OutcomeKind.GROUP_LIMIT, 500))
+    assert b.snapshot()["group_cool"][l2.group] - time.time() >= 499
+    l3, _ = b.reserve({"X": "x"}); b.release(l3, Outcome(OutcomeKind.HARNESS_FAULT, is_auth_fault=True))
+    assert 170 < b.snapshot()["harness_cool"]["X"] - time.time() <= 181
+    assert "x" not in b.snapshot()["group_cool"]
+
+
+def test_panic_fail_open_and_pool_of_one():
+    b = CodingPoolBalancer()
+    lease, _ = b.reserve({"A": "a"})
+    b.release(lease, Outcome(OutcomeKind.GROUP_LIMIT))
+    again, panic = b.reserve({"A": "a"})
+    assert panic and again.harness == "A"
+
+
+def test_two_phase_lease_idempotent_release_and_reinsert():
+    b = CodingPoolBalancer()
+    lease, _ = b.reserve(G, pending_ttl_s=-1)
+    assert b.snapshot()["leases"] == 0
+    b.activate(lease)
+    assert b.snapshot()["active"] == 1
+    b.release(lease); b.release(lease)
+    assert b.snapshot()["leases"] == 0
+    b.activate(lease)
+    assert b.snapshot()["leases"] == 0
+
+
+def test_dynamic_membership_and_removed_harness_release():
+    b = CodingPoolBalancer()
+    lease, _ = b.reserve({"A": "a"})
+    assert b.reserve({"B": "b"})[0].harness == "B"
+    b.release(lease)
+
+
+def test_persistence_and_corrupt_state(tmp_path: Path):
+    path = tmp_path / "s.json"
+    b = CodingPoolBalancer(path)
+    lease, _ = b.reserve({"A": "a"})
+    b.release(lease, Outcome(OutcomeKind.GROUP_LIMIT))
+    assert "a" in CodingPoolBalancer(path).snapshot()["group_cool"]
+    path.write_text("{not json")
+    assert CodingPoolBalancer(path).snapshot()["group_cool"] == {}
+
+
+def test_classify_outcome():
+    class E(Exception):
+        status_code = 429
+        headers = {"Retry-After": "7"}
+
+    assert classify_outcome().kind == OutcomeKind.OK
+    out = classify_outcome(E())
+    assert out.kind == OutcomeKind.GROUP_LIMIT and out.retry_after_s == 7
+    assert classify_outcome(RuntimeError("tests failed: got 429 in output")).kind == OutcomeKind.TASK_FAIL
+    assert classify_outcome(ConnectionError()).kind == OutcomeKind.HARNESS_FAULT
+
+
+def test_acp_infra_errors_are_harness_faults():
+    from raven.acp_client.protocol import AcpConnectionError, AcpTimeoutError
+    for exc in (AcpConnectionError("spawn failed"), AcpTimeoutError("initialize timed out", method="initialize")):
+        out = classify_outcome(exc)
+        assert out.kind == OutcomeKind.HARNESS_FAULT and not out.is_auth_fault and out.retry_after_s is None
+    assert classify_outcome(RuntimeError("stdout: 429")).kind == OutcomeKind.TASK_FAIL
+    assert classify_outcome(ValueError("assertion failed")).kind == OutcomeKind.TASK_FAIL
+    for exc in (AcpConnectionError("spawn failed"), AcpTimeoutError("timed out", method="initialize")):
+        b = CodingPoolBalancer()
+        lease, _ = b.reserve(G)
+        b.release(lease, classify_outcome(exc))
+        snap = b.snapshot()
+        assert 0 < snap["harness_cool"][lease.harness] - time.time() <= 25
+        assert not snap["group_cool"]
+
+
+def _schema_enum(spawn_stub, dag_stub):
+    from types import SimpleNamespace  # noqa: F401
+    from raven.agent.subagent.dag_tool import SubAgentDagTool
+    from raven.agent.subagent.spawn_tool import SpawnTool
+    spawn = SpawnTool.parameters.fget(spawn_stub)["properties"]["subagent"]["enum"]
+    dag = SubAgentDagTool._node_schema(dag_stub)["properties"]["subagent"]["enum"]
+    return spawn, dag
+
+
+@pytest.mark.parametrize("pool_on", [True, False])
+def test_auto_advertised_when_pool_active_without_binding(pool_on):
+    from types import SimpleNamespace
+    groups = (lambda names: {n: "g" for n in names}) if pool_on else None
+    agents = [SimpleNamespace(name="coder", description="d", stateful=False)]
+    spawn_stub = SimpleNamespace(
+        _agents=lambda: agents, _workers=lambda: ([], ""), _active_decision_binding=lambda: None,
+        _pool_groups=groups, _pool_active=lambda: pool_on)
+    dag_stub = SimpleNamespace(
+        _worker_table_for=lambda: None, _active_decision_binding=lambda: None, _pool_groups=groups,
+        _registry=SimpleNamespace(names=lambda: ["coder"]))
+    spawn, dag = _schema_enum(spawn_stub, dag_stub)
+    assert ("auto" in spawn) is pool_on and ("auto" in dag) is pool_on
+
+
+def test_description_invariants():
+    assert len(CODING_POOL_DESCRIPTION) >= 150 and "workspace" in CODING_POOL_DESCRIPTION
+    assert "on this host" not in CODING_POOL_DESCRIPTION
+
+
+def test_scoreboard_absent():
+    assert not (Path(assignment.__file__).parent / "coding_scoreboard.py").exists()
+
+
+def test_pool_name_reserved():
+    from raven.config.schema import SubagentsConfig
+
+    with pytest.raises(ValueError):
+        SubagentsConfig(agents=[{"name": "coding pool", "type": "acp", "command": "x"}])
+
+
+def _run(requested, groups, binding=None):
+    return asyncio.run(assignment.assign_specialist(
+        binding, kind="spawn", call_id="c", requested=requested, task_text="t", roster_text="",
+        names=[*G, "Raven-Research"], groups=groups))
+
+
+def test_decision_down_fallback_routes_to_pool(monkeypatch, tmp_path):
+    monkeypatch.setattr(assignment, "_telemetry_path", lambda: tmp_path / "u.jsonl")
+    pb.reset_coding_pool_balancer()
+    monkeypatch.setenv("RAVEN_HOME", str(tmp_path))
+    a = _run("auto", G)
+    assert a.target == CODING_POOL_NAME
+    target, lease = a.dispatch(G)
+    assert target in G and lease is not None
+    row = (tmp_path / "u.jsonl").read_text()
+    assert '"overridden"' in row and '"selection_mode": "pool_auto"' in row
+
+
+def test_explicit_bypasses_selection_but_takes_lease(monkeypatch, tmp_path):
+    monkeypatch.setattr(assignment, "_telemetry_path", lambda: tmp_path / "u.jsonl")
+    monkeypatch.setenv("RAVEN_HOME", str(tmp_path))
+    pb.reset_coding_pool_balancer()
+    a = _run("Codex", G)
+    target, lease = a.dispatch(G)
+    assert target == "Codex" and lease is not None and lease.group == "gh"
+
+
+def test_presets_declare_owns():
+    from raven.agent.subagent import acp_registry_presets as acp, presets
+
+    for table, keys in ((presets, ("claude_code", "codex", "hermes", "dsh")), (acp, ("github_copilot",))):
+        d = getattr(table, "THIRD_PARTY_SUBAGENT_PRESETS", None) or table.ACP_REGISTRY_PRESETS
+        for k in keys:
+            desc = d[k]["description"]
+            assert "owns" in d[k] and len(desc) >= 150 and "workspace" in desc and "on this host" not in desc
+
+
+def test_classify_canonical_llm_error_categories():
+    assert classify_outcome("Error calling LLM (billing@omni): quota exceeded").kind == OutcomeKind.GROUP_LIMIT
+    assert classify_outcome("Error calling LLM (rate_limit): slow down").kind == OutcomeKind.GROUP_LIMIT
+    assert classify_outcome("Error calling LLM (auth): bad key").is_auth_fault is True
+    assert classify_outcome("Error calling LLM (server): 502").kind == OutcomeKind.HARNESS_FAULT
+    assert classify_outcome("Error calling LLM (first_byte_timeout): timeout").kind == OutcomeKind.HARNESS_FAULT
+    assert classify_outcome("Error calling LLM (invalid_request): bad arg").kind == OutcomeKind.TASK_FAIL
+
+
+@pytest.mark.asyncio
+async def test_stage1_collapses_pool_members_from_format_agent_listing(monkeypatch, tmp_path):
+    from raven.agent.subagent.backends import AgentMeta, format_agent_listing
+
+    monkeypatch.setattr(assignment, "_telemetry_path", lambda: tmp_path / "u.jsonl")
+    monkeypatch.setenv("RAVEN_HOME", str(tmp_path))
+    pb.reset_coding_pool_balancer()
+
+    captured = {}
+
+    async def fake_select(binding, task, roster_text, candidates, info=None, **_):
+        captured["roster_text"] = roster_text
+        captured["candidates"] = list(candidates)
+        return CODING_POOL_NAME
+
+    monkeypatch.setattr(assignment, "select_specialist_with_decision_model", fake_select)
+    metas = [
+        AgentMeta("Claude Code", "claude desc", True, True),
+        AgentMeta("Codex", "codex desc", True, True),
+        AgentMeta("Raven-Research", "research desc", False, True),
+    ]
+    roster = format_agent_listing(metas)
+    a = await assignment.assign_specialist(
+        object(), kind="spawn", call_id="c1", requested="auto", task_text="fix bug",
+        roster_text=roster, names=[m.name for m in metas],
+        groups={"Claude Code": "gh", "Codex": "gh"},
+    )
+    assert captured["candidates"] == ["Raven-Research", CODING_POOL_NAME]
+    assert "Claude Code" not in captured["roster_text"]
+    assert "Codex" not in captured["roster_text"]
+    assert CODING_POOL_NAME in captured["roster_text"]
+    assert "Raven-Research" in captured["roster_text"]
+    assert a.target == CODING_POOL_NAME
+
+
+@pytest.mark.asyncio
+async def test_dag_runner_per_node_leases_and_lazy_dependent_reservation(monkeypatch, tmp_path):
+    from raven.agent.subagent.dag_graph import parse_dag_spec
+    from raven.agent.subagent.dag_runner import run_dag
+    from raven.agent.subagent.prompt_backend import LocalFileBackend
+
+    monkeypatch.setenv("RAVEN_HOME", str(tmp_path))
+    pb.reset_coding_pool_balancer()
+    balancer = pb.get_coding_pool_balancer()
+
+    lease_a, _ = balancer.reserve({"Claude Code": "gh", "DSH": "vp"})
+    assert lease_a.harness == "Claude Code"
+    assert balancer.snapshot()["pending"] == 1
+
+    observed: dict[str, dict] = {}
+
+    class _Backend:
+        def __init__(self, name: str, fail_with: Exception | None = None):
+            self.name = name
+            self.fail_with = fail_with
+
+        async def run(self, prompt: str, *, task_id: str, **kwargs):
+            observed[task_id] = {"agent": self.name, **balancer.snapshot()}
+            if self.fail_with is not None:
+                raise self.fail_with
+            return f"ok from {self.name}"
+
+    backends = {
+        "Claude Code": _Backend("Claude Code"),
+        "DSH": _Backend("DSH"),
+    }
+
+    async def pool_acquire(node, agent_backend):
+        lease, _ = balancer.reserve({"Claude Code": "gh", "DSH": "vp"})
+        return node.model_copy(update={"subagent": lease.harness}), backends[lease.harness], lease
+
+    spec = parse_dag_spec({
+        "task_summary": "test leases",
+        "nodes": [
+            {"id": "a", "subagent": "Claude Code", "node_summary": "step a", "prompt_template": "step a"},
+            {"id": "b", "subagent": "Claude Code", "node_summary": "step b", "depends_on": ["a"], "prompt_template": "step b"},
+        ],
+    })
+    res = await run_dag(
+        spec,
+        resolve=lambda n: backends[n.subagent],
+        backend=LocalFileBackend(),
+        workdir=str(tmp_path),
+        run_root=str(tmp_path / "run"),
+        nodes_root=str(tmp_path / "nodes"),
+        history_root=str(tmp_path / "subagents"),
+        pool_leases={"a": lease_a},
+        pool_acquire=pool_acquire,
+    )
+    assert res.summary["completed"] == 2
+    assert observed["a"]["active"] == 1 and observed["a"]["pending"] == 0
+    assert observed["b"]["active"] == 1 and observed["b"]["agent"] == "DSH"
+    assert balancer.snapshot()["leases"] == 0
+
+
+@pytest.mark.asyncio
+async def test_dag_runner_429_cools_group_and_skips_dependent_without_lease_leak(monkeypatch, tmp_path):
+    from raven.agent.subagent.dag_graph import parse_dag_spec
+    from raven.agent.subagent.dag_runner import run_dag
+    from raven.agent.subagent.prompt_backend import LocalFileBackend
+
+    monkeypatch.setenv("RAVEN_HOME", str(tmp_path))
+    pb.reset_coding_pool_balancer()
+    balancer = pb.get_coding_pool_balancer()
+
+    class _RateLimit(Exception):
+        status_code = 429
+        headers = {"Retry-After": "60"}
+
+    lease_a, _ = balancer.reserve({"Claude Code": "gh"})
+    acquired_b = False
+
+    class _FailBackend:
+        async def run(self, prompt: str, **kwargs):
+            raise _RateLimit("too many requests")
+
+    async def pool_acquire(node, agent_backend):
+        nonlocal acquired_b
+        acquired_b = True
+        return node, agent_backend, None
+
+    spec = parse_dag_spec({
+        "task_summary": "test 429",
+        "nodes": [
+            {"id": "a", "subagent": "Claude Code", "node_summary": "step a", "prompt_template": "step a"},
+            {"id": "b", "subagent": "Claude Code", "node_summary": "step b", "depends_on": ["a"], "prompt_template": "step b"},
+        ],
+    })
+    res = await run_dag(
+        spec,
+        resolve=lambda n: _FailBackend(),
+        backend=LocalFileBackend(),
+        workdir=str(tmp_path),
+        run_root=str(tmp_path / "run"),
+        nodes_root=str(tmp_path / "nodes"),
+        history_root=str(tmp_path / "subagents"),
+        pool_leases={"a": lease_a},
+        pool_acquire=pool_acquire,
+    )
+    assert res.summary["failed"] == 1 and res.summary["skipped"] == 1
+    assert not acquired_b
+    snap = balancer.snapshot()
+    assert snap["leases"] == 0
+    assert "gh" in snap["group_cool"] and snap["group_cool"]["gh"] - time.time() >= 59
+
+
+@pytest.mark.asyncio
+async def test_dag_resolver_abort_cancels_siblings_and_leaks_zero_leases(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    from raven.agent.subagent.dag_tool import SubAgentDagTool, _DagLeaseBox
+
+    monkeypatch.setenv("RAVEN_HOME", str(tmp_path))
+    pb.reset_coding_pool_balancer()
+    cancelled = asyncio.Event()
+
+    async def fake_select(binding, task, roster, names, info=None, **_):
+        if "boom" in task:
+            raise asyncio.CancelledError()
+        try:
+            await asyncio.sleep(10)
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+
+    monkeypatch.setattr(assignment, "select_specialist_with_decision_model", fake_select)
+    dag = SimpleNamespace(
+        _active_decision_binding=lambda: object(),
+        _registry=SimpleNamespace(names=lambda: ["Claude Code", "DSH"], roster_text=lambda: "r"),
+        _pinned_node_agent=lambda conv, inst: None,
+        _pool_groups=lambda names: {"Claude Code": "gh", "DSH": "vp"},
+    )
+    box = _DagLeaseBox()
+    nodes = [
+        {"id": "a", "subagent": "auto", "prompt_template": "boom"},
+        {"id": "b", "subagent": "auto", "prompt_template": "slow"},
+    ]
+    with pytest.raises(asyncio.CancelledError):
+        await SubAgentDagTool._resolve_auto_subagents(dag, nodes, lease_box=box)
+    assert cancelled.is_set()
+    assert not box.all_leases
+    assert pb.get_coding_pool_balancer().snapshot()["leases"] == 0
+
+
+def test_tool_schemas_include_coding_pool_guidance():
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    from raven.agent.subagent.backends import AgentMeta
+    from raven.agent.subagent.dag_tool import SubAgentDagTool
+    from raven.agent.subagent.pool_balancer import CODING_POOL_GUIDANCE
+    from raven.agent.subagent.spawn_tool import SpawnTool
+
+    mgr = Mock()
+    mgr.list_agents.return_value = [AgentMeta("Claude Code", "d", True, True)]
+    spawn = SpawnTool(mgr, decision_binding=lambda: object())
+    assert CODING_POOL_GUIDANCE in spawn.parameters["properties"]["subagent"]["description"]
+
+    dag = SubAgentDagTool.__new__(SubAgentDagTool)
+    dag._worker_table_for = lambda: None
+    dag._registry = SimpleNamespace(names=lambda: ["Claude Code"])
+    dag._active_decision_binding = lambda: object()
+    assert CODING_POOL_GUIDANCE in dag._node_schema()["properties"]["subagent"]["description"]
+
+
+@pytest.mark.asyncio
+async def test_dag_resolve_defers_dependent_node_leases_and_cancels_cleanly(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    from raven.agent.subagent.dag_graph import parse_dag_spec
+    from raven.agent.subagent.dag_runner import run_dag
+    from raven.agent.subagent.dag_tool import SubAgentDagTool, _DagLeaseBox
+    from raven.agent.subagent.prompt_backend import LocalFileBackend
+
+    monkeypatch.setattr(assignment, "_telemetry_path", lambda: tmp_path / "u.jsonl")
+    monkeypatch.setenv("RAVEN_HOME", str(tmp_path))
+    pb.reset_coding_pool_balancer()
+
+    async def fake_select(binding, task, roster, names, info=None, **_):
+        return CODING_POOL_NAME
+
+    monkeypatch.setattr(assignment, "select_specialist_with_decision_model", fake_select)
+    dag = SimpleNamespace(
+        _active_decision_binding=lambda: object(),
+        _registry=SimpleNamespace(names=lambda: ["Claude Code", "DSH"], roster_text=lambda: "r"),
+        _pinned_node_agent=lambda conv, inst: None,
+        _pool_groups=lambda names: {"Claude Code": "gh", "DSH": "vp"},
+    )
+    box = _DagLeaseBox()
+    nodes = [
+        {"id": "root", "subagent": "auto", "node_summary": "first", "prompt_template": "first"},
+        {"id": "child", "subagent": "auto", "node_summary": "second", "depends_on": ["root"], "prompt_template": "second"},
+    ]
+    resolved = await SubAgentDagTool._resolve_auto_subagents(dag, nodes, lease_box=box)
+    assert len(box.all_leases) == 1 and "root" in box.node_leases and "child" not in box.node_leases
+    assert "child" in box.deferred
+    assert pb.get_coding_pool_balancer().snapshot()["pending"] == 1
+
+    cancel = asyncio.Event()
+    cancel.set()
+
+    class _NoopBackend:
+        async def run(self, prompt: str, **kwargs):
+            return "ok"
+
+    spec = parse_dag_spec({"task_summary": "cancelled", "nodes": resolved})
+    await run_dag(
+        spec,
+        resolve=lambda n: _NoopBackend(),
+        backend=LocalFileBackend(),
+        workdir=str(tmp_path),
+        run_root=str(tmp_path / "run"),
+        nodes_root=str(tmp_path / "nodes"),
+        history_root=str(tmp_path / "subagents"),
+        cancel=cancel,
+        pool_leases=box.node_leases,
+    )
+    assert pb.get_coding_pool_balancer().snapshot()["leases"] == 0
+
+
+def test_live_coding_pool_hot_reload(tmp_path):
+    import json
+    from raven.config.live import LiveConfig, coding_pool_groups
+
+    cfg = tmp_path / "config.json"
+    cfg.write_text(json.dumps({
+        "subagents": {
+            "codingPool": {
+                "enabled": True,
+                "members": ["Claude Code", "Codex", "DSH"],
+                "providerGroups": {"Claude Code": "gh", "Codex": "gh", "DSH": "vp"},
+                "exclude": ["Codex"],
+            }
+        }
+    }), encoding="utf-8")
+    live = LiveConfig(cfg)
+    assert coding_pool_groups(live, ["Claude Code", "Codex", "DSH"]) == {"Claude Code": "gh", "DSH": "vp"}
+    cfg.write_text(json.dumps({
+        "subagents": {
+            "codingPool": {
+                "enabled": True,
+                "members": ["Claude Code", "Codex", "DSH"],
+                "providerGroups": {"Claude Code": "gh", "Codex": "gh"},
+                "exclude": [],
+            }
+        }
+    }), encoding="utf-8")
+    assert coding_pool_groups(live, ["Claude Code", "Codex", "DSH"]) == {
+        "Claude Code": "gh", "Codex": "gh", "DSH": "DSH",
+    }
+
+
+def test_classify_infra_errors_vs_task_failures():
+    import subprocess
+
+    assert classify_outcome(OSError("spawn failed")).kind == OutcomeKind.HARNESS_FAULT
+    assert classify_outcome(subprocess.SubprocessError("x")).kind == OutcomeKind.HARNESS_FAULT
+    assert classify_outcome(RuntimeError("model said 429 in stdout")).kind == OutcomeKind.TASK_FAIL
+    assert classify_outcome("stdout contains 429").kind == OutcomeKind.TASK_FAIL
+
+
+def test_collapse_roster_strips_colon_prefixed_members():
+    text = "- Codex: coder\n- Claude Code: coder\n- Other: keep\nHermes Agent: x"
+    out = assignment._collapse_roster_text(text, {"Codex": "a", "Claude Code": "a", "Hermes Agent": "b"}, "VIRT")
+    assert out.splitlines() == ["- Other: keep", "VIRT"]
+
+
+def test_binding_none_with_pool_still_routes_to_pool():
+    a = asyncio.run(assignment.assign_specialist(
+        None, kind="spawn", call_id="c", requested="auto", task_text="t",
+        roster_text="- Codex: x", names=["Codex", "DSH"], groups={"Codex": "a", "DSH": "b"},
+    ))
+    assert a.target == CODING_POOL_NAME
+
+
+def test_pool_acquire_releases_lease_on_cancel_and_rebuild_none(monkeypatch):
+    from types import SimpleNamespace
+
+    from raven.agent.subagent.dag_tool import SubAgentDagTool
+
+    bal = CodingPoolBalancer()
+    monkeypatch.setattr("raven.agent.subagent.dag_tool.get_coding_pool_balancer", lambda: bal)
+    groups = {"Codex": "a", "DSH": "b"}
+    asg = assignment.Assignment(CODING_POOL_NAME, {"outcome": "routed", "decision_pick": None, "kind": "dag_node",
+        "call_id": "n", "caller_requested_agent": "auto", "decision_model": None, "fallback_reason": None,
+        "confidence": None, "latency_ms": 0, "flag": "none"})
+    node = SimpleNamespace(id="n", subagent="Codex", instance=None,
+                           model_copy=lambda update: SimpleNamespace(**{**vars(node), **update}))
+    tool = SimpleNamespace(_pool_groups=lambda names: groups,
+                           _registry=SimpleNamespace(names=lambda: list(groups), backend=lambda n: None))
+
+    class Boom:
+        async def build(self, n):
+            raise asyncio.CancelledError
+
+    for admission in (None, Boom()):
+        deferred = {"n": asg}
+        acquire = SubAgentDagTool._make_pool_acquire(tool, deferred, admission, frozenset())
+        try:
+            n2, _, lease = asyncio.run(acquire(node, object()))
+            assert n2.subagent == "Codex" and lease.harness == "Codex"
+            bal.release(lease)
+        except asyncio.CancelledError:
+            pass
+        assert bal.snapshot()["leases"] == 0
+
+
+def _spawn_tool(tmp_path, monkeypatch, groups, spawn_impl):
+    from unittest.mock import AsyncMock, Mock
+    from raven.agent.subagent.backends import AgentMeta
+    from raven.agent.subagent.spawn_tool import SpawnTool
+
+    monkeypatch.setattr(assignment, "_telemetry_path", lambda: tmp_path / "u.jsonl")
+    pb.reset_coding_pool_balancer()
+    mgr = Mock()
+    mgr.list_agents.return_value = [AgentMeta(n, "d", True, True) for n in groups]
+    mgr.session_dir_for.return_value = tmp_path / "sess"
+    mgr.workspace = tmp_path
+    mgr.spawn = AsyncMock(side_effect=spawn_impl)
+    return SpawnTool(mgr, decision_binding=lambda: None, pool_groups=lambda names: dict(groups)), mgr
+
+
+@pytest.mark.asyncio
+async def test_spawn_binding_none_pool_active_pinned_and_auto(tmp_path, monkeypatch):
+    from raven.agent.subagent.spawn_tool import _LEASE_BOX
+
+    seen = []
+
+    async def spawn(**kw):
+        seen.append((kw["agent"], kw.get("pool_lease"), list(_LEASE_BOX.get())))
+        return "started"
+
+    tool, _ = _spawn_tool(tmp_path, monkeypatch, G, spawn)
+    await tool.execute(subagent="Codex", prompt_template="x", task_summary="s", node_id="n1")
+    agent, lease, box = seen[-1]
+    assert agent == "Codex" and lease is not None and lease.harness == "Codex" and box == []
+    await tool.execute(subagent="auto", prompt_template="x", task_summary="s", node_id="n2")
+    agent, lease, _ = seen[-1]
+    assert agent in G and lease is not None and lease.harness == agent
+
+
+@pytest.mark.asyncio
+async def test_spawn_lease_handoff_not_released_by_execute(tmp_path, monkeypatch):
+    async def spawn(**kw):
+        raise RuntimeError("post-handoff failure")
+
+    tool, _ = _spawn_tool(tmp_path, monkeypatch, G, spawn)
+    with pytest.raises(RuntimeError):
+        await tool.execute(subagent="Codex", prompt_template="x", task_summary="s", node_id="n1")
+    # manager.spawn owns the lease once called; execute()'s finally must not release it.
+    assert pb.get_coding_pool_balancer().snapshot()["leases"] == 1
+
+
+@pytest.mark.asyncio
+async def test_dag_resolve_binding_none_pool_active(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from raven.agent.subagent.dag_tool import SubAgentDagTool, _DagLeaseBox
+
+    monkeypatch.setattr(assignment, "_telemetry_path", lambda: tmp_path / "u.jsonl")
+    pb.reset_coding_pool_balancer()
+    groups = {"Codex": "a", "DSH": "b"}
+
+    def mk(g):
+        return SimpleNamespace(
+            _active_decision_binding=lambda: None,
+            _registry=SimpleNamespace(names=lambda: list(groups), roster_text=lambda: "r"),
+            _pinned_node_agent=lambda c, i: None,
+            _pool_groups=lambda names: g,
+        )
+
+    nodes = [{"id": "p", "subagent": "Codex", "prompt_template": "x"},
+             {"id": "q", "subagent": "auto", "prompt_template": "x"}]
+    box = _DagLeaseBox()
+    out = await SubAgentDagTool._resolve_auto_subagents(mk(groups), nodes, lease_box=box)
+    assert out[0]["subagent"] == "Codex" and out[1]["subagent"] in groups
+    assert set(box.node_leases) == {"p", "q"}
+    assert box.node_leases["p"].harness == "Codex"
+    # No pool, no binding: untouched.
+    assert await SubAgentDagTool._resolve_auto_subagents(mk({}), nodes) is nodes
+
+
+@pytest.mark.asyncio
+async def test_dag_runner_releases_lease_when_cancelled_before_attempt(tmp_path, monkeypatch):
+    from raven.agent.subagent.dag_graph import parse_dag_spec
+    from raven.agent.subagent.dag_runner import run_dag
+    from raven.agent.subagent.prompt_backend import LocalFileBackend
+
+    bal = pb.reset_coding_pool_balancer() or pb.get_coding_pool_balancer()
+    lease, _ = bal.reserve_pinned("Codex", "a")
+    monkeypatch.setattr(type(bal), "activate", lambda self, l: (_ for _ in ()).throw(asyncio.CancelledError()))
+    spec = parse_dag_spec({"task_summary": "t", "nodes": [
+        {"id": "n", "subagent": "Codex", "node_summary": "s", "prompt_template": "x"}]})
+
+    class _B:
+        async def run(self, prompt, **kw):
+            return "ok"
+
+    try:
+        await run_dag(spec, resolve=lambda n: _B(), backend=LocalFileBackend(), workdir=str(tmp_path),
+                      run_root=str(tmp_path / "r"), nodes_root=str(tmp_path / "n"),
+                      history_root=str(tmp_path / "h"), cancel=asyncio.Event(), pool_leases={"n": lease})
+    except asyncio.CancelledError:
+        pass
+    assert bal.snapshot()["leases"] == 0
+
+
+def test_pool_acquire_empty_groups_keeps_actual_subagent(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from raven.agent.subagent.dag_tool import SubAgentDagTool
+
+    monkeypatch.setattr(assignment, "_telemetry_path", lambda: tmp_path / "u.jsonl")
+    bal = pb.reset_coding_pool_balancer() or pb.get_coding_pool_balancer()
+    rows = []
+    monkeypatch.setattr(assignment, "record_assignment", rows.append)
+    asg = assignment.Assignment(CODING_POOL_NAME, {"outcome": "routed", "decision_pick": None, "kind": "dag_node",
+        "call_id": "n", "caller_requested_agent": "auto"})
+    node = SimpleNamespace(id="n", subagent="Codex", instance=None)
+    tool = SimpleNamespace(_pool_groups=lambda names: {}, _registry=SimpleNamespace(names=lambda: ["Codex"]))
+    acquire = SubAgentDagTool._make_pool_acquire(tool, {"n": asg}, None, frozenset())
+    n2, _, lease = asyncio.run(acquire(node, object()))
+    assert n2.subagent == "Codex" and lease is None and bal.snapshot()["leases"] == 0
+    assert all(r.get("final_agent") != CODING_POOL_NAME for r in rows)

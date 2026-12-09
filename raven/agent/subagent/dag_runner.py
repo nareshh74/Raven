@@ -650,6 +650,8 @@ async def run_dag(
     reassignment_state: ReassignmentState | None = None,
     build_reassigned: "Callable[[DagNodeSpec], Awaitable[tuple[DagNodeSpec, Any]]] | None" = None,
     on_switch: "Callable[[str, str, ReplanProposal], None] | None" = None,
+    pool_leases: dict[str, Any] | None = None,
+    pool_acquire: "Callable[[DagNodeSpec, Any], Awaitable[tuple[DagNodeSpec, Any, Any]]] | None" = None,
 ) -> DagRunResult:
     """Run a validated DAG, passing messages through files.
 
@@ -942,6 +944,13 @@ async def run_dag(
             # which no later pass would announce.
             settle_branches(deps, status, branch, unsettled)
             await publish_terminal(("skipped", "cancelled", NOT_EXECUTED))
+            if pool_leases:
+                from raven.agent.subagent.pool_balancer import get_coding_pool_balancer
+
+                balancer = get_coding_pool_balancer()
+                for nid in list(pool_leases):
+                    if status.get(nid) in ("skipped", "cancelled", NOT_EXECUTED):
+                        balancer.release(pool_leases.pop(nid))
             carried_ids = {nid for nids in owned.values() for nid in nids}
             # Cleared where the desk's own flag is, and for its reason: a node
             # settling while this pass is still deciding has to leave the flag
@@ -1146,6 +1155,8 @@ async def run_dag(
                         control_advert=control_advert,
                         provider=provider,
                         model=model,
+                        pool_leases=pool_leases,
+                        pool_acquire=pool_acquire,
                     )
                 )
                 dispatched[task] = tuple(group)
@@ -1214,6 +1225,13 @@ async def run_dag(
             await asyncio.gather(*record_tasks, return_exceptions=True)
         raise
     finally:
+        if pool_leases:
+            from raven.agent.subagent.pool_balancer import get_coding_pool_balancer
+
+            balancer = get_coding_pool_balancer()
+            for lease in list(pool_leases.values()):
+                balancer.release(lease)
+            pool_leases.clear()
         # Every way out answers a proposal still waiting to be committed, so the
         # call waiting on it always returns.
         if desk is not None:
@@ -3531,6 +3549,8 @@ async def _run_group(
     control_advert: "Callable[[str], str | None] | None" = None,
     provider: Any = None,
     model: str | None = None,
+    pool_leases: dict[str, Any] | None = None,
+    pool_acquire: "Callable[[DagNodeSpec, Any], Awaitable[tuple[DagNodeSpec, Any, Any]]] | None" = None,
 ) -> None:
     """Run one instance-group's nodes sequentially, in id order."""
     for nid in nids:
@@ -3589,6 +3609,8 @@ async def _run_group(
                 control_advert=control_advert,
                 provider=provider,
                 model=model,
+                pool_leases=pool_leases,
+                pool_acquire=pool_acquire,
             )
         finally:
             if unsettled is not None:
@@ -3768,6 +3790,8 @@ async def _run_node(
     control_advert: "Callable[[str], str | None] | None" = None,
     provider: Any = None,
     model: str | None = None,
+    pool_leases: dict[str, Any] | None = None,
+    pool_acquire: "Callable[[DagNodeSpec, Any], Awaitable[tuple[DagNodeSpec, Any, Any]]] | None" = None,
 ) -> None:
     """Render, dispatch to the node's backend, and record one node.
 
@@ -3802,82 +3826,114 @@ async def _run_node(
         else:
             node = by_id[node_id]
             agent_backend = node_backends[node_id]
-        attempt = (attempts or {}).get(node.id, 0) + 1
-        if attempts is not None:
-            attempts[node.id] = attempt
-        follow_up = (continuations or {}).pop(node.id, None)
-        replaced: DagNodeSpec | None = None
-        started = True
-        if state is not None:
-            replaced = state.last_attempt_nodes.get(node.id)
-            state.last_attempt_nodes[node.id] = node
-            state.attempt_agents.setdefault(node.id, []).append(node.subagent)
-            state.queued.discard(node.id)
-            state.active_attempts[node.id] = _node_pair(node)
-            started = await _start_attempt_row(
-                state,
-                node,
-                replaced,
-                store=store,
-                session_key=session_key,
-                status=status,
-                errors=errors,
-                continuations=continuations,
-                progress_publisher=progress_publisher,
-                node_ended_at=node_ended_at,
-                submitted_agent=by_id[node.id].subagent,
-            )
+        ended = None
+        lease = None
+        lease_started = time.monotonic()
         try:
-            ended = None
-            if started:
-                ended = await _attempt_node(
+            lease = pool_leases.pop(node.id, None) if pool_leases is not None else None
+            if lease is None and pool_acquire is not None:
+                node, agent_backend, lease = await pool_acquire(node, agent_backend)
+                if state is not None:
+                    state.effective_nodes[node.id] = node
+                    state.backends[node.id] = agent_backend
+            lease_started = time.monotonic()
+            if lease is not None:
+                from raven.agent.subagent.pool_balancer import get_coding_pool_balancer
+
+                get_coding_pool_balancer().activate(lease)
+            attempt = (attempts or {}).get(node.id, 0) + 1
+            if attempts is not None:
+                attempts[node.id] = attempt
+            follow_up = (continuations or {}).pop(node.id, None)
+            replaced: DagNodeSpec | None = None
+            started = True
+            if state is not None:
+                replaced = state.last_attempt_nodes.get(node.id)
+                state.last_attempt_nodes[node.id] = node
+                state.attempt_agents.setdefault(node.id, []).append(node.subagent)
+                state.queued.discard(node.id)
+                state.active_attempts[node.id] = _node_pair(node)
+                started = await _start_attempt_row(
+                    state,
                     node,
-                    agent_backend,
-                    attempt=attempt,
-                    follow_up=follow_up,
-                    seed=state.handover_for(node) if state is not None else None,
-                    state=state,
-                    by_id=by_id,
+                    replaced,
                     store=store,
-                    backend=backend,
-                    workdir=workdir,
-                    roots=roots,
-                    sandbox_factory=sandbox_factory,
-                    output_paths=output_paths,
+                    session_key=session_key,
                     status=status,
                     errors=errors,
-                    prompt_written=prompt_written,
-                    node_started_at=node_started_at,
-                    node_ended_at=node_ended_at,
-                    node_activity=node_activity,
-                    branch=branch,
-                    state_for=state_for,
-                    mode_for=mode_for,
-                    model_for=model_for,
-                    effort_for=effort_for,
-                    capabilities=capabilities,
-                    progress_publisher=progress_publisher,
-                    session_key=session_key,
-                    subagents_root=subagents_root,
                     continuations=continuations,
-                    desk=desk,
-                    judge_node=judge_node,
-                    on_node_start=on_node_start,
-                    announce_exception=announce_exception,
-                    long_run_notice_seconds=long_run_notice_seconds,
-                    announce_long_run=announce_long_run,
-                    max_continuations=max_continuations,
-                    origin=origin,
-                    dependents=dependents,
-                    adjudication_timeout_s=adjudication_timeout_s,
-                    control_reachable=control_reachable,
-                    control_advert=control_advert,
-                    provider=provider,
-                    model=model,
+                    progress_publisher=progress_publisher,
+                    node_ended_at=node_ended_at,
+                    submitted_agent=by_id[node.id].subagent,
                 )
+            try:
+                if started:
+                    ended = await _attempt_node(
+                        node,
+                        agent_backend,
+                        attempt=attempt,
+                        follow_up=follow_up,
+                        seed=state.handover_for(node) if state is not None else None,
+                        state=state,
+                        by_id=by_id,
+                        store=store,
+                        backend=backend,
+                        workdir=workdir,
+                        roots=roots,
+                        sandbox_factory=sandbox_factory,
+                        output_paths=output_paths,
+                        status=status,
+                        errors=errors,
+                        prompt_written=prompt_written,
+                        node_started_at=node_started_at,
+                        node_ended_at=node_ended_at,
+                        node_activity=node_activity,
+                        branch=branch,
+                        state_for=state_for,
+                        mode_for=mode_for,
+                        model_for=model_for,
+                        effort_for=effort_for,
+                        capabilities=capabilities,
+                        progress_publisher=progress_publisher,
+                        session_key=session_key,
+                        subagents_root=subagents_root,
+                        continuations=continuations,
+                        desk=desk,
+                        judge_node=judge_node,
+                        on_node_start=on_node_start,
+                        announce_exception=announce_exception,
+                        long_run_notice_seconds=long_run_notice_seconds,
+                        announce_long_run=announce_long_run,
+                        max_continuations=max_continuations,
+                        origin=origin,
+                        dependents=dependents,
+                        adjudication_timeout_s=adjudication_timeout_s,
+                        control_reachable=control_reachable,
+                        control_advert=control_advert,
+                        provider=provider,
+                        model=model,
+                    )
+            finally:
+                if state is not None:
+                    state.active_attempts.pop(node.id, None)
         finally:
-            if state is not None:
-                state.active_attempts.pop(node.id, None)
+            if lease is not None:
+                from raven.agent.subagent.pool_balancer import (
+                    Outcome,
+                    OutcomeKind,
+                    classify_outcome,
+                    get_coding_pool_balancer,
+                )
+
+                if ended is None or ended.outcome == "cancelled":
+                    pool_outcome = None
+                elif ended.error is not None:
+                    pool_outcome = classify_outcome(ended.error, duration_s=time.monotonic() - lease_started)
+                elif ended.outcome == "completed":
+                    pool_outcome = classify_outcome(None)
+                else:
+                    pool_outcome = Outcome(OutcomeKind.TASK_FAIL)
+                get_coding_pool_balancer().release(lease, pool_outcome)
         if ended is not None and state is not None:
             state.attempt_reasons.setdefault(node.id, []).append(_bounded_attempt_reason(ended.reason))
     # Scheduled after the `async with semaphore` above has already exited, so a
@@ -3910,6 +3966,7 @@ class _AttemptEnd:
     outcome: str
     reason: str | None
     turn: list[dict[str, Any]]
+    error: BaseException | None = None
 
 
 def _bounded_attempt_reason(reason: str | None) -> str:
@@ -4055,6 +4112,7 @@ async def _attempt_node(
     if not seed_dispatch:
         await _link_node_instance(session_key, store.run_id, node.id, node.subagent, node.instance)
     node_output: str | None = None
+    attempt_error: BaseException | None = None
     # A claimed seed whose dispatch never happened, and the destination of a
     # refused move: neither session may receive this attempt's failure turn.
     claimed_seed: _PendingHandover | None = None
@@ -4326,6 +4384,7 @@ async def _attempt_node(
             status[node.id] = "cancelled"
             errors[node.id] = "The host interrupted this node."
         else:
+            attempt_error = exc
             logger.opt(exception=True).warning("DAG node {} failed: {}", node.id, exc)
             status[node.id] = "failed"
             errors[node.id] = str(exc)
@@ -4407,7 +4466,7 @@ async def _attempt_node(
     await _write_node_status(
         session_key, store.run_id, node.id, node.subagent, status[node.id], **selection, assignment=assignment
     )
-    return _AttemptEnd(outcome, reason, turn)
+    return _AttemptEnd(outcome, reason, turn, attempt_error)
 
 
 def _note_ending(node_activity: dict[str, dict], node_id: str, ending: RunEnding) -> None:

@@ -45,7 +45,7 @@ from pydantic.alias_generators import to_camel
 
 if TYPE_CHECKING:
     from raven.config.raven import DecisionModelConfig
-    from raven.config.schema import SubagentRuntimeConfig
+    from raven.config.schema import CodingPoolConfig, SubagentRuntimeConfig
 
 __all__ = [
     "LiveConfig",
@@ -79,6 +79,8 @@ __all__ = [
     "permissions_config",
     "routing_profile",
     "subagent_runtime",
+    "coding_pool_config",
+    "coding_pool_groups",
     "web_provider_keys",
     "web_search_key",
 ]
@@ -659,6 +661,29 @@ def memory_top_k(live: LiveConfig) -> int | None:
         if isinstance(value, int) and not isinstance(value, bool) and value > 0:
             return value
     return None
+
+
+def coding_pool_config(live: LiveConfig) -> CodingPoolConfig:
+    """Read current coding pool settings, retaining the last valid edit."""
+    from raven.config.schema import CodingPoolConfig
+
+    parent = live.raw().get("subagents")
+    section = parent.get("codingPool", parent.get("coding_pool")) if isinstance(parent, dict) else parent
+    value = None
+    if isinstance(section, dict):
+        try:
+            value = CodingPoolConfig.model_validate(section)
+        except ValueError:
+            pass
+    return _admit(live, "coding_pool", present=section is not None, value=value) or CodingPoolConfig()
+
+
+def coding_pool_groups(live: LiveConfig, names: list[str]) -> dict[str, str]:
+    pool = coding_pool_config(live)
+    if not pool.enabled:
+        return {}
+    return {name: pool.provider_groups.get(name) or name for name in pool.members
+            if name in names and name not in pool.exclude}
 
 
 def subagent_runtime(live: LiveConfig) -> SubagentRuntimeConfig:
