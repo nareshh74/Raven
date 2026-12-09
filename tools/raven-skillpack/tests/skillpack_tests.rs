@@ -1,14 +1,17 @@
 //! Unit and integration tests for Stage B clause gating, budget packing, SQLite ledger, compaction, and PreToolUse gates.
 
-use raven_skillpack::builder::{build_release, run_doctor};
+use raven_skillpack::builder::{build_release, render_startup_block, run_doctor};
 use raven_skillpack::hook::{handle_hook, HookOptions};
 use raven_skillpack::ledger::Ledger;
-use raven_skillpack::router::{evaluate_stage_b, pack_turn_skills, route_turn, StageBDecision};
+use raven_skillpack::router::{
+    evaluate_stage_b, pack_turn_skills, route_turn, route_turn_scoped, StageBDecision,
+};
 use raven_skillpack::stage_c::parse_stage_c_response;
 use raven_skillpack::sync::{run_sync, upsert_managed_block, MARKER_BEGIN, MARKER_END};
 use raven_skillpack::types::{
-    build_manifest_from_dirs, estimate_tokens, parse_frontmatter, sha256_bytes, DoctorTarget,
-    ManifestSkill, PackCategory, RefFileEntry, RouteRequest, TURN_MAX_SKILLS, TURN_MAX_TOKENS,
+    build_manifest_from_dirs, default_gated_tool_classes, estimate_tokens, parse_frontmatter,
+    sha256_bytes, DoctorTarget, ManifestSkill, PackCategory, RefFileEntry, RouteRequest,
+    TURN_MAX_SKILLS, TURN_MAX_TOKENS,
 };
 use serde_json::json;
 use std::collections::{HashMap, HashSet};
@@ -66,6 +69,245 @@ fn make_skill(id: &str, tokens: usize, dir: &Path, with_ref: bool) -> ManifestSk
         } else {
             Vec::new()
         },
+    }
+}
+
+#[test]
+fn test_startup_demoted_skills_are_directives_not_full_bodies() {
+    let tmp = tempdir().unwrap();
+    let universal = tmp.path().join("univ");
+    let coding = tmp.path().join("coding");
+    for (dir, ids) in [
+        (
+            &universal,
+            &[
+                "caveman",
+                "i-have-adhd",
+                "verify-and-stop",
+                "ponytail",
+                "surgical-patch",
+            ][..],
+        ),
+        (&coding, &["codebase-memory-mcp", "trail-code"][..]),
+    ] {
+        for id in ids {
+            let skill_dir = dir.join(id);
+            fs::create_dir_all(&skill_dir).unwrap();
+            fs::write(
+                skill_dir.join("SKILL.md"),
+                format!("---\nname: {id}\ndescription: Guidance for {id}\n---\n# {id}\nFull body for {id}.\n"),
+            )
+            .unwrap();
+        }
+    }
+    let manifest = build_manifest_from_dirs(&universal, &coding).unwrap();
+    for include_coding in [false, true] {
+        let startup = render_startup_block(&manifest.skills, include_coding).unwrap();
+        assert!(startup.contains("tier0=3"));
+        for id in ["caveman", "i-have-adhd", "verify-and-stop"] {
+            assert!(startup.contains(&format!("Full body for {id}.")));
+        }
+        for id in [
+            "ponytail",
+            "surgical-patch",
+            "codebase-memory-mcp",
+            "trail-code",
+        ] {
+            assert!(!startup.contains(&format!("Full body for {id}.")));
+            if include_coding || ["ponytail", "surgical-patch"].contains(&id) {
+                assert!(startup.contains(&format!("- `{id}`")));
+            }
+        }
+    }
+}
+
+#[test]
+fn test_removed_diagram_skill_has_no_automatic_route_or_export_gate() {
+    let valid = ["diagram-design", "visual-explainer"]
+        .into_iter()
+        .map(String::from)
+        .collect();
+    assert!(matches!(
+        evaluate_stage_b(
+            "Use archify to create an architecture diagram.",
+            "USER",
+            &[],
+            &valid
+        ),
+        StageBDecision::Ambiguous { .. }
+    ));
+    assert!(default_gated_tool_classes("archify").is_empty());
+    for id in ["diagram-design", "visual-explainer"] {
+        assert_eq!(default_gated_tool_classes(id), vec!["diagram_export"]);
+        match evaluate_stage_b(
+            &format!("Use {id} to draw the system."),
+            "USER",
+            &[],
+            &valid,
+        ) {
+            StageBDecision::FastPath { skills, .. } => assert_eq!(skills[0].0, id),
+            other => panic!("expected diagram route for {id}, got {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn test_scoped_route_excludes_removed_diagram_skills_from_manifest_and_catalog() {
+    for from_catalog in [false, true] {
+        let tmp = tempdir().unwrap();
+        let udir = tmp.path().join("univ");
+        let cdir = tmp.path().join("coding");
+        let extra_dir = tmp.path().join("extra");
+        fs::create_dir_all(&udir).unwrap();
+        fs::create_dir_all(&cdir).unwrap();
+        fs::create_dir_all(&extra_dir).unwrap();
+        for id in [
+            "archify",
+            "archify-review",
+            "archify-tuning",
+            "diagram-design",
+            "visual-explainer",
+        ] {
+            let dir = if from_catalog { &extra_dir } else { &cdir };
+            fs::create_dir_all(dir.join(id)).unwrap();
+            fs::write(
+                dir.join(id).join("SKILL.md"),
+                format!("---\nname: {id}\ndescription: {id} architecture diagram\n---\n# {id}\nDraw an architecture diagram.\n"),
+            )
+            .unwrap();
+        }
+        let manifest = build_manifest_from_dirs(&udir, &cdir).unwrap();
+        let mpath = tmp.path().join("skill-packs.json");
+        fs::write(&mpath, serde_json::to_string_pretty(&manifest).unwrap()).unwrap();
+        let report = build_release(&mpath, &tmp.path().join("releases")).unwrap();
+        let db_path = tmp.path().join("ledger.sqlite");
+        if from_catalog {
+            let roots = raven_skillpack::catalog::default_roots(
+                &tmp.path().join("home"),
+                tmp.path(),
+                "raven-code",
+                &[extra_dir.to_string_lossy().into_owned()],
+            );
+            let indexed = raven_skillpack::catalog::reindex(&db_path, &roots).unwrap();
+            assert_eq!(indexed.indexed, 5);
+        }
+        for (turn, id) in [
+            "archify",
+            "archify-review",
+            "archify-tuning",
+            "diagram-design",
+            "visual-explainer",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let req = RouteRequest {
+                runtime: "raven-code".into(),
+                session_id: format!("removed-diagram-{turn}"),
+                turn_id: format!("turn-{turn}"),
+                context_epoch: 0,
+                pack_digest: report.pack_digest.clone(),
+                profile: "coding".into(),
+                prompt: format!("Use {id} to create an architecture diagram."),
+                explicit_ids: vec![id.into()],
+                extra_catalog_dirs: if from_catalog {
+                    vec![extra_dir.to_string_lossy().into_owned()]
+                } else {
+                    vec![]
+                },
+                origin: "USER".into(),
+                confidence_threshold: None,
+            };
+            let result = route_turn_scoped(
+                Path::new(&report.release_dir),
+                &db_path,
+                &req,
+                false,
+                None,
+                None,
+                tmp.path(),
+            )
+            .unwrap();
+            assert!(
+                result
+                    .selected_skills
+                    .iter()
+                    .all(|s| !s.id.contains("archify")),
+                "removed skill routed from_catalog={from_catalog}: {:?}",
+                result.selected_skills,
+            );
+            assert!(result
+                .deferred_skills
+                .iter()
+                .all(|s| !s.contains("archify")));
+            assert!(!result.rendered_block.contains("archify"));
+            if id == "archify" {
+                let mut stale = serde_json::to_value(&result).unwrap();
+                stale["selected_skills"] = json!([{
+                    "id": "manifest/archify", "digest": "retired", "tokens": 1,
+                    "mode": "full", "confidence": 1.0, "reason": "cached",
+                }]);
+                stale["deferred_skills"] = json!(["catalog-deadbeef/archify"]);
+                stale["rendered_block"] = json!("archify cached body");
+                Ledger::open(&db_path)
+                    .unwrap()
+                    .record_turn(
+                        &req.runtime,
+                        &req.session_id,
+                        &req.pack_digest,
+                        &req.turn_id,
+                        0,
+                        &[],
+                        &[],
+                        &stale.to_string(),
+                        true,
+                    )
+                    .unwrap();
+                let cached = route_turn_scoped(
+                    Path::new(&report.release_dir),
+                    &db_path,
+                    &req,
+                    false,
+                    None,
+                    None,
+                    tmp.path(),
+                )
+                .unwrap();
+                assert!(cached
+                    .selected_skills
+                    .iter()
+                    .all(|s| !s.id.contains("archify")));
+                assert!(!cached.rendered_block.contains("archify"));
+                let mut implicit_req = req.clone();
+                implicit_req.explicit_ids.clear();
+                implicit_req.turn_id.push_str("-implicit");
+                let implicit = route_turn_scoped(
+                    Path::new(&report.release_dir),
+                    &db_path,
+                    &implicit_req,
+                    false,
+                    None,
+                    None,
+                    tmp.path(),
+                )
+                .unwrap();
+                assert!(implicit
+                    .selected_skills
+                    .iter()
+                    .all(|s| !s.id.contains("archify")));
+                assert!(!implicit.rendered_block.contains("archify"));
+            }
+            if ["diagram-design", "visual-explainer"].contains(&id) {
+                assert!(
+                    result
+                        .selected_skills
+                        .iter()
+                        .any(|s| s.id.rsplit('/').next() == Some(id)),
+                    "diagram skill not routed from_catalog={from_catalog}: {:?}",
+                    result.selected_skills,
+                );
+            }
+        }
     }
 }
 

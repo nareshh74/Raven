@@ -17,15 +17,9 @@ pub const TURN_MAX_TOKENS: usize = 2_500;
 pub const STAGE_C_TIMEOUT_MS: u64 = 2_000;
 pub const STAGE_C_CONFIDENCE_THRESHOLD: f64 = 0.85;
 
-pub const TIER0_UNIVERSAL: &[&str] = &[
-    "caveman",
-    "i-have-adhd",
-    "ponytail",
-    "surgical-patch",
-    "verify-and-stop",
-];
+pub const TIER0_UNIVERSAL: &[&str] = &["caveman", "i-have-adhd", "verify-and-stop"];
 
-pub const TIER0_CODING: &[&str] = &["codebase-memory-mcp", "trail-code"];
+pub const TIER0_CODING: &[&str] = &[];
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -379,7 +373,7 @@ pub fn default_gated_tool_classes(skill_id: &str) -> Vec<String> {
         "ship" => vec!["gh pr create".into(), "gh pr merge".into(), "git push".into()],
         "worktrunk" => vec!["git worktree add".into(), "wt switch".into()],
         "desloppify" => vec!["desloppify".into()],
-        "archify" | "diagram-design" | "visual-explainer" => vec!["diagram_export".into()],
+        "diagram-design" | "visual-explainer" => vec!["diagram_export".into()],
         _ => Vec::new(),
     }
 }
@@ -387,7 +381,6 @@ pub fn default_gated_tool_classes(skill_id: &str) -> Vec<String> {
 pub fn reviewed_directive(skill_id: &str, description: &str) -> String {
     match skill_id {
         "andrej-karpathy-skills" => "LLM Wiki / persistent personal knowledge base: ingest sources, maintain wiki index/log, lint cross-links.".into(),
-        "archify" => "Validated standalone HTML architecture/workflow/sequence/ERD/state/class diagrams with deterministic layout checks.".into(),
         "autonomous-delivery" => "Multi-step orchestrator-worker delivery: plan, execute, verify with objective gates before reporting done.".into(),
         "context-mode" => "Sandbox large outputs and web fetches via context-mode tools to keep main context window small.".into(),
         "humanizer" => "Remove AI-writing tells, inflated tropes, and boilerplate prose; preserve meaning and concrete voice.".into(),
@@ -442,11 +435,6 @@ pub fn reviewed_workflow_entrypoint(
             "1. Select diagram family (architecture, delta, sequence, state, ERD, flow) and read matching reference spec.\n",
             "2. Author structured diagram source with consistent palette/labels; run `scripts/self_check.py` and `scripts/verify_geometry.py`.\n",
             "3. Export PNG/SVG via `scripts/export_png.py` and inspect visual layout before delivery."
-        ).to_string(),
-        "archify" => concat!(
-            "## Workflow Entrypoint: archify\n",
-            "1. Ground every node/edge in real repo paths or spec facts; choose layout (architecture, sequence, flow, state, ERD).\n",
-            "2. Render standalone validated HTML diagram using archify templates and verify zero overlaps/clipping."
         ).to_string(),
         "visual-explainer" => concat!(
             "## Workflow Entrypoint: visual-explainer\n",
@@ -682,7 +670,6 @@ fn extra_triggers_for(id: &str) -> &'static [&'static str] {
         "repowise" => &["repowise", "blast radius", "change risk", "code health", "dead code", "churn"],
         "floorplan" => &["floorplan", "module map", "dependency map", "architecture plan"],
         "desloppify" => &["desloppify", "tech debt", "technical debt", "slop scan"],
-        "archify" => &["archify", "architecture diagram", "sequence diagram", "erd diagram"],
         "diagram-design" => &["diagram", "drawio", "excalidraw", "plantuml", "flowchart"],
         "visual-explainer" => &["visual explainer", "diff review html", "project recap", "state machine replay"],
         "understand-anything" => &["understand codebase", "knowledge graph", "onboard codebase"],
