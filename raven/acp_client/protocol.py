@@ -13,6 +13,7 @@ differently, and a dispatch retries none of them the same way.
 
 from __future__ import annotations
 
+import asyncio
 import json
 from typing import Any
 
@@ -79,6 +80,8 @@ STEER_METHOD = "_raven/session/steer"
 STEER_CAPABILITY = "raven.steer"
 REPORT_NOW_CAPABILITY = "raven.reportNow"
 REPORT_NOW_PROMPT_KEY = "raven.reportNowId"
+PROMPT_BUDGET_KEY = "raven.promptBudgetSeconds"
+DEFAULT_PROMPT_BUDGET_S = 1800.0
 REPORTED_EARLY_KEY = "raven.reportedEarly"
 
 # And what a raven agent holds that runs with nobody asking -- an armed cron job
@@ -137,6 +140,48 @@ SHUTDOWN_GRACE_META = "raven.shutdownGraceS"
 NEEDS_PERSON_META = "raven.needsPerson"
 
 
+STDIN_DRAIN_TIMEOUT_S = 10.0
+
+
+async def write_stdin(
+    stdin: asyncio.StreamWriter | None,
+    data: bytes,
+    *,
+    timeout: float = STDIN_DRAIN_TIMEOUT_S,
+    describe: str = "",
+) -> None:
+    """Write ``data`` to a subprocess stdin and bound the drain wait."""
+    if stdin is None or stdin.is_closing():
+        raise BrokenPipeError("stdin is closed")
+    stdin.write(data)
+    try:
+        await asyncio.wait_for(stdin.drain(), timeout=timeout)
+    except TimeoutError as exc:
+        from loguru import logger
+
+        suffix = f" ({describe})" if describe else ""
+        message = f"ACP stdin drain timed out after {timeout}s{suffix}"
+        logger.warning(message)
+        raise AcpTransportError(message) from exc
+
+
+async def read_stdout_line(stream: asyncio.StreamReader) -> bytes:
+    """Discard an over-limit frame through its newline, preserving the next frame."""
+    oversized = False
+    while True:
+        try:
+            line = await stream.readuntil(b"\n")
+        except asyncio.LimitOverrunError as exc:
+            oversized = True
+            await stream.readexactly(exc.consumed)
+            continue
+        except asyncio.IncompleteReadError as exc:
+            line = exc.partial
+        if oversized:
+            raise ValueError("stdout frame exceeds the reader limit")
+        return line
+
+
 class AcpError(Exception):
     """Base for every ACP transport failure."""
 
@@ -157,6 +202,10 @@ class AcpConnectionError(AcpError):
         # The process's exit status when it had ended, which for an agent on a
         # registered machine says whether ssh (255) or the far side ended it.
         self.returncode = returncode
+
+
+class AcpTransportError(AcpConnectionError):
+    """The transport could not finish writing a frame."""
 
 
 class AcpTimeoutError(AcpError):

@@ -42,7 +42,7 @@ import shlex
 import threading
 import time
 import weakref
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from typing import Any
 
 from loguru import logger
@@ -53,7 +53,11 @@ from raven.acp_client.capabilities import handshake_of, reopens_sessions
 from raven.acp_client.client import AcpClient, end_drain
 from raven.acp_client.journal import open_journal
 from raven.acp_client.permissions import request_dispatcher
-from raven.acp_client.protocol import AcpError
+from raven.acp_client.protocol import AcpConnectionError, AcpError
+
+
+class _ConnectionRetiredError(AcpConnectionError):
+    """Raised when a connection is retired before a dispatch claims it."""
 
 # Budget for the one `initialize` a new connection owes, when the caller does
 # not say. Generous because an adapter fetched by `npx` may be downloading
@@ -549,6 +553,8 @@ class _Connection:
         actually serving requests, where a stored snapshot only describes the one
         that was verified."""
         self._session_locks: dict[str, asyncio.Lock] = {}
+        self.dispatches = 0
+        self.retired = False
         self.loop = _running_loop()
         """The loop this connection was made on. Its client's pipes are that loop's,
         so only that loop's idle check may close it."""
@@ -598,6 +604,8 @@ class AcpConnectionPool:
 
     def __init__(self) -> None:
         self._connections: dict[str, dict[tuple[str, str, str], _Connection]] = {}
+        self._retired: dict[str, set[_Connection]] = {}
+        self._closing_retired: set[_Connection] = set()
         self._loop_slots: dict[str, set[tuple[str, str, str]]] = {}
         """The slots registered under each loop token, so their records can be
         forgotten when that loop is gone.
@@ -683,6 +691,13 @@ class AcpConnectionPool:
         """
         gone: list[tuple[str, _Connection]] = []
         with self._registry_lock:
+            for name, retired in list(self._retired.items()):
+                for connection in tuple(retired):
+                    if connection.loop is not None and connection.loop.is_closed():
+                        retired.remove(connection)
+                        gone.append((name, connection))
+                if not retired:
+                    del self._retired[name]
             for name, held in list(self._connections.items()):
                 for slot, connection in list(held.items()):
                     loop = connection.loop
@@ -789,24 +804,34 @@ class AcpConnectionPool:
                 existing = held.get(slot)
             if existing is not None:
                 if existing.alive and existing.launch_key == key and _usable_by(existing, loop):
-                    if await self._responsive(existing):
-                        existing.leased_at = time.monotonic()
-                        existing._idle_backoff_until = None
+                    responsive = await self._responsive(existing)
+                    with self._registry_lock:
+                        was_retired = existing.retired
+                        reused = responsive and not was_retired and held.get(slot) is existing
+                        if reused:
+                            existing.leased_at = time.monotonic()
+                            existing._idle_backoff_until = None
+                            popped = False
+                        else:
+                            popped = held.get(slot) is existing
+                            if popped:
+                                held.pop(slot, None)
+                    if reused:
                         self._wake_idle(loop)
                         return existing
                     existing._last_probe_ok_at = None
-                    # Alive by its process and unchanged by its key, yet not answering:
-                    # a wedged worker is replaced rather than hit again (see _responsive).
-                    logger.info("acp agent {!r}: connection is unresponsive, relaunching", name)
+                    reason = "connection was retired" if was_retired else "connection is unresponsive"
+                    logger.info("acp agent {!r}: {}, relaunching", name, reason)
                 else:
                     reason = "connection is dead" if not existing.alive else "launch config changed"
                     logger.info("acp agent {!r}: {}, relaunching", name, reason)
-                # The slot's own connection, replaced here: it is the one this
-                # call would otherwise hand out, and it no longer answers.
-                with self._registry_lock:
-                    if held.get(slot) is existing:
-                        held.pop(slot, None)
-                await existing.client.close()
+                    with self._registry_lock:
+                        popped = held.get(slot) is existing
+                        if popped:
+                            held.pop(slot, None)
+                        was_retired = existing.retired
+                if popped and not was_retired:
+                    await existing.client.close()
             replacing: list[_Connection] = []
             with self._registry_lock:
                 for other_slot, other in list(held.items()):
@@ -976,6 +1001,59 @@ class AcpConnectionPool:
             self._watch_idle()
             return connection, True
 
+    @contextlib.asynccontextmanager
+    async def dispatch(self, name: str, connection: _Connection) -> AsyncIterator[None]:
+        """Keep an already acquired connection alive through one dispatch."""
+        with self._registry_lock:
+            if connection.retired:
+                raise _ConnectionRetiredError(f"acp agent {name!r}: connection was retired")
+            connection.dispatches += 1
+        try:
+            yield
+        finally:
+            with self._registry_lock:
+                connection.dispatches = max(0, connection.dispatches - 1)
+                should_close = connection.retired and not connection.dispatches
+            if should_close:
+                await self._close_retired(name, connection)
+
+    async def retire(self, name: str, client: AcpClient) -> None:
+        """Remove a wedged connection from circulation before waiting for any sibling turns."""
+        with self._registry_lock:
+            held = self._connections.get(name, {})
+            for slot, connection in held.items():
+                if connection.client is client:
+                    connection.retired = True
+                    self._retired.setdefault(name, set()).add(connection)
+                    del held[slot]
+                    should_close = not connection.dispatches
+                    break
+            else:
+                return
+        logger.warning("acp agent {!r}: retiring a wedged connection", name)
+        if should_close:
+            await self._close_retired(name, connection)
+
+    async def _close_retired(self, name: str, connection: _Connection) -> None:
+        with self._registry_lock:
+            retired = self._retired.get(name)
+            if retired is None or connection not in retired or connection in self._closing_retired:
+                return
+            self._closing_retired.add(connection)
+        completed = False
+        try:
+            await self._end(connection)
+            completed = True
+        finally:
+            with self._registry_lock:
+                self._closing_retired.discard(connection)
+                if completed:
+                    retired = self._retired.get(name)
+                    if retired is not None:
+                        retired.discard(connection)
+                        if not retired:
+                            self._retired.pop(name, None)
+
     async def drop(self, name: str, *, client: AcpClient | None = None) -> None:
         """Close an agent's connections, or only the slot still holding the given client."""
         async with self._lock_for(name):
@@ -983,6 +1061,12 @@ class AcpConnectionPool:
                 held = self._connections.get(name, {})
                 slots = [slot for slot, connection in held.items() if client is None or connection.client is client]
                 connections = [held.pop(slot) for slot in slots]
+                retired = self._retired.get(name, set())
+                closing = [connection for connection in retired if client is None or connection.client is client]
+                connections.extend(closing)
+                retired.difference_update(closing)
+                if not retired:
+                    self._retired.pop(name, None)
                 if not held:
                     self._connections.pop(name, None)
         if not connections:
@@ -1108,7 +1192,7 @@ class AcpConnectionPool:
         client = connection.client
         if not connection.alive or getattr(client, "busy", True):
             return False
-        if connection.holds_a_session():
+        if connection.holds_a_session() or getattr(connection, "dispatches", 0):
             return False
         if connection.idle_for(now) < budget:
             return False
@@ -1176,7 +1260,11 @@ class AcpConnectionPool:
                             # slot while the resident-work answer was awaited.
                             continue
                         # Not the idle clock: the probe's own reply refreshes it.
-                        if connection.alive and (getattr(connection.client, "busy", True) or connection.holds_a_session()):
+                        if connection.alive and (
+                            getattr(connection.client, "busy", True)
+                            or connection.holds_a_session()
+                            or getattr(connection, "dispatches", 0)
+                        ):
                             continue
                         current.pop(slot, None)
                     closing_here.append(connection)
@@ -1298,7 +1386,11 @@ class AcpConnectionPool:
                     current = self._connections.get(name)
                     if current is None or current.get(slot) is not connection or connection.leased_at != leased_at:
                         continue
-                    if connection.alive and (getattr(connection.client, "busy", True) or connection.holds_a_session()):
+                    if connection.alive and (
+                        getattr(connection.client, "busy", True)
+                        or connection.holds_a_session()
+                        or getattr(connection, "dispatches", 0)
+                    ):
                         continue
                     now = time.monotonic()
                     if connection.alive and sum(
@@ -1385,7 +1477,7 @@ class AcpConnectionPool:
         with self._registry_lock:
             tasks, self._idle_tasks = self._idle_tasks, {}
             wakes, self._idle_wakes = self._idle_wakes, {}
-            names = list(self._connections)
+            names = self._connections.keys() | self._retired.keys()
         running = asyncio.get_running_loop()
         for loop, wake in wakes.items():
             if loop is running:

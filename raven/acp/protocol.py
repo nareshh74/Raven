@@ -30,7 +30,9 @@ from __future__ import annotations
 from typing import Any
 
 from raven.acp_client.protocol import (
+    DEFAULT_PROMPT_BUDGET_S,
     MENU_UNREAD_META,
+    PROMPT_BUDGET_KEY,
     SESSION_MCP_CAPABILITY,
     SHUTDOWN_GRACE_META,
     AcpProtocolError,
@@ -194,12 +196,14 @@ def negotiated_version(requested: Any) -> int:
 __all__ = [
     "AUTH_REQUIRED",
     "CANCEL_REQUEST_METHOD",
+    "DEFAULT_PROMPT_BUDGET_S",
     "INTERNAL_ERROR",
     "INVALID_PARAMS",
     "INVALID_REQUEST",
     "MENU_UNREAD_META",
     "METHOD_NOT_FOUND",
     "PARSE_ERROR",
+    "PROMPT_BUDGET_KEY",
     "PROTOCOL_VERSION",
     "REQUEST_CANCELLED",
     "RESOURCE_NOT_FOUND",

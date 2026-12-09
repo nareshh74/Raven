@@ -3478,3 +3478,49 @@ async def test_a_wait_limit_marks_only_the_commands_it_stopped(rig, monkeypatch)
     lines = {line.split(":", 1)[0]: line for line in rig.stack.params_for("turn.send")["content"].splitlines()}
     assert "stopped at the wait limit" in lines["- bg-2"]
     assert "stopped" not in lines["- bg-1"], "the command that finished on its own was not stopped"
+
+
+class TestPromptBudget:
+    async def test_the_soft_deadline_asks_the_turn_to_report_before_the_hard_ceiling(self, rig):
+        await rig.handshake()
+        session_id = await rig.new_session()
+        task = asyncio.create_task(
+            rig.call(
+                "session/prompt",
+                {
+                    "sessionId": session_id,
+                    "prompt": [{"type": "text", "text": "a"}],
+                    "_meta": {protocol.PROMPT_BUDGET_KEY: 0.2},
+                },
+            )
+        )
+        for _ in range(4):
+            await asyncio.sleep(0)
+        bound = rig.methods._report_prompts[session_id][1]
+        assert not bound.requested.is_set()
+
+        await asyncio.sleep(0.4)
+        assert bound.requested.is_set()
+
+        await rig.notify("session/cancel", {"sessionId": session_id})
+        await task
+
+    async def test_an_explicit_zero_budget_binds_no_report(self, rig):
+        await rig.handshake()
+        session_id = await rig.new_session()
+        task = asyncio.create_task(
+            rig.call(
+                "session/prompt",
+                {
+                    "sessionId": session_id,
+                    "prompt": [{"type": "text", "text": "a"}],
+                    "_meta": {protocol.PROMPT_BUDGET_KEY: 0},
+                },
+            )
+        )
+        for _ in range(4):
+            await asyncio.sleep(0)
+        assert session_id not in rig.methods._report_prompts
+
+        await rig.notify("session/cancel", {"sessionId": session_id})
+        await task

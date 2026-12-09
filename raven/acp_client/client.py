@@ -44,6 +44,7 @@ from raven.acp_client.protocol import (
     AcpProtocolError,
     AcpRemoteError,
     AcpTimeoutError,
+    AcpTransportError,
 )
 from raven.utils import mirrors
 from raven.utils.commands import command_argv
@@ -62,6 +63,7 @@ _STDERR_LINE_CAP = 500
 # down with it, and on stderr the same raise stopped the drain and deadlocked the
 # child. Matched to that cap so the transport can carry what the protocol allows.
 _READER_LIMIT = 8 * 1024 * 1024
+_STDIN_DRAIN_TIMEOUT_S = protocol.STDIN_DRAIN_TIMEOUT_S
 
 _TEARDOWN_DRAIN_S = 1.0
 """How long ``close`` waits out the tasks it just cancelled.
@@ -108,7 +110,7 @@ _GRACE_POLL_S = 0.02
 
 _PROMPT_IDLE_TIMEOUT_S = 180.0
 _PROMPT_TOOL_GRACE_S = 540.0
-_PROMPT_HARD_MAX_S = 1800.0
+_PROMPT_HARD_MAX_S = protocol.DEFAULT_PROMPT_BUDGET_S
 
 
 def _kill_group(pgid: int) -> None:
@@ -301,16 +303,14 @@ class _ProcessEndpoint:
         return f"pid {self.proc.pid}"
 
     async def write(self, data: bytes) -> None:
-        stdin = self.proc.stdin
-        if stdin is None or stdin.is_closing():
-            raise BrokenPipeError("stdin is closed")
-        stdin.write(data)
-        await stdin.drain()
+        await protocol.write_stdin(
+            self.proc.stdin, data, timeout=_STDIN_DRAIN_TIMEOUT_S, describe=self.describe()
+        )
 
     async def readline(self) -> bytes:
         if self.proc.stdout is None:  # pragma: no cover - PIPE is always requested
             return b""
-        return await self.proc.stdout.readline()
+        return await protocol.read_stdout_line(self.proc.stdout)
 
     async def readerr(self) -> bytes:
         if self.proc.stderr is None:  # pragma: no cover - PIPE is always requested
@@ -377,7 +377,7 @@ class _ProcessEndpoint:
         leftovers.forget(self._pgid)
 
 
-_CANCEL_SETTLE_S = 5.0
+_CANCEL_SETTLE_S = 15.0
 """How long a cancelled turn is given to settle with ``stopReason: cancelled``.
 
 A ceiling, not an expectation. The agent's obligation on ``session/cancel`` is
@@ -977,6 +977,10 @@ class AcpClient:
             if cancel_session is not None:
                 await self._cancel_turn(cancel_session, future)
             raise
+        except AcpTransportError:
+            if cancel_session is not None:
+                self._unsettled_cancels.add(cancel_session)
+            raise
         finally:
             self._pending.pop(request_id, None)
             self._request_sessions.pop(request_id, None)
@@ -1106,6 +1110,9 @@ class AcpClient:
             return
         try:
             await self.notify("session/cancel", {"sessionId": session_id})
+        except AcpTransportError:
+            self._unsettled_cancels.add(session_id)
+            return
         except Exception:  # noqa: BLE001 - a connection already gone has nothing to settle
             return
         if is_draining():
@@ -1163,7 +1170,11 @@ class AcpClient:
     async def _read_stdout(self) -> None:
         try:
             while True:
-                raw = await self._endpoint.readline()
+                try:
+                    raw = await self._endpoint.readline()
+                except ValueError as exc:
+                    logger.warning("acp agent {!r}: dropped an oversized stdout line: {}", self.name, exc)
+                    continue
                 if not raw:
                     break
                 line = raw.decode("utf-8", "replace").strip()
@@ -1371,9 +1382,11 @@ class AcpClient:
             return
         open_tools = self._session_open_tools.setdefault(session_id, set())
         status = update.get("status")
-        if status in ("completed", "failed"):
+        if isinstance(status, str):
+            status = status.strip().lower()
+        if status in ("completed", "failed", "cancelled", "canceled", "error"):
             open_tools.discard(call_id)
-        else:
+        elif status in ("pending", "in_progress", "running") or (kind == "tool_call" and status in (None, "")):
             open_tools.add(call_id)
 
     async def _await_prompt(self, future: asyncio.Future[Any], session_id: str, timeout: float | None) -> Any:
