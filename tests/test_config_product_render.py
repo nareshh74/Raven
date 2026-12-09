@@ -23,6 +23,67 @@ from raven.config import product_render as render
 from raven.utils import atomic_io
 
 
+@pytest.mark.parametrize("own_forge", [None, {}, {"staticIndexMaxRows": 12}])
+def test_write_rendered_inherits_host_full_body_budget(tmp_path, monkeypatch, own_forge):
+    host = {"skillForge": {"bootstrapFullBodyMaxTokens": 60000, "blocklist": ["host-only"]}}
+    original = copy.deepcopy(host)
+    monkeypatch.setattr(render, "host_config", lambda: host)
+    config = {} if own_forge is None else {"skillForge": copy.deepcopy(own_forge)}
+
+    data = json.loads(render.write_rendered(config, tmp_path).read_text())
+
+    expected = {"bootstrapFullBodyMaxTokens": 60000}
+    if own_forge:
+        expected["staticIndexMaxRows"] = 12
+    assert data["skillForge"] == expected
+    assert host == original
+
+
+@pytest.mark.parametrize("budget", [0, 8192, 32000])
+def test_write_rendered_preserves_product_full_body_budget(tmp_path, monkeypatch, budget):
+    monkeypatch.setattr(render, "host_config", lambda: {
+        "skillForge": {"bootstrapFullBodyMaxTokens": 60000},
+    })
+    config = {"skillForge": {"bootstrapFullBodyMaxTokens": budget}}
+
+    data = json.loads(render.write_rendered(config, tmp_path).read_text())
+
+    assert data["skillForge"]["bootstrapFullBodyMaxTokens"] == budget
+
+
+def test_write_rendered_leaves_unconfigured_full_body_budget_unset(tmp_path, monkeypatch):
+    monkeypatch.setattr(render, "host_config", lambda: {"skillForge": {}})
+
+    data = json.loads(render.write_rendered({}, tmp_path).read_text())
+
+    assert "skillForge" not in data
+
+
+@pytest.mark.parametrize("host_forge", [None, [], "invalid", 42])
+def test_write_rendered_ignores_non_object_host_skill_forge(tmp_path, monkeypatch, host_forge):
+    host = {"skillForge": host_forge}
+    monkeypatch.setattr(render, "host_config", lambda: host)
+    config = {"skillForge": {"bootstrapFullBodyMaxTokens": 8192}}
+
+    data = json.loads(render.write_rendered(config, tmp_path).read_text())
+
+    assert data["skillForge"] == {"bootstrapFullBodyMaxTokens": 8192}
+    assert host == {"skillForge": host_forge}
+
+
+@pytest.mark.parametrize("own_forge", [None, [], "invalid", 42])
+def test_write_rendered_inherits_budget_with_non_object_product_skill_forge(
+    tmp_path, monkeypatch, own_forge
+):
+    monkeypatch.setattr(render, "host_config", lambda: {
+        "skillForge": {"bootstrapFullBodyMaxTokens": 60000},
+    })
+
+    data = json.loads(render.write_rendered({"skillForge": own_forge}, tmp_path).read_text())
+
+    assert data["skillForge"] == {"bootstrapFullBodyMaxTokens": 60000}
+
+
 @pytest.mark.parametrize("host_key", ["mcpServers", "mcp_servers"])
 @pytest.mark.parametrize("own_key", ["mcpServers", "mcp_servers"])
 def test_write_rendered_inherits_host_mcp_without_overriding_product(tmp_path, monkeypatch, host_key, own_key):

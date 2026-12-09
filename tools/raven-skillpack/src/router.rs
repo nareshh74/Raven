@@ -259,11 +259,6 @@ const DETERMINISTIC_RULES: &[RuleMatcher] = &[
         reason: "rule:diagram-design",
     },
     RuleMatcher {
-        skill_id: "archify",
-        pattern: r"(?i)\b(?:archify)\b",
-        reason: "rule:archify",
-    },
-    RuleMatcher {
         skill_id: "visual-explainer",
         pattern: r"(?i)\b(?:visual-?explainer|/diff-review|/project-recap|/generate-visual-plan|/state-machine)\b",
         reason: "rule:visual-explainer",
@@ -483,6 +478,12 @@ pub fn route_turn_scoped(
     let t0 = Instant::now();
     let release = load_release_manifest(release_dir)?;
     let mut ledger = Ledger::open(db_path)?;
+    let is_removed_skill = |id: &str| {
+        matches!(
+            id.rsplit('/').next(),
+            Some("archify" | "archify-review" | "archify-tuning")
+        )
+    };
 
     let effective_pack_digest = if req.pack_digest.is_empty() {
         release.pack_digest.clone()
@@ -509,19 +510,26 @@ pub fn route_turn_scoped(
             effective_epoch,
         )? {
             if let Ok(mut parsed) = serde_json::from_str::<RouteResponse>(&cached) {
-                parsed.latency_ms = t0.elapsed().as_secs_f64() * 1000.0;
-                ledger.telemetry(
-                    &req.runtime,
-                    &req.session_id,
-                    &effective_turn_id,
-                    "route",
-                    "",
-                    "cache_hit",
-                    None,
-                    parsed.latency_ms,
-                    "ok",
-                )?;
-                return Ok(parsed);
+                if !parsed
+                    .selected_skills
+                    .iter()
+                    .any(|s| is_removed_skill(&s.id))
+                    && !parsed.deferred_skills.iter().any(|id| is_removed_skill(id))
+                {
+                    parsed.latency_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                    ledger.telemetry(
+                        &req.runtime,
+                        &req.session_id,
+                        &effective_turn_id,
+                        "route",
+                        "",
+                        "cache_hit",
+                        None,
+                        parsed.latency_ms,
+                        "ok",
+                    )?;
+                    return Ok(parsed);
+                }
             }
         }
     }
@@ -537,7 +545,8 @@ pub fn route_turn_scoped(
         .skills
         .iter()
         .filter(|s| {
-            s.tier == 1
+            !is_removed_skill(&s.id)
+                && s.tier == 1
                 && (s.category == PackCategory::Universal
                     || (profile_coding && s.category == PackCategory::Coding))
         })
@@ -552,6 +561,9 @@ pub fn route_turn_scoped(
         &req.extra_catalog_dirs,
     );
     for mut extra in crate::catalog::search(db_path, &roots, &req.prompt)? {
+        if is_removed_skill(&extra.id) {
+            continue;
+        }
         if catalog
             .iter()
             .any(|s| s.id == extra.id && s.sha256 == extra.sha256)

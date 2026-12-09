@@ -1127,9 +1127,9 @@ def write_rendered(config: dict, root: Path, *, own_plugins: Iterable[str] = (),
     The pid in the name is what :func:`sweep_stale_renders` reads back.
 
     The host's permission set and sandbox (:func:`inherit_host_permissions`), plugin opt-outs
-    (:func:`inherit_plugin_opt_outs`) and memory address
-    (:func:`inherit_memory_backend`) are merged in here rather than by each
-    launcher: every product render ends in this call, so a launcher cannot
+    (:func:`inherit_plugin_opt_outs`), memory address
+    (:func:`inherit_memory_backend`) and unset full-body skill budget are merged in
+    here rather than by each launcher: every product render ends in this call, so a launcher cannot
     write a config that forgot them. ``own_plugins`` is the product's engine,
     which the opt-outs leave alone; a launcher that names none inherits them
     all. ``keep_own_mode`` is for a launcher that applies the owner's mode in a
@@ -1140,6 +1140,14 @@ def write_rendered(config: dict, root: Path, *, own_plugins: Iterable[str] = (),
     inherit_host_permissions(config, host, keep_own_mode=keep_own_mode)
     inherit_plugin_opt_outs(config, host, own=own_plugins)
     inherit_memory_backend(config, host)
+    host_forge = host.get("skillForge")
+    host_budget = (
+        host_forge.get("bootstrapFullBodyMaxTokens") if isinstance(host_forge, dict) else None
+    )
+    if host_budget is not None:
+        if not isinstance(config.get("skillForge"), dict):
+            config["skillForge"] = {}
+        config["skillForge"].setdefault("bootstrapFullBodyMaxTokens", host_budget)
     host_tools = host.get("tools", {})
     host_servers = host_tools.get("mcpServers", host_tools.get("mcp_servers", {}))
     if host_servers:
