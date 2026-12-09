@@ -27,6 +27,7 @@ import asyncio
 import base64
 import binascii
 import contextlib
+import math
 import mimetypes
 import os
 import time
@@ -216,7 +217,7 @@ class AcpMethods:
         # One connection manager per session that brought servers, so the
         # connections a session opened are the connections it closes.
         self._session_mcp: dict[str, Any] = {}
-        self._report_prompts: dict[str, tuple[str, TurnReport]] = {}
+        self._report_prompts: dict[str, tuple[str | None, TurnReport]] = {}
 
     # -- frame handling ---------------------------------------------------
 
@@ -784,14 +785,31 @@ class AcpMethods:
         if session.session_id in self._report_prompts:
             raise AcpMethodError(protocol.INVALID_REQUEST, str(TurnAlreadyRunningError(session.session_id)))
         meta = params.get("_meta")
-        prompt_token = meta.get(protocol.REPORT_NOW_PROMPT_KEY) if isinstance(meta, dict) else None
+        meta = meta if isinstance(meta, dict) else {}
+        prompt_token = meta.get(protocol.REPORT_NOW_PROMPT_KEY)
         if not isinstance(prompt_token, str) or not 1 <= len(prompt_token) <= 128:
+            prompt_token = None
+        budget = meta.get(protocol.PROMPT_BUDGET_KEY, protocol.DEFAULT_PROMPT_BUDGET_S)
+        try:
+            budget = float(budget) if type(budget) in (int, float) else protocol.DEFAULT_PROMPT_BUDGET_S
+        except OverflowError:
+            budget = protocol.DEFAULT_PROMPT_BUDGET_S
+        if not math.isfinite(budget) or budget < 0:
+            budget = protocol.DEFAULT_PROMPT_BUDGET_S
+        if not budget and prompt_token is None:
             return await self._run_prompt(session, params)
         report = TurnReport(uuid4().hex)
         self._report_prompts[session.session_id] = (prompt_token, report)
+        timer = (
+            asyncio.get_running_loop().call_later(max(budget - 120.0, budget * 0.85), report.requested.set)
+            if budget
+            else None
+        )
         try:
             return await self._run_prompt(session, params, report)
         finally:
+            if timer is not None:
+                timer.cancel()
             self._report_prompts.pop(session.session_id, None)
 
     async def _run_prompt(
@@ -1175,6 +1193,7 @@ class AcpMethods:
             turn = session.turn
             if (
                 prompt is None
+                or prompt[0] is None
                 or prompt[0] != params.get("promptId")
                 or turn is None
                 or turn.future.done()

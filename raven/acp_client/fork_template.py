@@ -71,6 +71,7 @@ _REQUEST_TIMEOUT_S = 30.0
 _GRACE_POLL_S = 0.02
 _TEARDOWN_GRACE_S = 1.0
 _READER_LIMIT = 8 * 1024 * 1024
+_STDIN_DRAIN_TIMEOUT_S = 10.0
 
 
 def raven_agent_argv(argv: Sequence[str]) -> bool:
@@ -157,13 +158,14 @@ class ForkedEndpoint:
         return f"pid {self.pid} (forked)"
 
     async def write(self, data: bytes) -> None:
-        if self._stdin.is_closing():
-            raise BrokenPipeError("stdin is closed")
-        self._stdin.write(data)
-        await self._stdin.drain()
+        from raven.acp_client.protocol import write_stdin
+
+        await write_stdin(self._stdin, data, timeout=_STDIN_DRAIN_TIMEOUT_S, describe=self.describe())
 
     async def readline(self) -> bytes:
-        return await self._stdout.readline()
+        from raven.acp_client.protocol import read_stdout_line
+
+        return await read_stdout_line(self._stdout)
 
     async def readerr(self) -> bytes:
         return await self._stderr.readline()

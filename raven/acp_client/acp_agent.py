@@ -34,7 +34,7 @@ import threading
 import time
 import weakref
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping, Sequence
-from contextlib import asynccontextmanager, contextmanager
+from contextlib import AsyncExitStack, asynccontextmanager, contextmanager
 from dataclasses import dataclass
 from datetime import datetime
 from functools import lru_cache
@@ -60,7 +60,7 @@ from raven.acp_client.capabilities import (
 from raven.acp_client.elicitor import Elicitor
 from raven.acp_client.leftovers import process_identity
 from raven.acp_client.permissions import PERMISSION_METHOD
-from raven.acp_client.pool import get_pool, set_session_state_forget
+from raven.acp_client.pool import _ConnectionRetiredError, get_pool, set_session_state_forget
 from raven.acp_client.protocol import (
     REPORT_NOW_PROMPT_KEY,
     REPORTED_EARLY_KEY,
@@ -71,6 +71,7 @@ from raven.acp_client.protocol import (
     AcpError,
     AcpRemoteError,
     AcpTimeoutError,
+    AcpTransportError,
 )
 from raven.acp_client.turn_events import ANSWER_UPDATES, THOUGHT_UPDATES, USER_UPDATES, TurnEvents
 from raven.agent.subagent import activity, github_copilot
@@ -2541,7 +2542,7 @@ class AcpAgentBackend:
         started = time.monotonic()
         grant = mcp_grant if mcp_grant is not None else await self.resolve_mcp_grant_async(mcps)
         lent: tuple[str, ...] | None = None
-        async with self._mcp_endpoints(task_id, grant, launched) as endpoints:
+        async with self._mcp_endpoints(task_id, grant, launched) as endpoints, AsyncExitStack() as dispatch:
             with (
                 external_agent_span(agent=self.name, transport="acp", task_id=task_id, instance=handle) as span,
                 self._annotate_mcp_failure(grant),
@@ -2585,18 +2586,13 @@ class AcpAgentBackend:
                 # parent's model is not one of its choices.
                 if not session_model and model and parent_provider and self._follows_parent:
                     session_model = model if model.startswith(f"{parent_provider}/") else f"{parent_provider}/{model}"
-                connection = await self.pool.acquire(
-                    name=self.name,
-                    command=self.command,
-                    cwd=launch_cwd,
+                connection = await self._acquire_dispatched(
+                    dispatch,
+                    launch_cwd=launch_cwd,
                     cwd_pinned=cwd_pinned,
-                    env=dict(self.env),
-                    binding=binding or None,
-                    ready_timeout_s=budget,
-                    # On a machine the node starts the process (`launcher`);
-                    # the command, root and env still key the connection.
-                    machine=self.machine,
-                    launcher=launched.launcher if launched is not None else None,
+                    binding=binding,
+                    budget=budget,
+                    launched=launched,
                 )
                 client = connection.client
                 if launched is None:
@@ -2716,38 +2712,22 @@ class AcpAgentBackend:
                     # agent was asked what it never received.
                     prompt_out: list[int] = []
                     control = collector._run.control if collector._run is not None else None
-                    prompt_meta = _prompt_meta(skey)
-                    if control is not None and report_now_offered(connection.initialize):
-                        from uuid import uuid4
-
-                        prompt_token = uuid4().hex
-                        prompt_meta[REPORT_NOW_PROMPT_KEY] = prompt_token
-
-                        async def request_report() -> str:
-                            if not prompt_out:
-                                return "not_running"
-                            answer = await client.request(
-                                STEER_METHOD,
-                                {
-                                    "sessionId": session_id,
-                                    "intent": "report_now",
-                                    "promptId": prompt_token,
-                                    "text": REPORT_INSTRUCTION,
-                                },
-                                timeout=15,
-                            )
-                            status = answer.get("status") if isinstance(answer, dict) else None
-                            return status if status in ("report_requested", "not_running") else "request_failed"
-
-                        control.report_now = request_report
+                    deadline_s = _prompt_deadline(self.timeout)
+                    prompt_meta = self._prepare_prompt_meta(
+                        skey=skey,
+                        client=client,
+                        connection=connection,
+                        session_id=session_id,
+                        control=control,
+                        prompt_out=prompt_out,
+                        deadline_s=deadline_s,
+                    )
 
                     def heard_sent(request_id: int) -> None:
                         prompt_out.append(request_id)
                         activity.note_delivered(True)
                         if tracker is not None:
                             tracker.prompt_sent(request_id)
-
-                    deadline_s = _prompt_deadline(self.timeout)
                     prompt_sent_at = time.monotonic()
                     settle_notice: str | None = None
                     try:
@@ -2824,8 +2804,10 @@ class AcpAgentBackend:
                         # Evaluated in this order so take_unsettled_cancel -- a
                         # consuming read -- always clears the flag; skipping it for a
                         # stateless agent would leak it.
-                        if client.take_unsettled_cancel(session_id) and self.is_stateful:
-                            await self._registry.unbind(skey, self.name, handle)
+                        if client.take_unsettled_cancel(session_id):
+                            await self.pool.retire(self.name, client)
+                            if self.is_stateful:
+                                await self._registry.unbind(skey, self.name, handle)
                             _forget_session(client, session_id)
                         elif not self.is_stateful:
                             _forget_session(client, session_id)
@@ -2850,8 +2832,10 @@ class AcpAgentBackend:
                             await self._write_steps(span, collector, started)
                         raise
                     except Exception:
-                        if client.take_unsettled_cancel(session_id) and self.is_stateful:
-                            await self._registry.unbind(skey, self.name, handle)
+                        if client.take_unsettled_cancel(session_id):
+                            await self.pool.retire(self.name, client)
+                            if self.is_stateful:
+                                await self._registry.unbind(skey, self.name, handle)
                             _forget_session(client, session_id)
                         elif not resumed:
                             # Nothing bound this session: a stateless agent never
@@ -3044,6 +3028,78 @@ class AcpAgentBackend:
                         await on_delta(notice)
                     reply += notice
                 return reply
+
+    async def _acquire_dispatched(
+        self,
+        dispatch: AsyncExitStack,
+        *,
+        launch_cwd: str,
+        cwd_pinned: bool,
+        binding: dict[str, str],
+        budget: float,
+        launched: Any,
+    ) -> Any:
+        for _ in range(2):
+            connection = await self.pool.acquire(
+                name=self.name,
+                command=self.command,
+                cwd=launch_cwd,
+                cwd_pinned=cwd_pinned,
+                env=dict(self.env),
+                binding=binding or None,
+                ready_timeout_s=budget,
+                # On a machine the node starts the process (`launcher`);
+                # the command, root and env still key the connection.
+                machine=self.machine,
+                launcher=launched.launcher if launched is not None else None,
+            )
+            try:
+                await dispatch.enter_async_context(self.pool.dispatch(self.name, connection))
+            except _ConnectionRetiredError:
+                continue
+            return connection
+        raise AcpConnectionError(f"acp agent {self.name!r}: connection was retired before dispatch")
+
+    def _prepare_prompt_meta(
+        self,
+        *,
+        skey: str,
+        client: Any,
+        connection: Any,
+        session_id: str,
+        control: Any,
+        prompt_out: list[int],
+        deadline_s: float | None,
+    ) -> dict[str, Any]:
+        prompt_meta = _prompt_meta(skey)
+        if control is not None and report_now_offered(connection.initialize):
+            from uuid import uuid4
+
+            prompt_token = uuid4().hex
+            prompt_meta[REPORT_NOW_PROMPT_KEY] = prompt_token
+
+            async def request_report() -> str:
+                if not prompt_out:
+                    return "not_running"
+                answer = await client.request(
+                    STEER_METHOD,
+                    {
+                        "sessionId": session_id,
+                        "intent": "report_now",
+                        "promptId": prompt_token,
+                        "text": REPORT_INSTRUCTION,
+                    },
+                    timeout=15,
+                )
+                status = answer.get("status") if isinstance(answer, dict) else None
+                return status if status in ("report_requested", "not_running") else "request_failed"
+
+            control.report_now = request_report
+        if agent_info(connection.initialize).get("name") == "raven":
+            prompt_meta[protocol.PROMPT_BUDGET_KEY] = (
+                protocol.DEFAULT_PROMPT_BUDGET_S if deadline_s is None else deadline_s
+            )
+        return prompt_meta
 
     async def _settle(
         self,
@@ -3394,6 +3450,9 @@ class AcpAgentBackend:
             # against an agent working correctly the whole time.
             try:
                 return await client.request(method, params, timeout=budget)
+            except AcpTransportError:
+                await self.pool.retire(self.name, client)
+                raise
             except AcpTimeoutError:
                 if getattr(client, "prompting", False) or (in_flight is not None and in_flight()):
                     raise AcpBusyError(
@@ -3595,6 +3654,8 @@ class AcpAgentBackend:
                 exc.message,
             )
             return
+        except (AcpTimeoutError, AcpTransportError):
+            raise
         except AcpError as exc:
             self._say_model_refused(
                 target,
@@ -3703,6 +3764,8 @@ class AcpAgentBackend:
                 exc.message,
             )
             return
+        except (AcpTimeoutError, AcpTransportError):
+            raise
         except AcpError as exc:
             self._say_effort_refused(
                 target,
@@ -3766,6 +3829,8 @@ class AcpAgentBackend:
                 # refused effort leaves the session where the tier would have.
                 await self._set_mode(client, session_id, fallback_mode, budget=budget)
             return
+        except (AcpTimeoutError, AcpTransportError):
+            raise
         except AcpError as exc:
             self._say_effort_refused(
                 target,
@@ -3803,10 +3868,15 @@ class AcpAgentBackend:
         the session twice a turn. :meth:`_set_mode_effort` falls back to the tier
         when the agent refuses the effort.
         """
-        if not (session_effort and self._effort_rides_modes(client, session_id)):
-            await self._set_mode(client, session_id, mode, budget=budget)
-        await self._set_model(client, session_id, session_model, budget=budget)
-        await self._set_effort(client, session_id, session_effort, fallback_mode=mode, budget=budget)
+        budget = min(budget, 15.0)
+        try:
+            if not (session_effort and self._effort_rides_modes(client, session_id)):
+                await self._set_mode(client, session_id, mode, budget=budget)
+            await self._set_model(client, session_id, session_model, budget=budget)
+            await self._set_effort(client, session_id, session_effort, fallback_mode=mode, budget=budget)
+        except (AcpTimeoutError, AcpTransportError):
+            await self.pool.retire(self.name, client)
+            raise
 
     def _say_effort_refused(self, value: str, message: str, *args: Any) -> None:
         first = value not in self._effort_refused
@@ -3829,7 +3899,7 @@ class AcpAgentBackend:
         the caller asked for a budget and would be billed a different one with
         nothing anywhere saying so.
 
-        Never fatal. An agent with no modes answers method-not-found and one that
+        An agent with no modes answers method-not-found and one that
         does not know this id answers invalid-params; in both cases the task can
         still run on the agent's default, and failing it would be a worse outcome
         than running it slightly cheaper or dearer than asked.
@@ -3846,6 +3916,8 @@ class AcpAgentBackend:
                 mode,
                 exc.message,
             )
+        except (AcpTimeoutError, AcpTransportError):
+            raise
         except AcpError as exc:
             logger.warning(
                 "acp agent {!r}: setting mode {!r} failed ({}); running on its default",

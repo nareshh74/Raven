@@ -1859,7 +1859,11 @@ class SubagentManager:
         try:
             # Each subagent runs its own sandbox VM; gate the count so heavy
             # fan-out can't exhaust host resources.
+            gate_started = time.monotonic()
             async with self._gate:
+                gate_wait = time.monotonic() - gate_started
+                if gate_wait > 1.0:
+                    logger.info("Subagent {} [{}] waited {:.2f}s for concurrency gate", origin.get("agent") or GENERIC_AGENT, task_id, gate_wait)
                 executor = self.sandbox_executor_for(effective_workspace)
                 async with executor:
                     dispatched = True

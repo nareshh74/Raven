@@ -74,7 +74,8 @@ async def pick_up(run: RemoteRun, backend: AcpAgentBackend, *, pool: Any = None)
         if exc.reason in ("unknown_task", None) and "no longer runs" in str(exc):
             return PickedUp("error", str(exc))
         raise UnreachableError(str(exc)) from None
-    connection, held = await get_pool().adopt(
+    pool = get_pool()
+    connection, held = await pool.adopt(
         name=run.agent,
         endpoint=endpoint,
         initialize=run.initialize,
@@ -89,7 +90,7 @@ async def pick_up(run: RemoteRun, backend: AcpAgentBackend, *, pool: Any = None)
     client = connection.client
     collector = _TurnCollector(dialect=dialect_for(run.initialize), limit=backend.max_output_chars, track_files=False)
     try:
-        async with connection.session_lock(run.session_id):
+        async with pool.dispatch(run.agent, connection), connection.session_lock(run.session_id):
             connection.router.reserve(run.session_id)
             await connection.router.take_over(run.session_id, collector)
             try:

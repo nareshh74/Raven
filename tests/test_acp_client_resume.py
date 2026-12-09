@@ -296,7 +296,7 @@ async def test_prompt_deadlines_and_default_leases(pipe, monkeypatch, wait_metho
     assert not client._session_answering
 
 
-@pytest.mark.parametrize("status", ["completed", "failed"])
+@pytest.mark.parametrize("status", ["completed", "failed", "cancelled"])
 async def test_tool_updates_drop_back_to_the_idle_lease(pipe, monkeypatch, status):
     from raven.acp_client import client as client_mod
 
@@ -327,7 +327,7 @@ async def test_tool_updates_drop_back_to_the_idle_lease(pipe, monkeypatch, statu
     assert clock[0] == 5, "terminal tool status must restore the short idle budget"
 
 
-@pytest.mark.parametrize("status", ["completed", "failed"])
+@pytest.mark.parametrize("status", ["completed", "failed", "cancelled"])
 async def test_terminal_tool_update_wakes_a_pending_long_tool_wait(pipe, monkeypatch, status):
     from raven.acp_client import client as client_mod
 
