@@ -1921,6 +1921,11 @@ class WiringMixin:
         with hold_for_this_turn():
             return await asyncio.to_thread(self._resolve_specialist_decision_binding)
 
+    def _coding_pool_groups(self, names: list[str]) -> dict[str, str]:
+        from raven.config.live import coding_pool_groups
+
+        return coding_pool_groups(self._live_config, names)
+
     def _specialist_decision_binding(self) -> ModelBinding | None:
         from raven.config.live import held
 
@@ -1941,6 +1946,7 @@ class WiringMixin:
                     self.dag_control_advert("cancel_subagent") if self.subagent_control_reachable() else None
                 ),
                 decision_binding=self._specialist_decision_binding,
+                pool_groups=self._coding_pool_groups,
             )
         )
         # Outbound A2A: hands work to an external agent rather than one this
@@ -1997,6 +2003,7 @@ class WiringMixin:
                 spawn_offered=lambda: self.tools.offers_by_name("spawn"),
                 verdict_config=self.subagent_dag_config,
                 decision_binding=self._specialist_decision_binding,
+                pool_groups=self._coding_pool_groups,
             )
         )
         # The host's own record of the conversation's matters. Host-only for the

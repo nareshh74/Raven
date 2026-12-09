@@ -376,6 +376,7 @@ class SubagentManager:
         self._live_config: "LiveConfig | None" = live_config
         self._running_tasks: dict[str, asyncio.Task[None]] = {}
         self._running_dags: set[str] = set()
+        self._pool_errors: dict[str, BaseException] = {}
         self._session_tasks: dict[str, set[str]] = {}  # session_key -> {task_id, ...}
         # Why a run is being cancelled, by task id: written by the cancel
         # methods just before they cancel and read by the run on its way out.
@@ -1022,6 +1023,23 @@ class SubagentManager:
         """
         return self._gate
 
+    def _bind_pool_lease(self, task_id: str, task: asyncio.Task, lease: Any) -> None:
+        """Account the run against its pool; release exactly once when the task ends."""
+        from raven.agent.subagent.pool_balancer import classify_outcome, get_coding_pool_balancer
+
+        balancer = get_coding_pool_balancer()
+        balancer.activate(lease)
+        started = time.monotonic()
+
+        def _done(done: asyncio.Task) -> None:
+            error = self._pool_errors.pop(task_id, None)
+            if done.cancelled():
+                balancer.release(lease)
+                return
+            balancer.release(lease, classify_outcome(error or done.exception(), duration_s=time.monotonic() - started))
+
+        task.add_done_callback(_done)
+
     async def spawn(
         self,
         task: str,
@@ -1037,6 +1055,7 @@ class SubagentManager:
         authored_task: str | None = None,
         tool_call_id: str | None = None,
         origin_surface: str | None = None,
+        pool_lease: Any = None,
     ) -> str:
         """Spawn a subagent to execute a task in the background.
 
@@ -1076,131 +1095,141 @@ class SubagentManager:
         context verbatim with no truncation -- showing the rendered text there
         would re-inject the whole file.
         """
-        agent = canonical_agent_name(agent or GENERIC_AGENT)
-        # Shutdown before pause: a host that is both answers with the terminal
-        # reason. The pause text tells the model to ask the user to resume, and
-        # during a shutdown nobody can.
-        if self._dispatch_closed:
-            logger.info("Spawn refused: the host is shutting down")
-            return _SHUTDOWN_REFUSAL
-        if self._paused:
-            logger.info("Spawn refused: delegation is paused")
-            return (
-                f"{SPAWN_REFUSED_PREFIX}delegation is paused. The user paused sub-agent "
-                "spawning; do the work in this turn instead, or ask them to resume."
-            )
+        bound = False
         try:
-            backend = self._resolve_backend(agent)
-        except RuntimeError as exc:
-            return f"{SPAWN_REFUSED_PREFIX}{exc}"
-        reject_mcp, mcp_note, mcp_grant = await self._preflight_mcp(backend)
-        if reject_mcp:
-            return f"{SPAWN_REFUSED_PREFIX}{mcp_note}. No sub-agent was run."
-        quota_key = session_key or "default"
-        if not self._charge_dispatch_quota(quota_key):
-            logger.warning(
-                "Spawn refused: session {!r} hit spawn rate limit ({}/hour)",
-                quota_key,
-                self._max_spawns_per_hour,
+            agent = canonical_agent_name(agent or GENERIC_AGENT)
+            # Shutdown before pause: a host that is both answers with the terminal
+            # reason. The pause text tells the model to ask the user to resume, and
+            # during a shutdown nobody can.
+            if self._dispatch_closed:
+                logger.info("Spawn refused: the host is shutting down")
+                return _SHUTDOWN_REFUSAL
+            if self._paused:
+                logger.info("Spawn refused: delegation is paused")
+                return (
+                    f"{SPAWN_REFUSED_PREFIX}delegation is paused. The user paused sub-agent "
+                    "spawning; do the work in this turn instead, or ask them to resume."
+                )
+            try:
+                backend = self._resolve_backend(agent)
+            except RuntimeError as exc:
+                return f"{SPAWN_REFUSED_PREFIX}{exc}"
+            reject_mcp, mcp_note, mcp_grant = await self._preflight_mcp(backend)
+            if reject_mcp:
+                return f"{SPAWN_REFUSED_PREFIX}{mcp_note}. No sub-agent was run."
+            quota_key = session_key or "default"
+            if not self._charge_dispatch_quota(quota_key):
+                logger.warning(
+                    "Spawn refused: session {!r} hit spawn rate limit ({}/hour)",
+                    quota_key,
+                    self._max_spawns_per_hour,
+                )
+                return (
+                    f"{SPAWN_REFUSED_PREFIX}this session hit its subagent spawn rate limit "
+                    f"({self._max_spawns_per_hour} per hour). It recovers automatically "
+                    f"as earlier spawns age out — if this is unexpected, the task may "
+                    f"be looping; reconsider the approach instead of spawning again."
+                )
+            task_id = str(uuid.uuid4())[:8]
+            display_summary = task_summary or task[:30] + ("..." if len(task) > 30 else "")
+            # Computed once and carried in `origin` so the concurrency index below
+            # and the registry rows this spawn later writes can never drift from
+            # each other, or from `CliAgentBackend`'s own handle derivation.
+            handle = instance or task_id
+            effective_workspace = workspace or self.workspace
+            origin = {
+                "channel": origin_channel,
+                "chat_id": origin_chat_id,
+                "surface": origin_surface,
+                "session_key": quota_key,
+                "agent": agent,
+                "instance": instance,
+                "instance_auto": instance_auto,
+                "handle": handle,
+                "workspace": effective_workspace,
+                # Defaulted to the task AS ASKED, before anything is appended to it
+                # below. `_announce_result` falls back to `task` when this is
+                # absent, and `task` is no longer the model's wording once the
+                # reply-language line is on it -- so the announcement quoted our
+                # own instruction back at the host on the two sentinel routes,
+                # which are the two callers that pass no `authored_task`
+                # (`sentinel/executor/spawn.py`, `sentinel/executor/action_executor.py`).
+                # Capturing it here makes the invariant hold for every caller
+                # rather than for the one that happened to state it.
+                "authored_task": authored_task or task,
+                "tool_call_id": tool_call_id,
+                # Claimed by the caller before this ran, so the record writes its
+                # artifacts under an id a later task can already reference.
+                "node_id": node_id or task_id,
+            }
+            self.remember_origin(origin)
+            instance_key = (quota_key, agent, handle)
+
+            # A row before the task even exists: a spawn queued behind a full gate
+            # (or a sandbox VM still booting) would otherwise have no registry row
+            # at all until it starts running, making it invisible and unstoppable
+            # from the UI for however long it waits.
+            await _write_spawn_status(session_key, agent, handle, "pending")
+            self._emit_status(origin, task_id, display_summary, "pending")
+
+            # The binding of the turn that asked for this spawn, snapshotted here
+            # rather than where the task starts running: it queues behind the
+            # concurrency gate and a sandbox boot first, and a switch landing in
+            # that window would hand it an endpoint chosen after it was asked for.
+            # This binding is raven's own, for a lane that runs on raven's provider:
+            # such a subagent has no model of its own, so it follows its
+            # conversation. Not a claim about every subagent -- an acp agent brings
+            # its own provider and never reads this, and a person can put one
+            # instance of it on a model of their choosing, which travels as
+            # `session_model` and is pushed over `session/set_config_option`.
+            binding = resolve(None, self._fallback)
+            # Passed only when there is one, the way `_run_subagent_inner` is called
+            # below: the argument is new here, and a caller that replaces this method
+            # keeps working as long as it is not handed something it never declared.
+            extra = {"mcp_grant": mcp_grant} if mcp_grant is not None else {}
+            extra.update(optional_keyword(self._run_subagent, "autopilot_policy", self._dispatch_policy(origin)))
+            # Read again after the last await above: `cancel_all` can close
+            # admission while a spawn waits on the MCP preflight or on its registry
+            # row, and a task created after that sweep took its snapshot is a task
+            # nothing sweeps -- the hosts seal the spine next, and a CLI child runs
+            # in its own session, so it would outlive the process. Nothing awaits
+            # between here and `_track`, so a spawn that passes this is indexed and
+            # therefore reachable. The `pending` row already written needs no
+            # undoing: a pending row with no live handle reads back `interrupted`
+            # (`reconcile_instance_rows` in raven/agent/subagent/instances.py).
+            if self._dispatch_closed:
+                logger.info("Spawn refused: the host began shutting down while [{}] was starting", task_id)
+                return _SHUTDOWN_REFUSAL
+
+            dispatched_by = trace.dispatch_link()
+            # The last thing done to the task before it leaves. `origin` already
+            # holds the undecorated wording, so the announcement quotes what was
+            # asked rather than this line as well.
+            bg_task = asyncio.create_task(
+                self._run_subagent(
+                    task_id,
+                    dispatch_language_line(task),
+                    display_summary,
+                    origin,
+                    binding.provider,
+                    binding.model,
+                    **extra,
+                )
             )
-            return (
-                f"{SPAWN_REFUSED_PREFIX}this session hit its subagent spawn rate limit "
-                f"({self._max_spawns_per_hour} per hour). It recovers automatically "
-                f"as earlier spawns age out — if this is unexpected, the task may "
-                f"be looping; reconsider the approach instead of spawning again."
-            )
-        task_id = str(uuid.uuid4())[:8]
-        display_summary = task_summary or task[:30] + ("..." if len(task) > 30 else "")
-        # Computed once and carried in `origin` so the concurrency index below
-        # and the registry rows this spawn later writes can never drift from
-        # each other, or from `CliAgentBackend`'s own handle derivation.
-        handle = instance or task_id
-        effective_workspace = workspace or self.workspace
-        origin = {
-            "channel": origin_channel,
-            "chat_id": origin_chat_id,
-            "surface": origin_surface,
-            "session_key": quota_key,
-            "agent": agent,
-            "instance": instance,
-            "instance_auto": instance_auto,
-            "handle": handle,
-            "workspace": effective_workspace,
-            # Defaulted to the task AS ASKED, before anything is appended to it
-            # below. `_announce_result` falls back to `task` when this is
-            # absent, and `task` is no longer the model's wording once the
-            # reply-language line is on it -- so the announcement quoted our
-            # own instruction back at the host on the two sentinel routes,
-            # which are the two callers that pass no `authored_task`
-            # (`sentinel/executor/spawn.py`, `sentinel/executor/action_executor.py`).
-            # Capturing it here makes the invariant hold for every caller
-            # rather than for the one that happened to state it.
-            "authored_task": authored_task or task,
-            "tool_call_id": tool_call_id,
-            # Claimed by the caller before this ran, so the record writes its
-            # artifacts under an id a later task can already reference.
-            "node_id": node_id or task_id,
-        }
-        self.remember_origin(origin)
-        instance_key = (quota_key, agent, handle)
+            self._unstarted[task_id] = (task, display_summary, origin, dispatched_by)
+            self._track(task_id, bg_task, session_key, instance_key)
+            if pool_lease is not None:
+                self._bind_pool_lease(task_id, bg_task, pool_lease)
+                bound = True
 
-        # A row before the task even exists: a spawn queued behind a full gate
-        # (or a sandbox VM still booting) would otherwise have no registry row
-        # at all until it starts running, making it invisible and unstoppable
-        # from the UI for however long it waits.
-        await _write_spawn_status(session_key, agent, handle, "pending")
-        self._emit_status(origin, task_id, display_summary, "pending")
+            logger.info("Spawned subagent [{}]: {}", task_id, display_summary)
+            receipt = f"Subagent [{display_summary}] started (id: {task_id}). I'll notify you when it completes."
+            return receipt if not mcp_note else f"{receipt}\nNote: {mcp_note}."
+        finally:
+            if pool_lease is not None and not bound:
+                from raven.agent.subagent.pool_balancer import get_coding_pool_balancer
 
-        # The binding of the turn that asked for this spawn, snapshotted here
-        # rather than where the task starts running: it queues behind the
-        # concurrency gate and a sandbox boot first, and a switch landing in
-        # that window would hand it an endpoint chosen after it was asked for.
-        # This binding is raven's own, for a lane that runs on raven's provider:
-        # such a subagent has no model of its own, so it follows its
-        # conversation. Not a claim about every subagent -- an acp agent brings
-        # its own provider and never reads this, and a person can put one
-        # instance of it on a model of their choosing, which travels as
-        # `session_model` and is pushed over `session/set_config_option`.
-        binding = resolve(None, self._fallback)
-        # Passed only when there is one, the way `_run_subagent_inner` is called
-        # below: the argument is new here, and a caller that replaces this method
-        # keeps working as long as it is not handed something it never declared.
-        extra = {"mcp_grant": mcp_grant} if mcp_grant is not None else {}
-        extra.update(optional_keyword(self._run_subagent, "autopilot_policy", self._dispatch_policy(origin)))
-        # Read again after the last await above: `cancel_all` can close
-        # admission while a spawn waits on the MCP preflight or on its registry
-        # row, and a task created after that sweep took its snapshot is a task
-        # nothing sweeps -- the hosts seal the spine next, and a CLI child runs
-        # in its own session, so it would outlive the process. Nothing awaits
-        # between here and `_track`, so a spawn that passes this is indexed and
-        # therefore reachable. The `pending` row already written needs no
-        # undoing: a pending row with no live handle reads back `interrupted`
-        # (`reconcile_instance_rows` in raven/agent/subagent/instances.py).
-        if self._dispatch_closed:
-            logger.info("Spawn refused: the host began shutting down while [{}] was starting", task_id)
-            return _SHUTDOWN_REFUSAL
-
-        dispatched_by = trace.dispatch_link()
-        # The last thing done to the task before it leaves. `origin` already
-        # holds the undecorated wording, so the announcement quotes what was
-        # asked rather than this line as well.
-        bg_task = asyncio.create_task(
-            self._run_subagent(
-                task_id,
-                dispatch_language_line(task),
-                display_summary,
-                origin,
-                binding.provider,
-                binding.model,
-                **extra,
-            )
-        )
-        self._unstarted[task_id] = (task, display_summary, origin, dispatched_by)
-        self._track(task_id, bg_task, session_key, instance_key)
-
-        logger.info("Spawned subagent [{}]: {}", task_id, display_summary)
-        receipt = f"Subagent [{display_summary}] started (id: {task_id}). I'll notify you when it completes."
-        return receipt if not mcp_note else f"{receipt}\nNote: {mcp_note}."
+                get_coding_pool_balancer().release(pool_lease)
 
     def _require_addressable(self, agent: str, *, doing: str) -> None:
         """Raise unless ``agent`` can hold a direct chat at all.
@@ -2216,6 +2245,7 @@ class SubagentManager:
                 )
                 logger.info("Subagent [{}] stopped on a terminal safety decision", task_id)
                 _mark_outcome("aborted")
+                self._pool_errors[task_id] = exc
                 record.finish(
                     status="aborted", output=ABORTED_ACTION_RESULT, activity=did, ending=classify_ending(exc, did)
                 )
@@ -2238,6 +2268,7 @@ class SubagentManager:
                 error_msg = f"Error: {str(e)}"
                 logger.error("Subagent [{}] failed: {}", task_id, e)
                 _mark_outcome("failed")
+                self._pool_errors[task_id] = e
                 record.finish(status="failed", error=error_msg, activity=did, ending=classify_ending(e, did))
                 # As for a reply: a failure the draining scheduler refused to
                 # announce keeps the run's record on its machine, when the

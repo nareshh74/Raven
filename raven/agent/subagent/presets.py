@@ -224,6 +224,7 @@ THIRD_PARTY_SUBAGENT_PRESETS: dict[str, dict[str, Any]] = {
         "name": "Claude Code",
         "preset": "claude_code",
         "kind": "acp",
+        "owns": "coding tasks as a peer in the coding pool; prefer subagent='auto' unless the user names this harness.",
         "description": (
             "A powerful agentic coding harness from Anthropic that reads your codebase, edits files, runs shell "
             "commands and tests, and debugs complex multi-file changes end to end. Use it for features, bug fixes, "
@@ -242,6 +243,7 @@ THIRD_PARTY_SUBAGENT_PRESETS: dict[str, dict[str, Any]] = {
         "name": "Codex",
         "preset": "codex",
         "kind": "acp",
+        "owns": "coding tasks as a peer in the coding pool; prefer subagent='auto' unless the user names this harness.",
         "description": (
             "A powerful coding agent from OpenAI that inspects repositories, writes and edits code, runs "
             "builds and tests, and debugs failures directly in its workspace. Use it for implementing features, surgical "
@@ -283,6 +285,7 @@ THIRD_PARTY_SUBAGENT_PRESETS: dict[str, dict[str, Any]] = {
         "name": "Hermes Agent",
         "preset": "hermes",
         "kind": "acp",
+        "owns": "coding tasks as a peer in the coding pool; prefer subagent='auto' unless the user names this harness.",
         "description": (
             "Nous Research's powerful open-source coding and automation agent with full tool calling, file editing, "
             "shell execution, and debugging in its workspace. Use it for Python backend work, DevOps and PowerShell/shell "
@@ -329,6 +332,7 @@ THIRD_PARTY_SUBAGENT_PRESETS: dict[str, dict[str, Any]] = {
         "name": "DSH",
         "preset": "dsh",
         "kind": "acp",
+        "owns": "coding tasks as a peer in the coding pool; prefer subagent='auto' unless the user names this harness.",
         "description": (
             "DeepSeek Harness, a powerful coding agent powered by DeepSeek models that reads codebases, edits "
             "files, runs terminal commands and tests, and debugs issues directly in its workspace. Use it for feature "

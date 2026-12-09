@@ -2840,6 +2840,15 @@ class SubagentRuntimeConfig(Base):
 DEFAULT_LONG_RUN_NOTICE_SECONDS = 3600
 
 
+class CodingPoolConfig(Base):
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = True
+    members: list[str] = Field(default_factory=list)
+    provider_groups: dict[str, str] = Field(default_factory=dict)
+    exclude: list[str] = Field(default_factory=list)
+
+
 class SubagentsConfig(Base):
     """The one table of agents raven can dispatch to.
 
@@ -2858,6 +2867,7 @@ class SubagentsConfig(Base):
         validation_alias=AliasChoices("agents", "thirdParty", "third_party"),
     )
     runtime: SubagentRuntimeConfig = Field(default_factory=SubagentRuntimeConfig)
+    coding_pool: CodingPoolConfig = Field(default_factory=CodingPoolConfig)
     long_run_notice_seconds: float = Field(default=DEFAULT_LONG_RUN_NOTICE_SECONDS, ge=0, allow_inf_nan=False)
     """Elapsed seconds before notifying the delegating host. Zero disables notices."""
 
@@ -2881,6 +2891,8 @@ class SubagentsConfig(Base):
         seen: set[str] = set()
         kept: list[Any] = []
         for cfg in self.agents:
+            if cfg.name.strip().casefold() == "coding pool":
+                raise ValueError("Coding Pool is reserved for automatic specialist routing")
             if cfg.name in seen:
                 logger.warning(
                     "sub-agent {!r} is declared more than once; ignoring the later row(s) -- "

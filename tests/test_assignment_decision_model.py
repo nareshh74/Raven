@@ -13,7 +13,16 @@ from raven.agent.subagent.dag_tool import SubAgentDagTool
 
 NAMES = ["DSH", "Raven-Code", "Raven-General"]
 TASK = "Write a PowerShell script to deploy the service"
-NO_OVERRIDE = {"category": None, "heuristic_pick": None, "overridden": False, "from": None, "to": None}
+NO_OVERRIDE = {
+    "category": None,
+    "heuristic_pick": None,
+    "overridden": False,
+    "from": None,
+    "to": None,
+    "pool": None,
+    "panic_fallback": False,
+    "cooled_override": False,
+}
 
 
 @pytest.fixture
@@ -41,19 +50,30 @@ def _decide(monkeypatch, pick=None, reason=None, exc=None):
     monkeypatch.setattr(asg, "select_specialist_with_decision_model", fake)
 
 
-async def _assign(requested, task="Plan a trip", names=NAMES):
-    return await asg.assign_specialist(
-        Mock(), kind="spawn", call_id="c1", requested=requested, task_text=task, roster_text="r", names=names
+async def _assign(requested, task="Plan a trip", names=NAMES, groups=None):
+    assigned = await asg.assign_specialist(
+        Mock(), kind="spawn", call_id="c1", requested=requested, task_text=task, roster_text="r",
+        names=names, groups=groups,
     )
+    target, _ = assigned.dispatch(groups or {})
+    return target
 
 
 @pytest.mark.asyncio
-async def test_decision_pick_beats_requested_agent(monkeypatch, rows):
-    _decide(monkeypatch, pick="Raven-General")
-    assert await _assign("DSH") == "Raven-General"
+async def test_explicit_requested_agent_bypasses_decision_model(monkeypatch, rows):
+    called = False
+
+    async def fake(*args, **kwargs):
+        nonlocal called
+        called = True
+        return "Raven-General"
+
+    monkeypatch.setattr(asg, "select_specialist_with_decision_model", fake)
+    assert await _assign("DSH") == "DSH"
+    assert not called
     row = rows()[0]
     assert (row["outcome"], row["caller_requested_agent"], row["decision_pick"], row["final_agent"]) == (
-        "routed", "DSH", "Raven-General", "Raven-General")
+        "explicit", "DSH", None, "DSH")
 
 
 @pytest.mark.asyncio
@@ -66,11 +86,11 @@ async def test_decision_pick_beats_requested_agent(monkeypatch, rows):
         ({"pick": "not-a-roster-agent"}, "invalid"),
     ],
 )
-async def test_requested_agent_used_on_failure(monkeypatch, rows, kw, reason):
+async def test_auto_falls_back_on_decision_failure(monkeypatch, rows, kw, reason):
     _decide(monkeypatch, **kw)
-    assert await _assign("DSH") == "DSH"
+    assert await _assign("auto") == "Raven-General"
     row = rows()[0]
-    assert (row["outcome"], row["fallback_reason"], row["final_agent"]) == ("fallback_requested", reason, "DSH")
+    assert (row["outcome"], row["fallback_reason"], row["final_agent"]) == ("fallback_default", reason, "Raven-General")
 
 
 @pytest.mark.asyncio
@@ -133,13 +153,13 @@ async def test_instance_resume_stays_pinned(monkeypatch, rows, tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_spawn_explicit_agent_still_asks_model(monkeypatch, rows, tmp_path):
+async def test_spawn_explicit_agent_bypasses_model(monkeypatch, rows, tmp_path):
     select = AsyncMock(return_value="Raven-General")
     monkeypatch.setattr(asg, "select_specialist_with_decision_model", select)
     tool, manager = _spawn_tool(tmp_path)
     await tool.execute("T", "Plan a trip", node_id="n2", subagent="DSH")
-    select.assert_awaited_once()
-    assert manager.spawn.await_args.kwargs["agent"] == "Raven-General"
+    select.assert_not_awaited()
+    assert manager.spawn.await_args.kwargs["agent"] == "DSH"
 
 
 @pytest.mark.asyncio
@@ -163,11 +183,11 @@ async def test_dag_nodes_call_model_and_fall_back(monkeypatch, rows):
     nodes = [
         {"id": "a", "prompt_template": "p"},
         {"id": "b", "subagent": "Raven-Code", "prompt_template": "p"},
-        {"id": "c", "subagent": "Raven-Code", "prompt_template": "fail"},
+        {"id": "c", "subagent": "auto", "prompt_template": "fail"},
         {"id": "d", "instance": "h1", "subagent": "Raven-Code", "prompt_template": "p"},
     ]
     out = await SubAgentDagTool._resolve_auto_subagents(dag, nodes)
-    assert [n["subagent"] for n in out] == ["Raven-General", "Raven-General", "Raven-Code", "DSH"]
-    assert len(calls) == 3
+    assert [n["subagent"] for n in out] == ["Raven-General", "Raven-Code", "Raven-General", "DSH"]
+    assert len(calls) == 2
     kinds = {r["call_id"]: r["outcome"] for r in rows()}
-    assert kinds == {"a": "routed", "b": "routed", "c": "fallback_requested", "d": "pinned"}
+    assert kinds == {"a": "routed", "b": "explicit", "c": "fallback_default", "d": "pinned"}

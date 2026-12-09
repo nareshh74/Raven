@@ -44,7 +44,13 @@ from typing import TYPE_CHECKING, Any, Protocol
 from loguru import logger
 
 from raven.agent import workdir
-from raven.agent.subagent.assignment import assign_specialist, record_pinned
+from raven.agent.subagent.assignment import Assignment, assign_specialist
+from raven.agent.subagent.pool_balancer import (
+    CODING_POOL_GUIDANCE,
+    CODING_POOL_NAME,
+    Lease,
+    get_coding_pool_balancer,
+)
 from raven.agent.subagent.backends.base import IN_SUBAGENT_RUN, filter_run_kwargs, optional_keyword
 from raven.agent.subagent.dag_adjudication import (
     ABANDON,
@@ -685,6 +691,16 @@ def _canonical_keys(value: dict[str, Any], aliases: dict[str, str]) -> dict[str,
     return result
 
 
+@dataclass
+class _DagLeaseBox:
+    node_leases: dict[str, Lease] = field(default_factory=dict)
+    all_leases: list[Lease] = field(default_factory=list)
+    deferred: dict[str, Assignment] = field(default_factory=dict)
+
+
+_LEASE_BOX: ContextVar[_DagLeaseBox | None] = ContextVar("dag_lease_box", default=None)
+
+
 class SubAgentDagTool(Tool):
     """Orchestrate a graph of sub-agent tasks in one call (file-based passing)."""
 
@@ -730,6 +746,7 @@ class SubAgentDagTool(Tool):
         stint_driver: StintDriver | None = None,
         decision_binding: "Callable[[], ModelBinding | None] | None" = None,
         before_spawn: "Callable[[AgentSpawnHookContext], Awaitable[SpawnHookDecision]] | None" = None,
+        pool_groups: "Callable[[list[str]], dict[str, str]] | None" = None,
     ) -> None:
         # Read through to SubagentManager's flag rather than mirroring it: this
         # tool dispatches to its own backends without ever calling ``spawn``, so
@@ -818,6 +835,7 @@ class SubAgentDagTool(Tool):
         self._sandbox_for = sandbox_for
         self._verdict_config = verdict_config if verdict_config is not None else SubagentDagConfig()
         self._decision_binding = decision_binding
+        self._pool_groups = pool_groups
         self._cancels: dict[str, asyncio.Event] = {}
         self._desks: dict[str, AdjudicationDesk] = {}
         # Per-run admission data a later turn's reassignment reads: the graph as
@@ -1563,48 +1581,73 @@ class SubAgentDagTool(Tool):
 
     async def _resolve_auto_subagents(
         self, nodes: list[dict], task_summary: str = "", conversation: str = "",
+        lease_box: _DagLeaseBox | None = None,
     ) -> list[dict]:
         binding = self._active_decision_binding()
-        if binding is None:
-            return nodes
         enabled_names = self._registry.names()
-        if not enabled_names:
+        pool_groups = getattr(self, "_pool_groups", None)
+        groups = pool_groups(enabled_names) if pool_groups and enabled_names and not getattr(self, "_worker_table_for", lambda: None)() else {}
+        if (binding is None and not groups) or not enabled_names:
             return nodes
         roster_text = self._registry.roster_text()
         resolved: list[dict] = list(nodes)
-        pending: list[tuple[int, dict, str, str | None, str]] = []
+        pending: list[tuple[int, dict, str, str | None, str, str | None]] = []
         for idx, raw in enumerate(nodes):
             if not isinstance(raw, dict):
                 continue
             val = raw.get("subagent")
             if isinstance(val, str):
                 val = val.strip()
-            requested = val if isinstance(val, str) and val and val != "auto" else None
+            requested = val if isinstance(val, str) and val else None
             pinned = self._pinned_node_agent(conversation, raw.get("instance"))
-            node_id = str(raw.get("id") or "")
-            if pinned is not None:
-                record_pinned(kind="dag_node", call_id=node_id, agent=pinned, requested=requested)
-                resolved[idx] = {**raw, "subagent": pinned}
-                continue
+            node_id = str(raw.get("id") or "").strip()
             summary = str(raw.get("node_summary") or raw.get("nodeSummary") or "").strip()
             prompt = str(raw.get("prompt_template") or raw.get("promptTemplate") or "").strip()
             parts = [p for p in (task_summary.strip(), summary, prompt) if p]
-            pending.append((idx, raw, "\n\n".join(parts), requested, node_id))
+            pending.append((idx, raw, "\n\n".join(parts), requested, node_id, pinned))
 
         if not pending:
             return resolved
 
         sem = asyncio.Semaphore(8)
 
-        async def _select_one(task_text: str, requested: str | None, node_id: str) -> str | None:
+        async def _select_one(task_text, requested, node_id, pinned):
             async with sem:
                 return await assign_specialist(
                     binding, kind="dag_node", call_id=node_id, requested=requested,
                     task_text=task_text, roster_text=roster_text, names=enabled_names,
+                    groups=groups, pinned=pinned,
                 )
 
-        choices = await asyncio.gather(*(_select_one(t, r, n) for _, _, t, r, n in pending))
-        for (idx, raw, *_), chosen in zip(pending, choices):
+        # Stage 1 may await; cancel and drain all resolver tasks on failure or cancellation
+        # so no stray coroutine survives, then take leases synchronously.
+        tasks = [asyncio.create_task(_select_one(t, r, n, p)) for _, _, t, r, n, p in pending]
+        try:
+            choices = await asyncio.gather(*tasks)
+        except BaseException:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            raise
+
+        balancer = get_coding_pool_balancer()
+        for (idx, raw, _, _, node_id, _), assignment in zip(pending, choices):
+            deps = raw.get("depends_on") or raw.get("dependsOn")
+            if lease_box is not None and deps and groups and (
+                assignment.target == CODING_POOL_NAME or assignment.target in groups
+            ):
+                lease_box.deferred[node_id] = assignment
+                chosen = next(iter(groups)) if assignment.target == CODING_POOL_NAME else assignment.target
+            else:
+                chosen, lease = assignment.dispatch(groups)
+                if lease is not None:
+                    if lease_box is not None and not deps:
+                        lease_box.all_leases.append(lease)
+                        if node_id:
+                            lease_box.node_leases[node_id] = lease
+                    else:
+                        balancer.release(lease)
             updated = dict(raw)
             if chosen is not None:
                 updated["subagent"] = chosen
@@ -1630,7 +1673,9 @@ class SubAgentDagTool(Tool):
         schema = deepcopy(_NODE_SCHEMA)
         table = self._worker_table_for()
         names = table.labels() if table else self._registry.names()
-        auto_routing = not table and self._active_decision_binding() is not None
+        pool_groups = getattr(self, "_pool_groups", None)
+        auto_routing = not table and (self._active_decision_binding() is not None
+                                      or bool(pool_groups and names and pool_groups(names)))
         if names:
             subagent = schema["properties"]["subagent"]
             if table:
@@ -1642,7 +1687,8 @@ class SubAgentDagTool(Tool):
             elif auto_routing:
                 subagent["enum"] = ["auto", *names]
                 subagent["description"] = (
-                    "Name of the agent that runs this node, from the roster, or 'auto' (or omit) to auto-select."
+                    "Name of the agent that runs this node, from the roster, or 'auto' (or omit) to auto-select. "
+                    f"{CODING_POOL_GUIDANCE}"
                 )
                 schema["required"] = [field for field in schema["required"] if field != "subagent"]
             else:
@@ -1913,7 +1959,22 @@ class SubAgentDagTool(Tool):
                 mcp_credential_gaps=mcp_credential_gaps,
             )
 
-    async def _execute(
+    async def _execute(self, *args: Any, **kwargs: Any) -> "str | ToolResult":
+        """Leases still in the box when the call ends were never handed to a run; free them."""
+        box = _DagLeaseBox()
+        token = _LEASE_BOX.set(box)
+        try:
+            return await self._execute_inner(*args, **kwargs)
+        finally:
+            _LEASE_BOX.reset(token)
+            if box.all_leases:
+                balancer = get_coding_pool_balancer()
+                for held in box.all_leases:
+                    balancer.release(held)
+                box.all_leases.clear()
+                box.node_leases.clear()
+
+    async def _execute_inner(
         self,
         nodes: list[dict],
         confirm: bool = False,
@@ -1946,6 +2007,7 @@ class SubAgentDagTool(Tool):
             nodes = await self._resolve_auto_subagents(
                 nodes, task_summary=task_summary,
                 conversation=(origin or self._origin.get() or self._default_origin).conversation,
+                lease_box=_LEASE_BOX.get(),
             )
             submitted = parse_dag_spec({"task_summary": task_summary, "nodes": nodes, "confirm": confirm})
             spec = submitted
@@ -2105,6 +2167,15 @@ class SubAgentDagTool(Tool):
                 mcp_credential_gaps=mcp_credential_gaps,
             )
             self._run_contexts[run_id] = admission
+        box = _LEASE_BOX.get()
+        pool_leases = dict(box.node_leases) if box is not None else {}
+        all_leases = list(box.all_leases) if box is not None else []
+        deferred = dict(box.deferred) if box is not None else {}
+        if box is not None:
+            box.node_leases.clear()
+            box.all_leases.clear()
+            box.deferred.clear()
+        pool_acquire = self._make_pool_acquire(deferred, admission, auto_instances)
         task = asyncio.create_task(
             self._run_detached(
                 spec,
@@ -2120,9 +2191,14 @@ class SubAgentDagTool(Tool):
                 admission,
                 identity=identity,
                 result_future=result_future,
+                pool_leases=pool_leases,
+                pool_acquire=pool_acquire,
             )
         )
         self._runs[run_id] = task
+        if all_leases:
+            balancer = get_coding_pool_balancer()
+            task.add_done_callback(lambda _t, ls=all_leases: [balancer.release(lease) for lease in ls])
 
         def _retire(_t: "asyncio.Task") -> None:
             # A task cancelled before its first tick never enters _run, whose
@@ -3243,6 +3319,68 @@ class SubAgentDagTool(Tool):
             return False
         return bool(answer)
 
+    def _make_pool_acquire(
+        self,
+        deferred: dict[str, Assignment],
+        admission: _RunAdmission | None,
+        auto_instances: frozenset[str],
+    ) -> Callable[[DagNodeSpec, Any], Awaitable[tuple[DagNodeSpec, Any, Lease | None]]] | None:
+        pool_groups = getattr(self, "_pool_groups", None)
+        if not deferred and pool_groups is None:
+            return None
+
+        async def _acquire(node: DagNodeSpec, agent_backend: Any) -> tuple[DagNodeSpec, Any, Lease | None]:
+            enabled = self._registry.names()
+            groups = pool_groups(enabled) if pool_groups else {}
+            assignment = deferred.pop(node.id, None)
+            if assignment is not None and not groups and assignment.target == CODING_POOL_NAME:
+                # Pool hot-edited away: run (and log) the preflight agent, not the virtual name.
+                assignment = None
+            if assignment is not None:
+                chosen, lease = assignment.dispatch(groups)
+                committed = False
+                try:
+                    if chosen and chosen != node.subagent and assignment.target == CODING_POOL_NAME:
+                        target_inst = None if node.id in auto_instances else node.instance
+                        update = {"subagent": chosen, "instance": target_inst}
+                        rebuilt_node = rebuilt_backend = None
+                        if admission is not None:
+                            try:
+                                rebuilt_node, rebuilt_backend = await admission.build(node.model_copy(update=update))
+                            except Exception as exc:  # noqa: BLE001
+                                logger.warning(
+                                    "DAG node {} lazy pool switch {} -> {} failed ({}); keeping preflight agent",
+                                    node.id, node.subagent, chosen, exc,
+                                )
+                        else:
+                            rebuilt_backend = self._registry.backend(chosen)
+                            if rebuilt_backend is not None:
+                                rebuilt_node = node.model_copy(update=update)
+                        if rebuilt_node is not None:
+                            committed = True
+                            return rebuilt_node, rebuilt_backend, lease
+                        # Switch failed: lease.harness must match the harness that runs.
+                        if lease is not None:
+                            get_coding_pool_balancer().release(lease)
+                            lease = None
+                        if node.subagent in groups:
+                            lease, _ = get_coding_pool_balancer().reserve_pinned(
+                                node.subagent, groups[node.subagent]
+                            )
+                        committed = True
+                        return node, agent_backend, lease
+                    committed = True
+                    return node, agent_backend, lease
+                finally:
+                    if not committed and lease is not None:
+                        get_coding_pool_balancer().release(lease)
+            if node.subagent in groups:
+                lease, _ = get_coding_pool_balancer().reserve_pinned(node.subagent, groups[node.subagent])
+                return node, agent_backend, lease
+            return node, agent_backend, None
+
+        return _acquire
+
     async def _run_detached(
         self,
         spec: SubAgentDagSpec,
@@ -3258,6 +3396,8 @@ class SubAgentDagTool(Tool):
         admission: _RunAdmission | None = None,
         identity: _RunIdentity | None = None,
         result_future: "asyncio.Future[Any] | None" = None,
+        pool_leases: dict[str, Lease] | None = None,
+        pool_acquire: "Callable[[DagNodeSpec, Any], Awaitable[tuple[DagNodeSpec, Any, Lease | None]]] | None" = None,
     ) -> None:
         """Run a graph as its own task, then hand the result on.
 
@@ -3289,6 +3429,8 @@ class SubAgentDagTool(Tool):
                 stint=stint,
                 admission=admission,
                 identity=identity,
+                pool_leases=pool_leases,
+                pool_acquire=pool_acquire,
             )
         except asyncio.CancelledError:
             if result_future is not None:
@@ -3495,6 +3637,8 @@ class SubAgentDagTool(Tool):
         stint: StintRef | None = None,
         admission: _RunAdmission | None = None,
         identity: _RunIdentity | None = None,
+        pool_leases: dict[str, Lease] | None = None,
+        pool_acquire: "Callable[[DagNodeSpec, Any], Awaitable[tuple[DagNodeSpec, Any, Lease | None]]] | None" = None,
     ) -> str | ToolResult | DagRunResult:
         """Execute one validated graph and render its outcome.
 
@@ -3571,6 +3715,8 @@ class SubAgentDagTool(Tool):
                 reassignment_state=admission.state if admission is not None else None,
                 build_reassigned=admission.build if admission is not None else None,
                 on_switch=self._switch_run,
+                pool_leases=pool_leases,
+                pool_acquire=pool_acquire,
             )
         except DagValidationError as exc:
             return self._validation_error(exc)

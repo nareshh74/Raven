@@ -235,8 +235,8 @@ async def test_dag_auto_routing_nodes(monkeypatch):
              {"id": "c", "subagent": "coder", "prompt_template": "p"},
              {"id": "d", "instance": "h1", "prompt_template": "p"}]
     out = await resolve(_dag(True, pinned="coder"), nodes)
-    assert [n["subagent"] for n in out] == ["writer", "writer", "writer", "coder"]
-    assert len(calls) == 3  # only instance-pinned nodes skip the decision model
+    assert [n["subagent"] for n in out] == ["writer", "writer", "coder", "coder"]
+    assert len(calls) == 2  # explicit and instance-pinned nodes skip the decision model
     assert await resolve(_dag(False), nodes) == nodes
 
 

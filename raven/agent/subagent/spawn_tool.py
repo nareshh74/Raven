@@ -10,7 +10,8 @@ from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
 from raven.agent import workdir
-from raven.agent.subagent.assignment import assign_specialist, record_pinned
+from raven.agent.subagent.assignment import assign_specialist
+from raven.agent.subagent.pool_balancer import CODING_POOL_GUIDANCE
 from raven.agent.subagent.builtin_agents import GENERIC_AGENT
 from raven.agent.subagent.dag_graph import check_node_refs
 from raven.agent.subagent.dag_store import (
@@ -53,6 +54,9 @@ class _SpawnOrigin:
     surface: str | None = None
 
 
+_LEASE_BOX: ContextVar[list] = ContextVar("spawn_lease_box")
+
+
 class SpawnTool(Tool):
     """Tool to spawn a subagent for background task execution."""
 
@@ -78,8 +82,10 @@ class SpawnTool(Tool):
         control_advert: Callable[[], str | None] | None = None,
         decision_binding: "Callable[[], ModelBinding | None] | None" = None,
         before_spawn: "Callable[[AgentSpawnHookContext], Awaitable[SpawnHookDecision]] | None" = None,
+        pool_groups: "Callable[[list[str]], dict[str, str]] | None" = None,
     ):
         self._manager = manager
+        self._pool_groups = pool_groups
         self._control_advert = control_advert
         self._decision_binding = decision_binding
         self._before_spawn = before_spawn
@@ -253,7 +259,7 @@ class SpawnTool(Tool):
         agents = self._agents()
         names = sorted(a.name for a in agents)
         labels, worker_lines = self._workers()
-        auto_routing = not labels and self._active_decision_binding() is not None
+        auto_routing = not labels and (self._active_decision_binding() is not None or self._pool_active())
         if labels:
             # This turn's playbook named the workers, so they are what the model
             # picks between: each carries a brief the task written here has to
@@ -272,7 +278,7 @@ class SpawnTool(Tool):
                 "type": "string",
                 "enum": ["auto", *names] if auto_routing else names,
                 "description": (
-                    "Which agent runs this task. Optional: pick one from the list, or pass 'auto' (or omit) to auto-select."
+                    f"Which agent runs this task. Optional: pick one from the list, or pass 'auto' (or omit) to auto-select. {CODING_POOL_GUIDANCE}"
                     if auto_routing
                     else "Which agent runs this task. Required: pick one from the list."
                 ),
@@ -369,6 +375,13 @@ class SpawnTool(Tool):
             return None
         return self._decision_binding()
 
+    def _pool_active(self) -> bool:
+        """Pool groups exist and no worker-label table is active (binding may be absent)."""
+        if current_delegate() or not getattr(self, "_pool_groups", None):
+            return False
+        names = [a.name for a in self._agents() if a.name]
+        return bool(names and self._pool_groups(names))
+
     def _pinned_instance_agent(self, session_key: str, instance: str | None) -> str | None:
         if not instance:
             return None
@@ -386,29 +399,30 @@ class SpawnTool(Tool):
 
     async def _auto_select_subagent(
         self,
-        binding: "ModelBinding",
+        binding: "ModelBinding | None",
         task_text: str,
         agents: "list[AgentMeta]",
         requested: str | None = None,
         call_id: str = "",
-    ) -> tuple[str | None, str | None]:
+        pinned: str | None = None,
+    ) -> tuple[str | None, str | None, Any]:
         enabled_names = [a.name for a in agents if a.name]
         if not enabled_names:
-            return None, None
+            return None, None, None
         from raven.agent.subagent.backends import format_agent_listing
 
-        named = requested
-        if requested not in enabled_names:
-            requested = None
-        final = await assign_specialist(
+        pool_groups = getattr(self, "_pool_groups", None)
+        groups = pool_groups(enabled_names) if pool_groups else {}
+        assignment = await assign_specialist(
             binding, kind="spawn", call_id=call_id, requested=requested, task_text=task_text,
-            roster_text=format_agent_listing(agents), names=enabled_names, named=named,
+            roster_text=format_agent_listing(agents), names=enabled_names, groups=groups, pinned=pinned,
         )
+        final, lease = assignment.dispatch(groups)
         if final is not None:
-            return final, None
+            return final, None, lease
         return None, (
             f"Error: could not auto-select a subagent. Pass `subagent` explicitly from: {sorted(enabled_names)}."
-        )
+        ), None
 
     def _resolve_worker(self, subagent: str | None) -> tuple[str | None, str]:
         """Map a label onto its roster agent, and hand back its charter.
@@ -532,7 +546,21 @@ class SpawnTool(Tool):
             known=known,
         )
 
-    async def execute(
+    async def execute(self, *args: Any, **kwargs: Any) -> str:
+        """Run one spawn; a lease the manager never took over is released here."""
+        box: list[Any] = []
+        token = _LEASE_BOX.set(box)
+        try:
+            return await self._execute(*args, **kwargs)
+        finally:
+            _LEASE_BOX.reset(token)
+            if box:
+                from raven.agent.subagent.pool_balancer import get_coding_pool_balancer
+
+                for held in box:
+                    get_coding_pool_balancer().release(held)
+
+    async def _execute(
         self,
         task_summary: str,
         prompt_template: str | None = None,
@@ -568,19 +596,18 @@ class SpawnTool(Tool):
             return "Error: `prompt_template` is required -- it is the task the subagent runs."
         call_id = str(node_id or kwargs.get("call_id") or "")
         binding = self._active_decision_binding()
-        if binding is not None:
+        lease = None
+        if binding is not None or self._pool_active():
             pinned = self._pinned_instance_agent(org.session_key, instance)
-            if pinned is not None:
-                record_pinned(kind="spawn", call_id=call_id, agent=pinned, requested=subagent)
-                subagent = pinned
-            else:
-                task_text = f"{task_summary}\n\n{template}" if task_summary else template
-                picked, err = await self._auto_select_subagent(
-                    binding, task_text, self._agents(), subagent, call_id,
-                )
-                if err is not None:
-                    return err
-                subagent = picked
+            task_text = f"{task_summary}\n\n{template}" if task_summary else template
+            picked, err, lease = await self._auto_select_subagent(
+                binding, task_text, self._agents(), subagent, call_id, pinned,
+            )
+            if err is not None:
+                return err
+            subagent = picked
+            if lease is not None:
+                _LEASE_BOX.get().append(lease)
         # A label is this turn's name for a worker; everything below dispatches
         # on the roster agent behind it. Resolved before the roster check so a
         # label is never reported back as an unknown agent.
@@ -647,6 +674,9 @@ class SpawnTool(Tool):
         # ``SubagentBackend.run`` is frozen contract and every backend would
         # have to know a field only a Raven worker can use. The transport that
         # can carry it asks for it instead.
+        # Ownership passes to the manager here: its spawn() releases the lease
+        # itself if it never binds a task, so execute()'s cleanup must not.
+        _LEASE_BOX.get().clear()
         with dispatch_charter(payload):
             result = await self._manager.spawn(
                 node_id=node_id,
@@ -665,6 +695,7 @@ class SpawnTool(Tool):
                 # inlined a whole file through `{{ ref:<path> }}`.
                 authored_task=template,
                 tool_call_id=self._tool_call_id.get(),
+                **({"pool_lease": lease} if lease is not None else {}),
             )
         # Same reason the handle below is withheld: a refusal comes back as the
         # result, not an exception, and it lands after the id was claimed. The

@@ -3011,7 +3011,7 @@ def test_presets_are_valid_and_complete() -> None:
     # Measured: `openclaw acp` is a gateway-backed bridge and did not answer
     # `initialize` within 20s, so the shared default would report a working
     # install unreachable.
-    assert presets["OpenClaw"]["readyTimeoutMs"] > presets["Hermes Agent"]["readyTimeoutMs"]
+    assert presets["OpenClaw"]["readyTimeoutMs"] > ThirdPartyAcpSubagentConfig.model_fields["ready_timeout_ms"].default
 
 
 _VERSION_PIN = re.compile(r"@\d+\.\d+\.\d+|==\d+\.\d+\.\d+")
