@@ -163,6 +163,13 @@ async function harness(
           state.fresh = null
           calls.push(['renderHistory', messages[0], messages])
         },
+        prependHistory: (messages: Array<{ text: string }>, afterState?: () => void) => {
+          afterState?.()
+          const prev = [...calls].reverse().find((c) => c[0] === 'renderHistory')?.[2] as Array<{ text: string }> | undefined
+          const combined = prev ? [...messages, ...prev] : messages
+          calls.push(['renderHistory', combined[0], combined])
+        },
+        historyVersion: () => '',
       },
       /* The real one where a case is about what leaving does to the runtime:
          the stubs below record that the switch called them and nothing else,
@@ -323,6 +330,178 @@ const bundles = (calls: unknown[][]) =>
 afterEach(() => { vi.useRealTimers() })
 
 describe('the live session switch', () => {
+  it('reloads an LRU-evicted conversation and eagerly restores two earlier batches on revisit', async () => {
+    const h = await harness({ rows: [{ id: 'a' }, { id: 'b' }, { id: 'c' }] })
+    vi.useFakeTimers()
+    const earlier = await import('./earlier')
+    const flushSettle = async (id: string, payload?: unknown) => {
+      const done = h.settle(id, payload)
+      await vi.advanceTimersByTimeAsync(0)
+      await done
+    }
+    const messages = (id: string, count: number) => Array.from({ length: count }, (_, i) => ({
+      role: 'user', text: `${id} message ${i}`,
+    }))
+    try {
+      for (const id of ['a', 'b', 'c']) {
+        const opened = h.click({ id, title: id })
+        await flushSettle(id, { session_id: id, messages: messages(id, 350), oldest_index: 0, has_more: false, info: {} })
+        await opened
+      }
+      expect(earlier.cached('a')!.rows).toHaveLength(earlier.TAIL)
+      expect(earlier.cached('a')!.has).toBe(true)
+      expect(earlier.cached('c')!.rows).toHaveLength(350)
+      const opened = h.click({ id: 'a', title: 'Alpha' })
+      expect(h.asked('session.resume').at(-1)).toEqual({ session_id: 'a' })
+      const all = messages('a', 350)
+      await flushSettle('a', { session_id: 'a', messages: all.slice(-50), oldest_index: 300, total_messages: 350, has_more: true, info: {} })
+      await opened
+      expect(bundles(h.calls).at(-1)).toEqual(all.slice(-50).map((row) => row.text))
+      for (const [before, oldest, count] of [[300, 200, 150], [200, 100, 250]] as const) {
+        await vi.advanceTimersByTimeAsync(150)
+        expect(h.inFlight()).toEqual(['a'])
+        expect(h.asked('session.resume').at(-1)).toEqual({ session_id: 'a', before, limit: 100 })
+        await flushSettle('a', { session_id: 'a', messages: all.slice(oldest, before), oldest_index: oldest, total_messages: 350, has_more: true })
+        expect(earlier.cached('a')!.rows).toHaveLength(count)
+      }
+      expect(bundles(h.calls).at(-1)).toEqual(all.slice(-250).map((row) => row.text))
+      expect(earlier.snapshot()).toMatchObject({ id: 'a', count: 250, oldest: 100, busy: false })
+      // Revisiting a non-evicted conversation reconciles its cached prefix with the fresh tail.
+      const revisitC = h.click({ id: 'c', title: 'Charlie' })
+      const cAll = messages('c', 350)
+      await flushSettle('c', { session_id: 'c', messages: cAll.slice(-50), oldest_index: 300, total_messages: 350, has_more: true, info: {} })
+      await revisitC
+      expect(bundles(h.calls).at(-1)).toEqual(cAll.map((row) => row.text))
+      expect(earlier.snapshot()).toMatchObject({ id: 'c', count: 350, oldest: 0, has: false })
+    } finally {
+      earlier._resetForTests()
+      vi.useRealTimers()
+    }
+  })
+  it('tops up a 150-row retained prefix on reopen and skips extra fetches when >=200 earlier rows are retained', async () => {
+    const h = await harness({ rows: [{ id: 'a' }, { id: 'b' }] })
+    vi.useFakeTimers()
+    const earlier = await import('./earlier')
+    const flushSettle = async (id: string, payload?: unknown) => {
+      const done = h.settle(id, payload)
+      await vi.advanceTimersByTimeAsync(0)
+      await done
+    }
+    const messages = (id: string, count: number) => Array.from({ length: count }, (_, i) => ({
+      role: 'user', text: `${id} message ${i}`,
+    }))
+    const aAll = messages('a', 500)
+    const bAll = messages('b', 500)
+    try {
+      const openA = h.click({ id: 'a', title: 'Alpha' })
+      await flushSettle('a', { session_id: 'a', messages: aAll.slice(250, 450), oldest_index: 250, total_messages: 450, has_more: true, info: {} })
+      await openA
+
+      const openB = h.click({ id: 'b', title: 'Beta' })
+      await flushSettle('b', { session_id: 'b', messages: bAll.slice(200, 450), oldest_index: 200, total_messages: 450, has_more: true, info: {} })
+      await openB
+
+      // Reopen a with 100 fresh tail [400..500) + 150 retained earlier rows [250..400) -> 1 top-up batch.
+      const reopenA = h.click({ id: 'a', title: 'Alpha' })
+      await flushSettle('a', { session_id: 'a', messages: aAll.slice(400, 500), oldest_index: 400, total_messages: 500, has_more: true, info: {} })
+      await reopenA
+      expect(earlier.snapshot()).toMatchObject({ id: 'a', count: 250, oldest: 250, has: true })
+      const aCallsBefore = h.asked('session.resume').length
+      await vi.advanceTimersByTimeAsync(150)
+      expect(h.inFlight()).toEqual(['a'])
+      expect(h.asked('session.resume').at(-1)).toEqual({ session_id: 'a', before: 250, limit: 50 })
+      await flushSettle('a', { session_id: 'a', messages: aAll.slice(200, 250), oldest_index: 200, total_messages: 500, has_more: true })
+      expect(earlier.snapshot()).toMatchObject({ id: 'a', count: 300, oldest: 200, busy: false })
+      await vi.advanceTimersByTimeAsync(500)
+      expect(h.asked('session.resume').length).toBe(aCallsBefore + 1)
+
+      // Reopen b with 100 fresh tail [400..500) + 200 retained earlier rows [200..400) -> 0 extra fetches.
+      const reopenB = h.click({ id: 'b', title: 'Beta' })
+      await flushSettle('b', { session_id: 'b', messages: bAll.slice(400, 500), oldest_index: 400, total_messages: 500, has_more: true, info: {} })
+      await reopenB
+      expect(earlier.snapshot()).toMatchObject({ id: 'b', count: 300, oldest: 200, has: true })
+      const bCallsBefore = h.asked('session.resume').length
+      await vi.advanceTimersByTimeAsync(500)
+      expect(h.inFlight()).toEqual([])
+      expect(h.asked('session.resume').length).toBe(bCallsBefore)
+    } finally {
+      earlier._resetForTests()
+      vi.useRealTimers()
+    }
+  })
+  it('tops up a parked 150-row retained prefix on in-place resume and skips eager fetches when >=200 earlier rows are retained', async () => {
+    const h = await harness({ rows: [{ id: 'a' }, { id: 'b' }, { id: 'c' }] })
+    vi.useFakeTimers()
+    const earlier = await import('./earlier')
+    const flushSettle = async (id: string, payload?: unknown) => {
+      const done = h.settle(id, payload)
+      await vi.advanceTimersByTimeAsync(0)
+      await done
+    }
+    const messages = (id: string, count: number) => Array.from({ length: count }, (_, i) => ({
+      role: 'user', text: `${id} message ${i}`,
+    }))
+    const aAll = messages('a', 500)
+    const bAll = messages('b', 500)
+    const cAll = messages('c', 10)
+    try {
+      const openA = h.click({ id: 'a', title: 'Alpha' })
+      await flushSettle('a', { session_id: 'a', messages: aAll.slice(250, 450), oldest_index: 250, total_messages: 450, has_more: true, info: {} })
+      await openA
+
+      const openB = h.click({ id: 'b', title: 'Beta' })
+      await flushSettle('b', { session_id: 'b', messages: bAll.slice(200, 450), oldest_index: 200, total_messages: 450, has_more: true, info: {} })
+      await openB
+
+      const openA2 = h.click({ id: 'a', title: 'Alpha' })
+      await flushSettle('a', { session_id: 'a', messages: aAll.slice(400, 500), oldest_index: 400, total_messages: 500, has_more: true, info: {} })
+      await openA2
+      expect(earlier.snapshot()).toMatchObject({ id: 'a', count: 250, oldest: 250, has: true })
+      expect(earlier.cached('a')?.earlierRows).toBe(150)
+
+      h.env.parkedTurns.set('a', { nodes: [] })
+      const leaveA = h.click({ id: 'c', title: 'Charlie' })
+      await flushSettle('c', { session_id: 'c', messages: cAll, oldest_index: 0, total_messages: 10, has_more: false, info: {} })
+      await leaveA
+      expect(h.inFlight()).toEqual([])
+
+      const aResumeBefore = h.asked('session.resume').length
+      await h.click({ id: 'a', title: 'Alpha' })
+      expect(h.calls).toContainEqual(['restoreTurn'])
+      expect(h.asked('session.resume').length).toBe(aResumeBefore)
+      expect(earlier.snapshot()).toMatchObject({ id: 'a', count: 250, oldest: 250, has: true })
+
+      await vi.advanceTimersByTimeAsync(150)
+      expect(h.inFlight()).toEqual(['a'])
+      expect(h.asked('session.resume').at(-1)).toEqual({ session_id: 'a', before: 250, limit: 50 })
+      await flushSettle('a', { session_id: 'a', messages: aAll.slice(200, 250), oldest_index: 200, total_messages: 500, has_more: true })
+      expect(earlier.snapshot()).toMatchObject({ id: 'a', count: 300, oldest: 200, busy: false })
+      await vi.advanceTimersByTimeAsync(500)
+      expect(h.asked('session.resume').length).toBe(aResumeBefore + 1)
+
+      const openB2 = h.click({ id: 'b', title: 'Beta' })
+      await flushSettle('b', { session_id: 'b', messages: bAll.slice(400, 500), oldest_index: 400, total_messages: 500, has_more: true, info: {} })
+      await openB2
+      expect(earlier.snapshot()).toMatchObject({ id: 'b', count: 300, oldest: 200, has: true })
+      expect(earlier.cached('b')?.earlierRows).toBe(200)
+
+      h.env.parkedTurns.set('b', { nodes: [] })
+      const leaveB = h.click({ id: 'c', title: 'Charlie' })
+      await flushSettle('c', { session_id: 'c', messages: cAll, oldest_index: 0, total_messages: 10, has_more: false, info: {} })
+      await leaveB
+
+      const bResumeBefore = h.asked('session.resume').length
+      await h.click({ id: 'b', title: 'Beta' })
+      expect(h.asked('session.resume').length).toBe(bResumeBefore)
+      expect(earlier.snapshot()).toMatchObject({ id: 'b', count: 300, oldest: 200, has: true })
+      await vi.advanceTimersByTimeAsync(500)
+      expect(h.inFlight()).toEqual([])
+      expect(h.asked('session.resume').length).toBe(bResumeBefore)
+    } finally {
+      earlier._resetForTests()
+      vi.useRealTimers()
+    }
+  })
   it('paints one conversation when one is opened', async () => {
     const h = await harness({ rows: [{ id: 'a' }] })
 

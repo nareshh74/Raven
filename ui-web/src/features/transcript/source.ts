@@ -9,6 +9,8 @@
  * in src/state/session/.
  */
 
+import { flushSync } from 'react-dom'
+
 import { t } from '../../i18n/t'
 import { current as sessionCurrent, setCurrent as sessionSet } from '../../lib/session'
 import { has } from '../../rpc/capabilities'
@@ -20,7 +22,8 @@ import { show as toast } from '../../state/toast'
 import { openDeskTab, openDeskTask } from '../desk/store'
 import { draw as sessionDraw } from '../rail/store'
 import { opens } from './laneWindow'
-import { agentStage, history as drawHistory, reveal, shownLane } from './mount'
+import { agentStage, history as drawHistory, prependHistory as drawPrependHistory, reveal, shownLane } from './mount'
+import * as tail from './tail'
 import { bringUp } from './TurnNav'
 
 import type { SessRow } from '../rail/types'
@@ -60,13 +63,36 @@ export function okOf(name: string, preview: string): boolean {
 export const stagePaint = (box: HTMLElement, ctx: StageCtx | null,
   opts?: StageOpts | null): void => agentStage(box, ctx, opts)
 
-export function renderHistory(messages: HistoryMessage[]): void {
+export function historyVersion(): string {
+  const lane = shownLane()
+  const last = lane?.segs.at(-1)
+  return `${lane?.epoch}:${lane?.segs.length}:${last?.id}:${last?.v}`
+}
+export function renderHistory(messages: HistoryMessage[], preserveWindow = false): boolean {
   /* Opening a stored conversation IS content: the new-task flag comes down
      before the island paints. Already down if the switch went through
      resetView; still needed for the reconnect replay, which repaints a
      conversation without leaving it. */
   unpitch()
-  drawHistory(messages)
+  if (!preserveWindow) return drawHistory(messages)
+  const stuck = tail.isStuck()
+  tail.setStuck(false)
+  let accepted = true
+  try { flushSync(() => { accepted = drawHistory(messages, true) }) }
+  finally { tail.setStuck(stuck) }
+  return accepted
+}
+
+export function prependHistory(messages: HistoryMessage[], afterState?: () => void): void {
+  unpitch()
+  const stuck = tail.isStuck()
+  tail.setStuck(false)
+  try {
+    flushSync(() => {
+      afterState?.()
+      drawPrependHistory(messages)
+    })
+  } finally { tail.setStuck(stuck) }
 }
 
 /* Opening the run's task pane on the desk. The tasks store rarely misses: a

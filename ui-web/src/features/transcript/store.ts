@@ -10,7 +10,7 @@ import { show as toast } from '../../state/toast'
 import { pane } from '../../state/wsPane'
 import * as dagNodes from '../dag/nodes'
 import * as deliveries from '../workspace/deliveries'
-import { mountedTurns, opens, revealWin, TAIL_TURNS, tailFrom, TRIM_SLACK, WIDEN_TURNS, widenFrom, widenTo } from './laneWindow'
+import { mountedTurns, opens, revealWin, startIndex, TAIL_TURNS, tailFrom, TRIM_SLACK, WIDEN_TURNS, widenFrom, widenTo } from './laneWindow'
 
 import type { SubagentRow } from '../../rpc/generated'
 import type { DeliveryRow } from '../workspace/types'
@@ -39,8 +39,61 @@ const source = (): TranscriptSource => ds('transcript')
    same registry as the conversation's, under turn numbers that both count from
    one. The scope is what keeps them apart. */
 export function recordDelivery(lane: Lane, turn: number, metadata: unknown, callId?: string | null): void {
-  deliveries.record(scopeOf(lane), turn, metadata, String(callId || ''))
+  if (lane.key.endsWith(':scratch')) return
+  const scope = scopeOf(lane)
+  deliveries.record(scope, turn, metadata, String(callId || ''))
+  noteExplicit(scope, turn, String(callId || ''), metadata)
 }
+
+/* Which of title / description / downloadPath / missing / when a manifest entry
+   actually supplied, kept beside the registry's rows (which hold a default
+   either way) so an omitted field can be told from one set to its default.
+   Presence is the key being there, never its truthiness: `title: ''`,
+   `missing: false` and `delivered_at: ''` are all said.
+
+   Kept per scope, so a scope's reset is one delete and a rejected replay can put
+   the scope's whole record back with its rows. */
+const FIELDS = ['title', 'description', 'downloadPath', 'missing', 'when'] as const
+type Field = typeof FIELDS[number]
+/* Fields the manifest said, keyed by the delivery itself -- (turn, call, path)
+   -- so rows of one path in different turns never share an entry. Said means
+   present and not null: `''`, `false` and `0` are said; an absent key or a
+   null is an omission. */
+interface Meta { explicit: Map<string, Set<Field>> }
+const metas = new Map<string, Meta>()
+const metaOf = (scope: string): Meta => {
+  let m = metas.get(scope)
+  if (!m) { m = { explicit: new Map() }; metas.set(scope, m) }
+  return m
+}
+const cloneMap = (m: Map<string, Set<Field>>): Map<string, Set<Field>> =>
+  new Map([...m].map(([k, v]) => [k, new Set(v)]))
+const snapshotMeta = (scope: string): Meta => {
+  const m = metaOf(scope)
+  return { explicit: cloneMap(m.explicit) }
+}
+const callOfRow = (r: DeliveryRow): string => (r as { call?: string }).call || ''
+const rowKey = (r: DeliveryRow): string => JSON.stringify([r.turn, callOfRow(r), r.path])
+function noteExplicit(scope: string, turn: number, call: string, metadata: unknown): void {
+  const root = metadata && typeof metadata === 'object' ? metadata as Record<string, unknown> : null
+  const raw = root && root.raven_delivery && typeof root.raven_delivery === 'object'
+    ? root.raven_delivery as Record<string, unknown> : null
+  const files = raw && Array.isArray(raw.files) ? raw.files : []
+  const has = (o: Record<string, unknown>, k: string): boolean => o[k] !== undefined && o[k] !== null
+  for (const f of files) {
+    if (!f || typeof f !== 'object') continue
+    const e = f as Record<string, unknown>
+    const set = new Set<Field>()
+    if (has(e, 'title')) set.add('title')
+    if (has(e, 'description')) set.add('description')
+    if (has(e, 'download_path')) set.add('downloadPath')
+    if (has(e, 'missing')) set.add('missing')
+    if (raw && has(raw, 'delivered_at')) set.add('when')
+    metaOf(scope).explicit.set(JSON.stringify([turn, call, String(e.path ?? '')]), set)
+  }
+}
+const isExplicit = (r: DeliveryRow, field: Field): boolean =>
+  !!metas.get(r.scope || deliveries.SESSION)?.explicit.get(rowKey(r))?.has(field)
 
 const scopeOf = (lane: Lane): string =>
   (lane.main ? deliveries.SESSION : `agent:${lane.agentKey || '?'}`)
@@ -282,6 +335,7 @@ export function newLane(key: string, main: boolean): Lane {
 export function dropLane(lane: Lane): void {
   lanes.delete(lane)
   stopFlush(lane)
+  lane.segs = []
   for (const [id, f] of dagLive) if (f.lane === lane) dagLive.delete(id)
   for (const [id, f] of dagByCall) if (f.lane === lane) dagByCall.delete(id)
   if (dagPending && dagPending.lane === lane) dagPending = null
@@ -383,6 +437,77 @@ export function trimWindow(lane: Lane): void {
   }
 }
 
+export function trimPrefix(lane: Lane, dropRowCount: number, maxSegs?: number): { trimmed: boolean; aligned: boolean } {
+  if (!Number.isInteger(dropRowCount) || dropRowCount < 0) {
+    return { trimmed: false, aligned: false }
+  }
+  if (dropRowCount === 0 || !lane.segs.length) {
+    return { trimmed: false, aligned: true }
+  }
+  const tracked = lane.segs.filter((s) => s.srcStart !== undefined && s.srcEnd !== undefined)
+  if (!tracked.length) {
+    return { trimmed: false, aligned: false }
+  }
+  let idx = 0
+  for (let i = 0; i < lane.segs.length; i += 1) {
+    const s = lane.segs[i]!
+    if (s.srcStart === undefined || s.srcEnd === undefined) break
+    if (s.srcEnd < dropRowCount) {
+      idx = i + 1
+      continue
+    }
+    if (s.srcStart < dropRowCount && s.srcEnd >= dropRowCount) {
+      return { trimmed: false, aligned: false }
+    }
+    break
+  }
+  const firstKept = lane.segs[idx]
+  if (!firstKept || firstKept.srcStart !== dropRowCount || !opens(firstKept)) {
+    return { trimmed: false, aligned: false }
+  }
+  for (let i = idx; i < lane.segs.length; i += 1) {
+    const s = lane.segs[i]!
+    if (s.srcStart !== undefined && s.srcStart < dropRowCount) return { trimmed: false, aligned: false }
+  }
+  const aligned = true
+  if (maxSegs !== undefined && lane.segs.length - idx > maxSegs) {
+    const capIdx = Math.max(idx, lane.segs.length - Math.max(1, maxSegs))
+    if (capIdx > idx) return { trimmed: false, aligned: false }
+  }
+  if (idx <= 0) return { trimmed: false, aligned }
+  const kept = lane.segs.slice(idx)
+  if (aligned) {
+    for (const s of kept) {
+      if (s.srcStart !== undefined) s.srcStart -= dropRowCount
+      if (s.srcEnd !== undefined) s.srcEnd -= dropRowCount
+    }
+  }
+  lane.segs = kept
+  lane.winFrom = 0
+  lane.winTo = 0
+  bumpList(lane)
+  return { trimmed: true, aligned }
+}
+
+export function trimOlder(lane: Lane, keepTurns = TAIL_TURNS, maxSegs?: number): boolean {
+  let idx = 0
+  const from = tailFrom(lane.segs, keepTurns)
+  if (from) idx = Math.max(idx, startIndex(lane.segs, from))
+  if (maxSegs !== undefined && lane.segs.length - idx > maxSegs) {
+    idx = Math.max(idx, lane.segs.length - Math.max(1, maxSegs))
+  }
+  if (idx <= 0) return false
+  lane.segs = lane.segs.slice(idx)
+  lane.winFrom = 0
+  lane.winTo = 0
+  bumpList(lane)
+  return true
+}
+
+export function segCount(lane: Lane): number {
+  return lane.segs.length
+}
+
 export function revealWindow(lane: Lane, id: number): void {
   const win = revealWin(lane.segs, { from: lane.winFrom, to: lane.winTo }, id, TAIL_TURNS)
   setWindow(lane, win.from, win.to)
@@ -419,6 +544,7 @@ function ask(
     clipOpen: false,
   }
   push(lane, seg)
+  if (!o.midTurn && !o.auto) turnOpeners.add(seg)
   return seg
 }
 
@@ -591,6 +717,7 @@ export function delivered(lane: Lane, p: {
     body: said ? (p.output as string).trim() : defence(p.body || ''), said, shown: false,
     outputTruncated: said && p.outputTruncated === true,
   } satisfies DeliveredData)
+  turnOpeners.add(lane.segs[lane.segs.length - 1]!)
 }
 
 const FENCE_OPEN = /\[BEGIN UNTRUSTED ([^ #\]]+) #([^ \]]+) [^\n]*\n/g
@@ -1467,6 +1594,12 @@ export function collapse(lane: Lane, time?: string | null, live = false): void {
       const i = segs.indexOf(s)
       if (i >= 0) segs.splice(i, 1)
       fold!.steps.push(s)
+      if (s.srcStart !== undefined) {
+        fold!.srcStart = fold!.srcStart === undefined ? s.srcStart : Math.min(fold!.srcStart, s.srcStart)
+      }
+      if (s.srcEnd !== undefined) {
+        fold!.srcEnd = fold!.srcEnd === undefined ? s.srcEnd : Math.max(fold!.srcEnd, s.srcEnd)
+      }
     })
     fold.time = time || null
     /* Work joining a fold the runtime still owns brings the rule with it: a
@@ -1504,6 +1637,12 @@ export function collapse(lane: Lane, time?: string | null, live = false): void {
     const i = segs.indexOf(s)
     if (i >= 0) segs.splice(i, 1)
     f.steps.push(s)
+    if (s.srcStart !== undefined) {
+      f.srcStart = f.srcStart === undefined ? s.srcStart : Math.min(f.srcStart, s.srcStart)
+    }
+    if (s.srcEnd !== undefined) {
+      f.srcEnd = f.srcEnd === undefined ? s.srcEnd : Math.max(f.srcEnd, s.srcEnd)
+    }
   })
   bumpList(lane)
 }
@@ -1765,7 +1904,359 @@ export const failedTurnLabel = (): string => t('gui.turn_died', { e: '' }).repla
    the reply inside the message call's row. */
 const SILENT_KIND = 'silent_turn'
 
-export function history(lane: Lane, messages: HistoryMessage[], after: HistoryMessage[] = []): void {
+function markRetainedSegs(segs: Seg[]): void {
+  for (const s of segs) {
+    if (s.kind === 'answer') {
+      if (!s.promoted) { s.promoted = true; s.v += 1 }
+    } else if (s.kind === 'step' || s.kind === 'ask') {
+      if (!s.seen) { s.seen = true; s.v += 1 }
+    } else if (s.kind === 'fold') {
+      for (const st of s.steps) {
+        if (!st.seen) { st.seen = true; st.v += 1 }
+      }
+    }
+  }
+}
+
+function spanExtend(seg: Seg, idx: number): void {
+  if (seg.srcStart === undefined || idx < seg.srcStart) seg.srcStart = idx
+  if (seg.srcEnd === undefined || idx > seg.srcEnd) seg.srcEnd = idx
+}
+
+/* Fields a replayed row omits are filled from the gateway-seeded row for the
+   same path; a seeded row whose path replay recorded under a turn is dropped
+   (its metadata now lives on the turn row), the rest stay on the shelf once. */
+/* One field of a replayed row, given the row it may be filled from. Only an
+   omitted field takes the fallback; one the manifest said stands, whatever it
+   said. A shelf row has no manifest, so a turn row's omissions take its values. */
+function pickField(r: DeliveryRow, seed: DeliveryRow, f: Field): DeliveryRow[Field] {
+  if (r.turn != null && isExplicit(r, f)) return r[f]
+  switch (f) {
+    case 'title': return (!r.title || r.title === r.name) && seed.title && seed.title !== seed.name ? seed.title : r.title
+    case 'description': return r.description || seed.description
+    case 'downloadPath': return r.downloadPath || seed.downloadPath
+    case 'missing': return r.missing || seed.missing
+    default: return r.when ?? seed.when
+  }
+}
+
+function fillFromSeed(r: DeliveryRow, seed: DeliveryRow | undefined): DeliveryRow {
+  if (!seed) return r
+  const next: DeliveryRow = {
+    ...r,
+    mediaType: r.mediaType || seed.mediaType,
+    size: r.size || seed.size,
+    ext: r.ext || seed.ext,
+  }
+  for (const f of FIELDS) {
+    const v = pickField(r, seed, f)
+    ;(next as Record<Field, unknown>)[f] = v
+  }
+  return (Object.keys(next) as (keyof DeliveryRow)[]).every((k) => next[k] === r[k]) ? r : next
+}
+
+/* The stored row's own timestamp, for a segment a replay drew from one. A live
+   segment has none: its `when` is a client-clock minute and a delegated
+   result's `at` may be `Date.now()`, neither of which is the event's identity.
+   Kept beside the segment rather than on it, so a live segment and a replayed
+   one stay the same shape. Only a replay-vs-replay pair can be told apart by
+   it; a pair with a live side is compared on content alone. */
+const stored = new WeakMap<Seg, string | number>()
+/* Segments that open a numbered turn, live or replayed: an ordinary question
+   or a delegated result. A cron/sentinel notice (auto) and a mid-turn bubble
+   open none, so neither may stand for the turn a Products card belongs to.
+   Ownership only -- identity is `stored`, below. */
+const turnOpeners = new WeakSet<Seg>()
+function keep(seg: Seg | undefined, raw: unknown, ms: number): void {
+  if (!seg || !ms) return
+  /* The raw string, whole: millisecond truncation would equate two instants. */
+  stored.set(seg, String(raw).trim())
+}
+
+/* One segment of the prior lane against its aligned one: the same content, and
+   where BOTH carry the stored timestamp, the same instant, exactly. */
+function segsMatch(a: Seg, b: Seg, mapA?: Map<number, string>, mapB?: Map<number, string>): boolean {
+  if (segSignature(a, mapA) !== segSignature(b, mapB)) return false
+  const x = stored.get(a)
+  const y = stored.get(b)
+  return x === undefined || y === undefined || x === y
+}
+
+/* turn number -> index of its Products card among the segments that line up
+   with the prior lane (`from` is the first aligned index; prior lane: 0). */
+function turnSlots(segs: readonly Seg[], from: number, ok: ReadonlySet<number>): Map<number, number> {
+  const slots = new Map<number, number>()
+  segs.forEach((seg, i) => { if (i >= from && seg.kind === 'arts' && ok.has(i - from)) slots.set(seg.turn, i - from) })
+  return slots
+}
+
+/* Does the replay end in the prior lane's segments, unchanged but for the
+   delivery metadata being merged? Only then is a turn-for-turn pairing of
+   no-call-id rows anything but a guess. Returns the first aligned index. */
+function suffixOffset(
+  prevSegs: readonly Seg[], curSegs: readonly Seg[], prevRows: readonly DeliveryRow[], curRows: readonly DeliveryRow[],
+  scope: string,
+): { offset: number; ok: Set<number> } {
+  const none = { offset: -1, ok: new Set<number>() }
+  const offset = curSegs.length - prevSegs.length
+  if (offset < 0 || !prevSegs.length) return none
+  /* One pass per side, this scope's rows only: another stream's row at the same
+     turn number says nothing about this card. */
+  const fingerprints = (rows: readonly DeliveryRow[]): Map<number, string> => {
+    const by = new Map<number, unknown[]>()
+    for (const r of rows) {
+      if ((r.scope || deliveries.SESSION) !== scope || r.turn == null) continue
+      const list = by.get(r.turn) || []
+      list.push([r.path, r.name])
+      by.set(r.turn, list)
+    }
+    return new Map([...by].map(([t, l]) => [t, JSON.stringify(l)]))
+  }
+  const prevFp = fingerprints(prevRows)
+  const curFp = fingerprints(curRows)
+  const same = (a: Seg, b: Seg): boolean => a.kind === 'arts'
+    ? b.kind === 'arts' && (prevFp.get(a.turn) ?? '[]') === (curFp.get(b.turn) ?? '[]')
+    : segsMatch(a, b)
+  if (!prevSegs.every((seg, i) => same(seg, curSegs[offset + i]!))) return none
+  /* Identical content is not identity: two turns can ask and answer the same
+     thing. A Products slot is trusted only through ITS OWN opener -- the
+     nearest question or delegated result before it -- on BOTH sides, and only
+     when each carries the stored identity and the two agree: a question's raw
+     timestamp (and the same `auto`), a delegated result's run/node id or
+     stored time. A live segment has none, so such a slot is skipped. Another
+     turn's timestamp authorizes nothing. */
+  const opener = (segs: readonly Seg[], i: number): number => {
+    for (let j = i - 1; j >= 0; j -= 1) if (turnOpeners.has(segs[j]!)) return j
+    return -1
+  }
+  const ok = new Set<number>()
+  prevSegs.forEach((seg, i) => {
+    if (seg.kind !== 'arts') return
+    const pj = opener(prevSegs, i)
+    const nj = opener(curSegs, offset + i)
+    if (pj < 0 || nj < 0 || nj !== offset + pj) return
+    const p = prevSegs[pj]!
+    const n = curSegs[nj]!
+    const x = stored.get(p)
+    const same = x !== undefined && x === stored.get(n)
+    if (p.kind === 'ask' && n.kind === 'ask') {
+      if (same && !!p.auto === !!n.auto) ok.add(i)
+    } else if (p.kind === 'sdlv' && n.kind === 'sdlv') {
+      const sameIds = p.runId === n.runId && p.nodeId === n.nodeId
+      const full = !!(p.runId && p.nodeId && n.runId && n.nodeId)
+      if (sameIds && (full || same)) ok.add(i)
+    }
+  })
+  return { offset, ok }
+}
+
+function mergeSeededDeliveries(
+  prevDeliveries: DeliveryRow[], scope: string, prevSegs: readonly Seg[], curSegs: readonly Seg[],
+): Map<number, number | undefined> {
+  const inScope = (r: DeliveryRow): boolean => (r.scope || deliveries.SESSION) === scope
+  const seeds = new Map<string, DeliveryRow>()
+  const shelfSeeds = new Map<string, DeliveryRow>()
+  const { offset, ok } = suffixOffset(prevSegs, curSegs, prevDeliveries, deliveries.snapshot(), scope)
+  /* Turn rows pair by (path, delivering call id). With no call id, only through
+     a verified aligned segment (its slot, path, nth in that turn); otherwise
+     the row is left alone. Slots are per Products card, so a delegated turn
+     never borrows a parent's. */
+  const turnKey = (rows: readonly DeliveryRow[], slots: Map<number, number>): Map<DeliveryRow, string> => {
+    const keys = new Map<DeliveryRow, string>()
+    const nth = new Map<string, number>()
+    for (const r of rows) {
+      if (!inScope(r) || r.turn == null) continue
+      const call = (r as { call?: string }).call
+      if (call) { keys.set(r, `${r.path}c${call}`); continue }
+      const slot = slots.get(r.turn)
+      if (slot === undefined) continue
+      const id = `${slot}${r.path}`
+      const n = nth.get(id) || 0
+      nth.set(id, n + 1)
+      keys.set(r, `${id}n${n}`)
+    }
+    return keys
+  }
+  const prevKeys = turnKey(prevDeliveries, offset < 0 ? new Map() : turnSlots(prevSegs, 0, ok))
+  for (const r of prevDeliveries) {
+    if (!inScope(r)) continue
+    if (r.turn == null) shelfSeeds.set(r.path, r)
+    /* A turn row with no call id has no stable identity: a raw turn number
+       shifts when older turns are prepended, so it is never matched. */
+    const k = r.turn == null ? r.path : prevKeys.get(r)
+    if (k === undefined) continue
+    const base = seeds.get(k)
+    seeds.set(k, base ? fillFromSeed(base, r) : r)
+  }
+  const current = deliveries.snapshot()
+  const curKeys = turnKey(current, offset < 0 ? new Map() : turnSlots(curSegs, offset, ok))
+  /* Turns whose no-call-id rows were left unpaired: transfer skipped for them. */
+  const skipped = new Map<number, number | undefined>()
+  const priorTurn = new Map<number, number>()
+  if (offset >= 0) {
+    prevSegs.forEach((seg, i) => {
+      const n = curSegs[offset + i]
+      if (seg.kind === 'arts' && n && n.kind === 'arts') priorTurn.set(n.turn, seg.turn)
+    })
+  }
+  for (const r of current) {
+    if (inScope(r) && r.turn != null && !curKeys.has(r)) skipped.set(r.turn, priorTurn.get(r.turn))
+  }
+  if (!seeds.size && !shelfSeeds.size) return skipped
+  const turned = new Set<string>()
+  for (const r of current) if (inScope(r) && r.turn != null) turned.add(r.path)
+  const merged: DeliveryRow[] = []
+  const shelved = new Set<string>()
+  let changed = false
+  for (const r of current) {
+    if (!inScope(r)) { merged.push(r); continue }
+    if (r.turn == null) {
+      if (turned.has(r.path) || shelved.has(r.path)) { changed = true; continue }
+      shelved.add(r.path)
+      merged.push(r)
+      continue
+    }
+    const next = fillFromSeed(r, (curKeys.has(r) ? seeds.get(curKeys.get(r)!) : undefined) ?? shelfSeeds.get(r.path))
+    if (next !== r) changed = true
+    merged.push(next)
+  }
+  for (const [path, seed] of shelfSeeds) {
+    if (turned.has(path) || shelved.has(path)) continue
+    merged.push(seed)
+    changed = true
+  }
+  if (changed) deliveries.restore(merged)
+  return skipped
+}
+
+export function prependHistory(lane: Lane, messages: HistoryMessage[]): void {
+  if (!messages.length) return
+  const prevSegs = lane.segs
+  const prevWinFrom = lane.winFrom
+  const prevWinTo = lane.winTo
+  const scope = scopeOf(lane)
+  const prevDeliveries = deliveries.snapshot().slice()
+  let prependTurnBase = 0
+  for (const r of prevDeliveries) {
+    if ((r.scope || deliveries.SESSION) === scope && r.turn != null && r.turn <= prependTurnBase) {
+      prependTurnBase = r.turn - 1
+    }
+  }
+  const prependedTurns = messages.reduce((n, m) =>
+    n + (m.role === 'user' && ((m.delegated != null) || (!m.origin && !m.mid_turn && !!(m.text && m.text.trim()))) ? 1 : 0), 0)
+  const startTurn = prependTurnBase - prependedTurns - 1
+  const scratch: Lane = {
+    key: `${lane.key}:prepend`, main: lane.main, epoch: lane.epoch, listV: 0, scrollReq: 0,
+    segs: [], winFrom: 0, winTo: 0, listeners: new Set(),
+    pend: '', pendStep: null, flush: null,
+    agentKey: lane.agentKey, agentDrawn: 0, agentHold: null, agentTurn: startTurn, agentShut: lane.agentShut, agentStart: 0, liveFold: 0, running: false, empty: '',
+  }
+  history(scratch, messages, [], false, true, startTurn, false)
+  if (!scratch.segs.length) return
+  markRetainedSegs(scratch.segs)
+  mergeSeededDeliveries(prevDeliveries, scope, prevSegs, [...scratch.segs, ...prevSegs])
+  for (const s of prevSegs) {
+    if (s.srcStart !== undefined) s.srcStart += messages.length
+    if (s.srcEnd !== undefined) s.srcEnd += messages.length
+  }
+  markRetainedSegs(prevSegs)
+  lane.segs = [...scratch.segs, ...prevSegs]
+  if (prevWinFrom) {
+    lane.winFrom = prevWinFrom
+    lane.winTo = prevWinTo
+  } else {
+    const firstPrev = prevSegs[0]
+    const firstPrevOpen = firstPrev && opens(firstPrev) ? firstPrev : null
+    lane.winFrom = firstPrevOpen ? firstPrevOpen.id : 0
+    lane.winTo = prevWinTo
+  }
+  bumpList(lane)
+}
+
+function stepSignature(st: StepData): string {
+  const calls = JSON.stringify(st.calls.map((c) => [c.name, c.ok ? 1 : 0, c.res, c.spawnTaskId, c.callId]))
+  return `step:${JSON.stringify([st.say, st.think, calls])}`
+}
+
+function segSignature(s: Seg, deliveryMap?: Map<number, string>): string {
+  if (s.kind === 'ask') return `ask:${JSON.stringify([s.body, s.midTurn ? 1 : 0, s.atts, s.when ?? '', s.auto ? 1 : 0])}`
+  if (s.kind === 'answer') return `answer:${JSON.stringify([s.text, s.when ?? ''])}`
+  if (s.kind === 'note') return `note:${JSON.stringify([s.detail])}`
+  if (s.kind === 'sdlv') return `sdlv:${JSON.stringify([s.label, s.body, s.status, s.runId, s.nodeId, s.agent])}`
+  if (s.kind === 'fold') return `fold:${JSON.stringify([s.time || '', s.steps.map(stepSignature)])}`
+  if (s.kind === 'step') return stepSignature(s)
+  if (s.kind === 'arts') return `arts:${deliveryMap?.get(s.turn) ?? ''}`
+  return s.kind
+}
+
+/* `prevRows` is given for the replayed side only. A row with no call id in a
+   turn whose transfer was skipped (no verified opener) may differ from the row
+   in the SAME aligned Products slot only by omitting a field; a field the
+   manifest said, or any row with a call id, is compared as it stands. */
+function deliverySignatureMap(
+  rows: DeliveryRow[], scope: string, prevRows?: DeliveryRow[], skipped?: ReadonlyMap<number, number | undefined>,
+): Map<number, string> {
+  const map = new Map<number, string>()
+  const callOf = (r: DeliveryRow): string => (r as { call?: string }).call || ''
+  const mine = (r: DeliveryRow): boolean => (r.scope || deliveries.SESSION) === scope && r.turn != null
+  const nth = new Map<string, number>()
+  const tuples = new Map<number, unknown[]>()
+  /* Prior no-call-id rows, once, by (turn, path) in their original order. */
+  const priorBy = new Map<string, DeliveryRow[]>()
+  if (prevRows) {
+    for (const x of prevRows) {
+      if (!mine(x) || callOf(x)) continue
+      const k = JSON.stringify([x.turn, x.path])
+      const list = priorBy.get(k)
+      if (list) list.push(x)
+      else priorBy.set(k, [x])
+    }
+  }
+  for (const r of rows) {
+    if (!mine(r)) continue
+    let v = r
+    const pt = skipped?.get(r.turn as number)
+    if (prevRows && !callOf(r) && pt !== undefined) {
+      const k = JSON.stringify([r.turn, r.path])
+      const n = nth.get(k) || 0
+      nth.set(k, n + 1)
+      const prior = priorBy.get(JSON.stringify([pt, r.path]))?.[n]
+      if (prior) {
+        v = { ...r }
+        for (const f of FIELDS) (v as Record<Field, unknown>)[f] = pickField(r, prior, f)
+      }
+    }
+    /* A stored history row says path, name and call; the rest the page adds. */
+    const list = tuples.get(r.turn as number) || []
+    list.push([v.path, v.name, callOf(v), v.ext, v.when ?? '', v.title, v.description, v.downloadPath, v.mediaType, v.size, v.missing ? 1 : 0])
+    tuples.set(r.turn as number, list)
+  }
+  for (const [turn, list] of tuples) map.set(turn, JSON.stringify(list))
+  return map
+}
+
+export function history(
+  lane: Lane,
+  messages: HistoryMessage[],
+  after: HistoryMessage[] = [],
+  preserveWindow = false,
+  recordDeliveries = true,
+  initialTurn?: number,
+  resetScope = true,
+): boolean {
+  const prevSegs = preserveWindow && lane.main ? lane.segs.slice() : []
+  const prevFolds = preserveWindow && lane.main ? readToggles(lane) : []
+  const prevDeliveries = preserveWindow && lane.main ? deliveries.snapshot().slice() : null
+  const prevDeliveryMap = prevDeliveries ? deliverySignatureMap(prevDeliveries, scopeOf(lane)) : undefined
+  const prevMeta = prevDeliveries ? snapshotMeta(deliveries.SESSION) : null
+  const oldOpenings = preserveWindow ? lane.segs.filter(opens) : []
+  const oldFrom = oldOpenings.findIndex((seg) => seg.id === lane.winFrom)
+  const oldTo = oldOpenings.findIndex((seg) => seg.id === lane.winTo)
+  if (lane.main) {
+    lane.segs = []
+    lane.winFrom = 0
+    lane.winTo = 0
+  }
   /* A different conversation, so a different roster -- but only on the lane that
      IS one.
 
@@ -1802,10 +2293,19 @@ export function history(lane: Lane, messages: HistoryMessage[], after: HistoryMe
      A delegated stream's own rows are not cleared here. They end where the
      conversation does -- `resetView` calls `wsReset`, and the workspace store's
      `resetShared` restores an empty registry. */
-  if (lane.main) deliveries.dropScope(deliveries.SESSION)
+  if (lane.main && recordDeliveries && resetScope) {
+    deliveries.dropScope(deliveries.SESSION)
+    metas.delete(deliveries.SESSION)
+  }
   let toolRun: StepHandle | null = null
   const sealTools = (): void => { if (toolRun) { toolRun.seal(); toolRun = null } }
   const calls = callIndex(messages)
+  const callRow = new Map<string, number>()
+  messages.forEach((m, i) => {
+    if (m && m.role === 'assistant' && Array.isArray(m.tool_calls)) {
+      m.tool_calls.forEach((c) => { callRow.set(String(c.id || ''), i) })
+    }
+  })
   /* Only the LAST assistant text before the next user message is the turn's
      answer; the ones before it are the model narrating mid-turn -- and a
      marker the runtime wrote is neither. A marker carries `text` too (the
@@ -1875,7 +2375,7 @@ export function history(lane: Lane, messages: HistoryMessage[], after: HistoryMe
      above has already made a text that carried calls into narration, which is
      the same ordering question answered the other way round, for a surface
      whose live path is this function rather than finishTurn. */
-  let held: { text: string; when: string | null } | null = null
+  let held: { text: string; when: string | null; srcIdx: number } | null = null
   /* The turn number the workspace record files a change under, counted the way
      it counts them: one per user message with text
      (features/workspace/record.ts does exactly this, over these same
@@ -1888,12 +2388,16 @@ export function history(lane: Lane, messages: HistoryMessage[], after: HistoryMe
      painted a slice at a time, so counting from zero over each slice filed every
      poll's first turn under the same key as the last poll's. The conversation's
      lane is handed its whole list and genuinely starts at zero. */
-  let turnNo = lane.main ? 0 : lane.agentTurn || 0
+  let turnNo = initialTurn !== undefined ? initialTurn : (lane.main ? 0 : lane.agentTurn || 0)
+  let deliveryRowFrom = -1
+  let deliveryRowTo = -1
+  const productsSeg = new Map<number, Seg>()
   /* The fold and the answer the turn was holding. */
   const closeTurn = (endAt: number): void => {
     foldClose(endAt)
     if (held) {
-      answer(lane, held.text, held.when)
+      const a = answer(lane, held.text, held.when)
+      spanExtend(a, held.srcIdx)
       held = null
     }
   }
@@ -1902,8 +2406,29 @@ export function history(lane: Lane, messages: HistoryMessage[], after: HistoryMe
      closes the final one. Neither runs before the note a stop marker leaves,
      which is the order softStop appends them in live -- the note, then the
      products. */
-  const closeProducts = (): void => { artifacts(lane, turnNo) }
+  const closeProducts = (): void => {
+    if (productsSeg.has(turnNo)) return
+    const beforeLen = lane.segs.length
+    artifacts(lane, turnNo)
+    if (lane.segs.length > beforeLen) {
+      const arts = lane.segs[lane.segs.length - 1]!
+      productsSeg.set(turnNo, arts)
+      if (deliveryRowFrom >= 0) {
+        spanExtend(arts, deliveryRowFrom)
+        spanExtend(arts, deliveryRowTo)
+      }
+    }
+    deliveryRowFrom = -1
+    deliveryRowTo = -1
+  }
   messages.forEach((m, i) => {
+    const segLenBefore = lane.segs.length
+    const stampNew = (): void => {
+      for (let k = segLenBefore; k < lane.segs.length; k += 1) {
+        const seg = lane.segs[k]!
+        if (seg.srcStart === undefined) spanExtend(seg, i)
+      }
+    }
     if (m.role === 'user' && (m.origin || m.delegated)) {
       /* A user entry the RUNTIME wrote, not a person typing. Two shapes:
          - `delegated` (a sub-agent / dag result re-entering): the full
@@ -1945,8 +2470,11 @@ export function history(lane: Lane, messages: HistoryMessage[], after: HistoryMe
             else src.openSpawn?.(String(d.node_id || ''))
           },
         })
+        keep(lane.segs[lane.segs.length - 1], m.timestamp, msOf(m.timestamp))
+        stampNew()
       } else {
         foldClose(msOf(m.timestamp))
+        closeProducts()
         /* Where the cron reminder's own turn starts. The delegated branch above
            moves the clock's anchor and this one did not, which nothing showed
            while both turns shared one fold -- the span was wrong but it was
@@ -1956,6 +2484,8 @@ export function history(lane: Lane, messages: HistoryMessage[], after: HistoryMe
            bookkeeping belongs to the delegated shape, as the note above says. */
         turnAt = msOf(m.timestamp)
         askAuto(lane, String(m.origin || ''), m.text || '', stamp(m.timestamp as string), msOf(m.timestamp))
+        keep(lane.segs[lane.segs.length - 1], m.timestamp, msOf(m.timestamp))
+        stampNew()
       }
       return
     }
@@ -1969,7 +2499,8 @@ export function history(lane: Lane, messages: HistoryMessage[], after: HistoryMe
          arm does with its own: the work that follows the message belongs below
          it, and appending it to the step above would put the reader's
          correction after the calls it asked for. */
-      askText(lane, m.text, stamp(m.timestamp as string), { midTurn: true, at: msOf(m.timestamp) })
+      keep(askText(lane, m.text, stamp(m.timestamp as string), { midTurn: true, at: msOf(m.timestamp) }), m.timestamp, msOf(m.timestamp))
+      stampNew()
       toolRun = null
       return
     }
@@ -1979,7 +2510,9 @@ export function history(lane: Lane, messages: HistoryMessage[], after: HistoryMe
       closeProducts()
       turnNo += 1
       turnAt = msOf(m.timestamp)
-      askText(lane, m.text, stamp(m.timestamp as string), { at: msOf(m.timestamp) })
+      const opened = askText(lane, m.text, stamp(m.timestamp as string), { at: msOf(m.timestamp) })
+      keep(opened, m.timestamp, msOf(m.timestamp))
+      stampNew()
       return
     }
     if (m.role === 'assistant' && m.notice) {
@@ -1987,6 +2520,7 @@ export function history(lane: Lane, messages: HistoryMessage[], after: HistoryMe
       closeTurn(msOf(m.timestamp))
       note(lane, t('gui.notice.' + (m.notice.kind || ''), undefined, m.notice.kind || ''),
         m.notice.detail || '', { quiet: true })
+      stampNew()
       return
     }
     if (m.role === 'assistant' && m.silent) {
@@ -2000,6 +2534,7 @@ export function history(lane: Lane, messages: HistoryMessage[], after: HistoryMe
       if (thought) {
         sealTools()
         toolRun = newStep(lane)
+        spanExtend(toolRun.seg, i)
         toolRun.seg.hasThink = true
         toolRun.seg.think = thought
         toolRun.reveal()
@@ -2008,6 +2543,7 @@ export function history(lane: Lane, messages: HistoryMessage[], after: HistoryMe
       sealTools()
       closeTurn(msOf(m.timestamp))
       note(lane, t('gui.notice.' + SILENT_KIND, undefined, SILENT_KIND), '', { quiet: true })
+      stampNew()
       return
     }
     if (m.role === 'assistant' && m.turn_ended) {
@@ -2020,6 +2556,7 @@ export function history(lane: Lane, messages: HistoryMessage[], after: HistoryMe
       const full = stopped ? '' : (m.turn_ended.full_detail || '')
       note(lane, stopped ? t(halted) : failedTurnLabel(),
         stopped ? '' : (m.turn_ended.reason || ''), { quiet: stopped, ...(full ? { full } : {}) })
+      stampNew()
       return
     }
     if (m.role === 'assistant') {
@@ -2028,6 +2565,7 @@ export function history(lane: Lane, messages: HistoryMessage[], after: HistoryMe
       if (thought) {
         sealTools()
         toolRun = newStep(lane)
+        spanExtend(toolRun.seg, i)
         toolRun.seg.hasThink = true
         toolRun.seg.think = thought
         toolRun.reveal()
@@ -2037,24 +2575,42 @@ export function history(lane: Lane, messages: HistoryMessage[], after: HistoryMe
       if (isFinal[i]) {
         sealTools()
         if ((m.tool_calls || []).length) {
-          held = { text, when: stamp(m.timestamp as string) }
+          held = { text, when: stamp(m.timestamp as string), srcIdx: i }
           return
         }
         foldClose(msOf(m.timestamp))
-        answer(lane, text, stamp(m.timestamp as string))
+        const a = answer(lane, text, stamp(m.timestamp as string))
+        spanExtend(a, i)
       } else if (thought && toolRun) {
+        spanExtend(toolRun.seg, i)
         toolRun.setSay(text)
       } else {
         sealTools()
         const st = newStep(lane)
+        spanExtend(st.seg, i)
         st.setSay(text)
         st.seal()
       }
       return
     }
     if (m.role === 'tool') {
-      recordDelivery(lane, turnNo, m.metadata, m.tool_call_id)
+      if (recordDeliveries) {
+        const nBefore = deliveriesOf(lane, turnNo).length
+        recordDelivery(lane, turnNo, m.metadata, m.tool_call_id)
+        if (deliveriesOf(lane, turnNo).length > nBefore) {
+          const from = callRow.get(String(m.tool_call_id || '')) ?? i
+          const done = productsSeg.get(turnNo)
+          if (done) {
+            spanExtend(done, from)
+            spanExtend(done, i)
+          } else deliveryRowFrom = deliveryRowFrom < 0 ? from : Math.min(deliveryRowFrom, from)
+          if (!done) deliveryRowTo = Math.max(deliveryRowTo, i)
+        }
+      }
       if (!toolRun) toolRun = newStep(lane)
+      spanExtend(toolRun.seg, i)
+      const originRow = callRow.get(String(m.tool_call_id || ''))
+      if (originRow !== undefined) spanExtend(toolRun.seg, originRow)
       const hit = calls.get(String(m.tool_call_id || '')) || { name: '', args: null }
       const parts = callParts(hit.name || m.name || 'tool')
       const h = toolRun.tool(parts.name, hit.args || null, parts.display || null)
@@ -2077,7 +2633,59 @@ export function history(lane: Lane, messages: HistoryMessage[], after: HistoryMe
   closeProducts()
   /* Where the next slice of this stream picks the count up. */
   if (!lane.main) lane.agentTurn = turnNo
-  else setWindow(lane, tailFrom(lane.segs, TAIL_TURNS), 0)
+  else if (preserveWindow && prevSegs.length) {
+    const skipped = prevDeliveries ? mergeSeededDeliveries(prevDeliveries, deliveries.SESSION, prevSegs, lane.segs) : undefined
+    const nextDeliveryMap = deliverySignatureMap(deliveries.snapshot(), scopeOf(lane), prevDeliveries ?? undefined, skipped)
+    const suffixStart = lane.segs.length - prevSegs.length
+    const prevCovered = suffixStart >= 0 && prevSegs.every((seg, i) => {
+      const candidate = lane.segs[suffixStart + i]
+      return !!candidate && segsMatch(candidate, seg, nextDeliveryMap, prevDeliveryMap)
+    })
+    if (!prevCovered) {
+      // Replay does not cover the existing lane's segments (e.g. a completed live turn
+      // or earlier content beyond the returned tail): restore segments and deliveries.
+      lane.segs = prevSegs
+      if (prevDeliveries) deliveries.restore(prevDeliveries)
+      if (prevMeta) metas.set(deliveries.SESSION, prevMeta)
+      if (oldOpenings.length) {
+        setWindow(lane, oldFrom < 0 ? 0 : oldOpenings[oldFrom]?.id || 0,
+          oldTo < 0 ? 0 : oldOpenings[oldTo]?.id || 0)
+      }
+      bumpList(lane)
+      return false
+    }
+    adoptIdentity(prevSegs, lane.segs.slice(suffixStart))
+    markRetainedSegs(lane.segs.slice(suffixStart))
+    if (prevFolds.length) {
+      const folds = lane.segs.filter((s): s is FoldData => s.kind === 'fold')
+      const foldOffset = Math.max(0, folds.length - prevFolds.length)
+      prevFolds.forEach((saved, i) => {
+        const f = folds[foldOffset + i]
+        if (!f) return
+        f.open = saved.open
+        f.auto = saved.auto
+        saved.steps.forEach((ts, j) => {
+          const st = f.steps[j]
+          if (!st) return
+          if (ts.think != null) { st.thinkPinned = true; st.thinkOpen = ts.think }
+          if (ts.work != null) { st.wkPinned = true; st.wkOpen = ts.work }
+          ts.calls.forEach((o, k) => { const c = st.calls[k]; if (c) c.open = o })
+        })
+      })
+    }
+    if (oldOpenings.length) {
+      const openings = lane.segs.filter(opens)
+      const added = Math.max(0, openings.length - oldOpenings.length)
+      setWindow(lane, oldFrom < 0 && added === 0 ? 0 : openings[Math.max(0, oldFrom) + added]?.id || 0,
+        oldTo < 0 ? 0 : openings[oldTo + added]?.id || 0)
+    } else setWindow(lane, 0, 0)
+    bumpList(lane)
+  } else {
+    if (preserveWindow && lane.main && prevDeliveries) mergeSeededDeliveries(prevDeliveries, deliveries.SESSION, prevSegs, lane.segs)
+    setWindow(lane, tailFrom(lane.segs, TAIL_TURNS), 0)
+  }
+  if (lane.main && !messages.length) bumpList(lane)
+  return true
 }
 
 /* The composer bakes an "[attachments]" note plus "- path" bullets into the

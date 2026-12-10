@@ -14,13 +14,13 @@ import { t } from '../../i18n/t'
 import * as attachmentCache from '../../lib/attachmentCache'
 import { copy } from '../../lib/clipboard'
 import { readingImported } from '../../lib/imported'
+import { current as currentSession } from '../../lib/session'
 import { useTick } from '../../lib/tick'
 import * as lang from '../../state/lang'
 import * as lightbox from '../../state/lightbox'
 import { open as openChip } from '../../state/proseChips'
 import * as reveal from '../../state/reveal'
-import { current as currentSession } from '../../lib/session'
-import { loadEarlier, snapshot as earlierSnapshot, subscribe as earlierSubscribe } from '../../state/session/earlier'
+import { cached, cancel as cancelEarlier, currentGeneration as earlierGeneration, loadEarlier, needsPrefetch, snapshot as earlierSnapshot, subscribe as earlierSubscribe, viewed } from '../../state/session/earlier'
 import { ds, sources } from '../../state/sources'
 import * as dag from '../dag/graph'
 import { getVersion as deliveriesVersion, humanSize, subscribe as deliveriesSubscribe } from '../workspace/deliveries'
@@ -992,7 +992,7 @@ const StepView = memo(function StepView({ lane, seg }: { lane: Lane; seg: StepDa
   const wkinHidden = seg.calls.length === 0 ? true : seg.calls.length === 1 ? false : !seg.wkOpen
   if (stepBlank(seg)) return null
   return (
-    <div className="step in" data-seen={seg.seen ? '1' : undefined}>
+    <div className="step in" data-seg-id={seg.id} data-seen={seg.seen ? '1' : undefined}>
       <div ref={thinkRef}
         className={'think tog' + (seg.thinkLive ? ' live' : '') + (seg.thinkOpen ? ' open' : '')}
         hidden={!seg.thinkShown} tabIndex={0} onClick={flipThink} onKeyDown={onKeyToggle(flipThink)}>
@@ -1105,7 +1105,7 @@ const AskView = memo(function AskView({ lane, seg }: { lane: Lane; seg: AskData 
     [seg.md, seg.body, col],
   )
   return (
-    <div className="turn me in" data-ask={seg.id}>
+    <div className="turn me in" data-ask={seg.id} data-seg-id={seg.id} data-seen={seg.seen ? '1' : undefined}>
       {/* Pictures above the bubble, files inside it (Figma: Raven / UserMessage).
           A picture is a thing to look at and stands on its own; a file is a tag
           on what was said about it, so it heads the sentence the way it headed
@@ -1225,7 +1225,7 @@ const AnswerView = memo(function AnswerView({ lane, seg, showFoot = true }: {
     return list
   }
   return (
-    <div className="answer in" data-answer={seg.id} data-promoted={seg.promoted ? '1' : undefined}
+    <div className="answer in" data-answer={seg.id} data-seg-id={seg.id} data-promoted={seg.promoted ? '1' : undefined}
       ref={ctxRef(items)}>
       <ProseBlocks className="prose" blocks={blocks} />
       {showFoot ? <AnswerFoot lane={lane} seg={seg} /> : null}
@@ -1548,7 +1548,7 @@ const DeliveredView = memo(function DeliveredView({ lane, seg }: { lane: Lane; s
   const span = runSpan(row, call)
   const folds = !!(seg.body || seg.outputTruncated)
   return (
-    <div className="turn me transcript-dlv" data-delivered={seg.id}>
+    <div className="turn me transcript-dlv" data-delivered={seg.id} data-seg-id={seg.id}>
       <div className={'sdlv' + cls + (seg.shown ? ' open' : '')}>
         <span className="transcript-dlv-from">
           <SenderMark seg={seg} who={who} />
@@ -1779,7 +1779,7 @@ const FoldView = memo(function FoldView({ lane, seg }: { lane: Lane; seg: FoldDa
   const headRef = useRef<HTMLButtonElement | null>(null)
   const flip = (): void => pinRow(headRef.current, () => store.toggleFold(lane, seg))
   return (
-    <div className={'tfold' + (seg.open ? ' open' : '')}>
+    <div className={'tfold' + (seg.open ? ' open' : '')} data-seg-id={seg.id}>
       <button ref={headRef} className="tfh" aria-label={t('gui.fold.aria')}
         aria-expanded={String(seg.open) as 'true' | 'false'} onClick={flip}>
         {/* The turn's verdict, not an inventory of the fold: the row is what
@@ -2045,10 +2045,75 @@ export function StageView({ lane }: { lane: Lane }): ReactElement {
   const start = startIndex(lane.segs, from)
   const end = endIndex(lane.segs, lane.winTo)
   const earlier = useSyncExternalStore(earlierSubscribe, earlierSnapshot)
+  useEffect(() => {
+    if (!lane.main || !earlier.id || earlier.id !== currentSession()) return
+    const id = earlier.id
+    const gen = earlierGeneration()
+    return () => { cancelEarlier(id, gen) }
+  }, [lane, earlier.id])
+  useEffect(() => {
+    const scroll = document.getElementById('scroll')
+    if (!lane.main || !scroll || earlier.id !== currentSession()) return
+    const openings = lane.segs.filter(opens)
+    const offsets = cached(earlier.id)?.rows.flatMap((row, i) =>
+      row.role === 'user' && !row.mid_turn && (row.origin || row.delegated || (row.text && row.text.trim())) ? [i] : []) || []
+    const track = (): void => {
+      const top = scroll.getBoundingClientRect().top
+      const rows = scroll.querySelectorAll<HTMLElement>('[data-ask], [data-delivered]')
+      let index = -1
+      let firstAt = -1
+      let firstMatchedRow: HTMLElement | null = null
+      for (const row of rows) {
+        const id = Number(row.dataset.ask || row.dataset.delivered)
+        const at = openings.findIndex((seg) => seg.id === id)
+        if (at < 0) continue
+        if (firstAt < 0) {
+          firstAt = at
+          firstMatchedRow = row
+        }
+        const rect = row.getBoundingClientRect()
+        if (rect.top <= top + 1) {
+          index = at
+        } else {
+          break
+        }
+      }
+      if (index < 0 && firstAt >= 0) {
+        const firstTop = firstMatchedRow ? firstMatchedRow.getBoundingClientRect().top : top
+        if (firstTop > top + 1) {
+          const offsetBeforeFirst = offsets[firstAt] ?? 0
+          viewed(earlier.id, firstAt === 0 ? 0 : Math.max(0, offsetBeforeFirst - 1))
+          return
+        }
+        index = firstAt
+      }
+      const offset = index >= 0 ? offsets[index] : undefined
+      if (offset !== undefined) {
+        viewed(earlier.id, offset)
+        return
+      }
+      if (earlier.count > 0) viewed(earlier.id, 0)
+    }
+    track()
+    scroll.addEventListener('scroll', track, { passive: true })
+    return () => scroll.removeEventListener('scroll', track)
+  }, [lane, lane.listV, earlier.id, earlier.count])
+  const showManualFallback = lane.main && earlier.has && earlier.id === currentSession()
+    && !earlier.busy && (earlier.failed || earlier.paused || (start === 0 && !needsPrefetch()))
   return (
     <>
-      {lane.main && earlier.has && earlier.id === currentSession() && start === 0 ? (
-        <button type="button" className="transcript-earlier" disabled={earlier.busy} onClick={() => { void loadEarlier() }}>
+      {lane.main && earlier.has && earlier.id === currentSession() && earlier.busy ? (
+        <div className="transcript-earlier-status" role="status" aria-live="polite">
+          {t('gui.transcript.loading_earlier')}
+        </div>
+      ) : null}
+      {lane.main && earlier.has && earlier.id === currentSession() && !earlier.busy && (earlier.failed || earlier.paused) ? (
+        <div className="transcript-earlier-notice" role="status" aria-live="polite">
+          {t(earlier.failed ? 'gui.transcript.earlier_failed' : 'gui.transcript.earlier_paused')}
+        </div>
+      ) : null}
+      {showManualFallback ? (
+        <button type="button" className="transcript-earlier" onClick={() => { void loadEarlier() }}>
           {t('gui.transcript.load_earlier')}
         </button>
       ) : null}

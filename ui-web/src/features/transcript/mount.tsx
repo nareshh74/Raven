@@ -182,8 +182,32 @@ export function status(text: string): void {
   store.status(mainLane(), text)
 }
 
+export function releaseLanes(): void {
+  release()
+}
+
+export function trimHost(host: HTMLElement, keepTurns?: number, maxSegs?: number): boolean {
+  const m = HOSTS.get(host)
+  return m ? store.trimOlder(m.lane, keepTurns, maxSegs) : false
+}
+
+export function trimHostPrefix(
+  host: HTMLElement,
+  dropRowCount: number,
+  maxSegs?: number,
+): { trimmed: boolean; aligned: boolean } {
+  const m = HOSTS.get(host)
+  return m ? store.trimPrefix(m.lane, dropRowCount, maxSegs) : { trimmed: false, aligned: true }
+}
+
+export function hostSegCount(host: HTMLElement): number {
+  const m = HOSTS.get(host)
+  return m ? store.segCount(m.lane) : 0
+}
+
 export function killStatus(): void {
-  store.killStatus(mainLane())
+  const lane = shownLane()
+  if (lane) store.killStatus(lane)
 }
 
 export function collapse(time?: string | null): void {
@@ -223,8 +247,12 @@ export function failedTurnLabel(): string {
   return store.failedTurnLabel()
 }
 
-export function history(messages: HistoryMessage[]): void {
-  store.history(mainLane(), messages)
+export function history(messages: HistoryMessage[], preserveWindow = false): boolean {
+  return store.history(mainLane(), messages, [], preserveWindow)
+}
+
+export function prependHistory(messages: HistoryMessage[]): void {
+  store.prependHistory(mainLane(), messages)
 }
 
 export function delivered(p: {
@@ -243,7 +271,8 @@ export function spawnFeed(p: Parameters<typeof store.spawnFeed>[0]): void {
 }
 
 export function stopStream(): void {
-  store.stopFlush(mainLane())
+  const lane = shownLane()
+  if (lane) store.stopFlush(lane)
 }
 
 export function nudge(): void {

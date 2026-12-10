@@ -8717,6 +8717,16 @@
       "en": "Last messages loaded when a conversation opens; older ones load on request. 0 loads everything.",
       "zh": "打开会话时加载的最近消息数，更早的消息按需加载。0 表示全部加载。"
     },
+    "gui.transcript.loading_earlier": {
+      "en": "Loading earlier messages…",
+      "zh": "正在加载更早的消息…"
+    },
+    "gui.transcript.earlier_failed": {
+      "en": "Earlier messages could not be loaded. Use Load earlier messages to retry."
+    },
+    "gui.transcript.earlier_paused": {
+      "en": "Background loading paused. Use Load earlier messages to continue."
+    },
     "gui.transcript.load_earlier": {
       "en": "Load earlier messages",
       "zh": "加载更早的消息"
