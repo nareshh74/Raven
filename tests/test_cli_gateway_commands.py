@@ -1800,10 +1800,10 @@ def test_the_port_holder_asks_for_the_exclusivity_its_platform_means(
 
     On POSIX ``SO_REUSEADDR`` plus a live listener does it. On Windows the same
     option does the opposite: Winsock lets a second socket bind the identical
-    address and port, with indeterminate ownership, so ``_port_is_free`` -- which
-    sets ``SO_REUSEADDR`` itself -- can bind a port this holder is listening on.
-    ``pick_port`` would then return the base port and the exhaustion case below
-    would fail without anything being wrong with the code it guards.
+    address and port, with indeterminate ownership (which is also why
+    ``_port_is_free`` omits ``SO_REUSEADDR`` on Windows). Requesting
+    ``SO_EXCLUSIVEADDRUSE`` keeps the test holder immune even if a probe uses
+    ``SO_REUSEADDR``.
 
     Both branches are driven here because they cannot both be driven anywhere
     else: the unit matrix is one cell, ubuntu, and ``SO_EXCLUSIVEADDRUSE`` does
@@ -1849,11 +1849,12 @@ async def test_pick_port_raises_the_class_the_fallback_catches() -> None:
     def _hold(base: int) -> list[socket.socket] | None:
         """The whole span held here, or None if any port was already taken.
 
-        Occupied the way ``_port_is_free`` probes for it: that probe sets
-        SO_REUSEADDR, so a socket merely bound does not keep it out and only a
-        live listener does -- on POSIX. Winsock reads that option as leave to
-        bind the same address and port a second time, so the holder asks for
-        the platform's own spelling of exclusivity; see ``_hold_exclusively``.
+        Occupied the way ``_port_is_free`` probes for it: on POSIX that probe
+        sets ``SO_REUSEADDR`` (matching ``asyncio.create_server``), so a socket
+        merely bound does not keep it out and only a live listener does; on
+        Windows ``_port_is_free`` omits ``SO_REUSEADDR`` and the holder still
+        asks for ``SO_EXCLUSIVEADDRUSE`` so no Winsock reuse can steal the port
+        either (see ``_hold_exclusively``).
         Holding every port here rather than counting a stranger's as one of
         them is what stops this racing them releasing it.
         """
@@ -1885,6 +1886,58 @@ async def test_pick_port_raises_the_class_the_fallback_catches() -> None:
     finally:
         for sock in held:
             sock.close()
+
+
+def test_port_is_free_reports_bound_listener_taken_and_skips_reuseaddr_on_windows(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``_port_is_free`` must return False for an actively bound TCP listener
+    (both plain and ``SO_REUSEADDR``-enabled listeners without
+    ``SO_EXCLUSIVEADDRUSE``), return True once closed, and omit ``SO_REUSEADDR``
+    when ``os.name == "nt"`` to match ``asyncio.create_server`` on Windows."""
+    import os
+    import socket
+    import sys
+
+    from raven.rpc.transports.ws import _port_is_free
+
+    for reuse in (False, True):
+        listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            if reuse:
+                listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            listener.bind(("127.0.0.1", 0))
+            listener.listen(1)
+            port = listener.getsockname()[1]
+            assert _port_is_free(port) is False
+        finally:
+            listener.close()
+
+        assert _port_is_free(port) is True
+
+    opts: list[tuple[int, int, int]] = []
+
+    class _FakeSocket:
+        def setsockopt(self, level: int, option: int, value: int) -> None:
+            opts.append((level, option, value))
+
+        def bind(self, _addr: tuple[str, int]) -> None:
+            return None
+
+        def close(self) -> None:
+            return None
+
+    monkeypatch.setattr(socket, "socket", lambda *_a, **_k: _FakeSocket())
+
+    monkeypatch.setattr(os, "name", "nt")
+    monkeypatch.setattr(sys, "platform", "win32")
+    assert _port_is_free(18765) is True
+    assert opts == []
+
+    monkeypatch.setattr(os, "name", "posix")
+    monkeypatch.setattr(sys, "platform", "linux")
+    assert _port_is_free(18765) is True
+    assert opts == [(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)]
 
 
 def test_the_gateway_takes_its_control_port_from_the_fallback() -> None:

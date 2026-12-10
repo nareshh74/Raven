@@ -996,16 +996,20 @@ def build_app(
 def _port_is_free(port: int) -> bool:
     """Whether the real listener could bind this port.
 
-    SO_REUSEADDR matters: asyncio sets it on the socket it actually listens on,
-    so a predecessor's socket sitting in TIME_WAIT does not block the successor.
-    A probe without it is stricter than the thing it is probing for, and would
-    report a port taken that binds fine a moment later.
+    Matches ``asyncio.BaseEventLoop.create_server``'s ``reuse_address`` default:
+    set ``SO_REUSEADDR`` on POSIX (excluding Cygwin) so a predecessor's socket
+    sitting in TIME_WAIT does not block the successor, and omit it on Windows
+    where Winsock ``SO_REUSEADDR`` permits binding over an actively listening
+    socket (causing a false positive before ``create_server`` raises WinError 10048).
     """
+    import os
     import socket
+    import sys
 
     probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     try:
-        probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        if os.name == "posix" and sys.platform != "cygwin":
+            probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         probe.bind(("127.0.0.1", port))
         return True
     except OSError:
