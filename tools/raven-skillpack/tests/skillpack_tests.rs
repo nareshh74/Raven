@@ -101,20 +101,24 @@ fn test_startup_demoted_skills_are_directives_not_full_bodies() {
         }
     }
     let manifest = build_manifest_from_dirs(&universal, &coding).unwrap();
+    let ponytail = manifest.skills.iter().find(|s| s.id == "ponytail").unwrap();
+    assert_eq!(ponytail.tier, 0);
+    for trigger in ["hld", "rfc", "system design", "architecture", "yagni"] {
+        assert!(
+            ponytail.triggers.iter().any(|t| t == trigger),
+            "missing ponytail trigger {trigger}: {:?}",
+            ponytail.triggers
+        );
+    }
     for include_coding in [false, true] {
         let startup = render_startup_block(&manifest.skills, include_coding).unwrap();
-        assert!(startup.contains("tier0=3"));
-        for id in ["caveman", "i-have-adhd", "verify-and-stop"] {
+        assert!(startup.contains("tier0=4"));
+        for id in ["caveman", "i-have-adhd", "ponytail", "verify-and-stop"] {
             assert!(startup.contains(&format!("Full body for {id}.")));
         }
-        for id in [
-            "ponytail",
-            "surgical-patch",
-            "codebase-memory-mcp",
-            "trail-code",
-        ] {
+        for id in ["surgical-patch", "codebase-memory-mcp", "trail-code"] {
             assert!(!startup.contains(&format!("Full body for {id}.")));
-            if include_coding || ["ponytail", "surgical-patch"].contains(&id) {
+            if include_coding || id == "surgical-patch" {
                 assert!(startup.contains(&format!("- `{id}`")));
             }
         }

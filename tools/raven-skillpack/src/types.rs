@@ -17,7 +17,7 @@ pub const TURN_MAX_TOKENS: usize = 2_500;
 pub const STAGE_C_TIMEOUT_MS: u64 = 2_000;
 pub const STAGE_C_CONFIDENCE_THRESHOLD: f64 = 0.85;
 
-pub const TIER0_UNIVERSAL: &[&str] = &["caveman", "i-have-adhd", "verify-and-stop"];
+pub const TIER0_UNIVERSAL: &[&str] = &["caveman", "i-have-adhd", "ponytail", "verify-and-stop"];
 
 pub const TIER0_CODING: &[&str] = &[];
 
@@ -681,6 +681,16 @@ fn extra_triggers_for(id: &str) -> &'static [&'static str] {
         "andrej-karpathy-skills" => &["llm wiki", "personal wiki", "karpathy wiki", "knowledge base"],
         "autonomous-delivery" => &["autonomous delivery", "orchestrator worker", "end to end delivery"],
         "context-mode" => &["context mode", "sandbox output", "compress tool output"],
+        "ponytail" => &[
+            "ponytail",
+            "hld",
+            "rfc",
+            "system design",
+            "architecture",
+            "over-engineer",
+            "yagni",
+            "simpler",
+        ],
         _ => &[],
     }
 }
