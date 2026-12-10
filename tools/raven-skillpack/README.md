@@ -5,10 +5,10 @@ Codex, Copilot CLI, DSH, and Hermes. Sync is a dry-run unless `--apply` is passe
 
 ## Catalog and routing
 
-Startup blocks include full bodies only for `caveman`, `i-have-adhd`, and
-`verify-and-stop`. Other universal and coding skills remain Tier-1 directives
-and load their bodies on demand. Diagram routing and export gates support
-`diagram-design` and `visual-explainer`.
+Startup blocks include full bodies only for `caveman`, `i-have-adhd`,
+`ponytail`, and `verify-and-stop`. Other universal and coding skills remain
+Tier-1 directives and load their bodies on demand. Diagram routing and export
+gates support `diagram-design` and `visual-explainer`.
 Retired `archify`, `archify-review`, and `archify-tuning` skills are excluded from
 manifest and catalog routing, including previously cached turn responses.
 
