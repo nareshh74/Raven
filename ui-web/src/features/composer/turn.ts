@@ -24,6 +24,18 @@ export type TurnEvent =
 const idle = (): TurnSnapshot => ({ phase: 'idle', cancellable: false, resume: null })
 
 let state = idle()
+const idleListeners = new Set<() => void>()
+
+export function onIdle(fn: () => void): () => void {
+  idleListeners.add(fn)
+  return () => { idleListeners.delete(fn) }
+}
+
+function notifyIdle(wasBusy: boolean): void {
+  if (wasBusy && state.phase === 'idle') {
+    for (const fn of [...idleListeners]) fn()
+  }
+}
 
 const copy = (value: TurnSnapshot): TurnSnapshot => ({
   phase: value.phase,
@@ -54,7 +66,9 @@ export function reduce(value: TurnSnapshot, event: TurnEvent): TurnSnapshot {
 }
 
 export function dispatch(event: TurnEvent): void {
+  const wasBusy = state.phase !== 'idle'
   state = reduce(state, event)
+  notifyIdle(wasBusy)
 }
 
 export const phase = (): TurnPhase => state.phase
@@ -66,7 +80,9 @@ export const cancellable = (): boolean => state.cancellable && state.phase !== '
 export const snapshot = (): TurnSnapshot => copy(state)
 
 export function restore(value: TurnSnapshot): void {
+  const wasBusy = state.phase !== 'idle'
   state = copy(value)
+  notifyIdle(wasBusy)
 }
 
 export function _resetForTests(): void {

@@ -179,6 +179,8 @@ export interface StepData {
      move re-parents the row, so it mounts again; a row already on screen must
      not replay the arrival animation when it does. */
   seen?: boolean
+  srcStart?: number
+  srcEnd?: number
 }
 
 export interface AskData {
@@ -211,6 +213,9 @@ export interface AskData {
   /* Read as markdown rather than as typed text: a dispatch is a brief its
      parent wrote in markdown, and nobody typed it into the composer. */
   md?: boolean
+  seen?: boolean
+  srcStart?: number
+  srcEnd?: number
 }
 
 export interface AnswerData {
@@ -225,6 +230,8 @@ export interface AnswerData {
      on screen, so its new element must not play the arrival animation; a
      replayed or typed answer arrives without this marker. */
   promoted?: boolean
+  srcStart?: number
+  srcEnd?: number
 }
 
 export interface NoteData {
@@ -237,6 +244,8 @@ export interface NoteData {
   full: string
   quiet: boolean
   retry: (() => void) | null
+  srcStart?: number
+  srcEnd?: number
 }
 
 export interface QaData {
@@ -247,6 +256,8 @@ export interface QaData {
   a: string
   skipped: boolean
   open: boolean
+  srcStart?: number
+  srcEnd?: number
 }
 
 export interface StatusData {
@@ -254,6 +265,8 @@ export interface StatusData {
   id: number
   kind: 'status'
   text: string
+  srcStart?: number
+  srcEnd?: number
 }
 
 export interface DeliveredData {
@@ -292,6 +305,8 @@ export interface DeliveredData {
   outputTruncated: boolean
   /* Whether that fold is open. */
   shown: boolean
+  srcStart?: number
+  srcEnd?: number
 }
 
 export interface ArtsData {
@@ -304,6 +319,8 @@ export interface ArtsData {
      then disagree with it. */
   turn: number
   deliveriesOpen: boolean
+  srcStart?: number
+  srcEnd?: number
 }
 
 export interface FoldData {
@@ -318,6 +335,8 @@ export interface FoldData {
      and nothing moves it afterwards. */
   auto: boolean
   steps: StepData[]
+  srcStart?: number
+  srcEnd?: number
 }
 
 export interface AgentHold {

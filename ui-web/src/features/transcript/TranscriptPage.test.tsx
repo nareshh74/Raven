@@ -4,6 +4,7 @@ import { act } from '@testing-library/react'
 import { readFileSync } from 'node:fs'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
+import { fakeGateway } from '../../../scripts/module-harness.mjs'
 import { setTranslator } from '../../i18n/t'
 import { I18N } from '../../i18n/t'
 import * as attachmentCache from '../../lib/attachmentCache'
@@ -12,12 +13,14 @@ import * as confirmStore from '../../state/confirm'
 import { _resetForTests as resetLangStore, set as setLang } from '../../state/lang'
 import * as pageStore from '../../state/page'
 import { noteRow } from '../../state/session/conversation'
-import { hold as holdHost } from '../../state/session/hosts'
+import { BUDGET, TAIL, _resetForTests as resetEarlier, cached as cachedEarlier, clearCursor as clearEarlierCursor, loadEarlier, note as noteEarlier, snapshot as earlierSnapshot } from '../../state/session/earlier'
+import { dropAll as dropAllHosts, hold as holdHost } from '../../state/session/hosts'
+import * as sessionRegistry from '../../state/session/registry'
 import { resetSources, setSources, sources } from '../../state/sources'
 import { domSnapshot } from '../../test/domSnapshot'
 import { installWsPane } from '../../test/wsPaneHarness'
-import { markMissing as markDeliveryMissing } from '../workspace/deliveries'
-import { snapshot as deliveriesSnapshot } from '../workspace/deliveries'
+import { turn as composerTurn } from '../composer/mount'
+import { markMissing as markDeliveryMissing, reset as resetDeliveries, restore as restoreDeliveries, seed as seedDeliveries, snapshot as deliveriesSnapshot } from '../workspace/deliveries'
 import * as mount from './mount'
 import * as store from './store'
 import * as tail from './tail';
@@ -118,6 +121,7 @@ const openRows = (): void => {
 const openTurns = (): void => { openFolds(); openWork() }
 
 beforeEach(() => {
+  resetEarlier()
   store._resetForTests()
   tail._resetForTests()
   attachmentCache._resetForTests()
@@ -126,6 +130,11 @@ beforeEach(() => {
 })
 
 afterEach(() => {
+  act(() => { resetEarlier() })
+  composerTurn.dispatch({ type: 'idle' })
+  sessionRegistry._resetForTests()
+  dropAllHosts()
+  resetSession()
   vi.useRealTimers()
   vi.unstubAllGlobals()
   vi.restoreAllMocks()
@@ -6140,6 +6149,1302 @@ describe('transcript island, the lane window', () => {
     reach()
     expect(asks()).toHaveLength(50)
     expect(edge()).toBeNull()
+  })
+
+  it('shows progressive background loading without requiring a button click', async () => {
+    vi.useFakeTimers()
+    let finish!: (value: unknown) => void
+    await fakeGateway(() => new Promise((resolve) => { finish = resolve }))
+    setCurrent('s1')
+    act(() => { mount.history(turns(5)) })
+    act(() => { noteEarlier('s1', 5, true) })
+    const btn = () => document.querySelector<HTMLButtonElement>('button.transcript-earlier')
+    expect(btn()).toBeNull()
+    await act(async () => { await vi.advanceTimersByTimeAsync(150) })
+    expect(document.querySelector('[role="status"]')?.textContent).toContain('loading_earlier')
+    expect(btn()).toBeNull()
+    await act(async () => { finish({ messages: turns(5), has_more: false }); await Promise.resolve() })
+    expect(document.querySelector('[role="status"]')).toBeNull()
+    expect(btn()).toBeNull()
+  })
+  it('loads batches 4 and 3 on scroll into batch 5 of 10, then batch 2 on moving into batch 4 without manual triggers', async () => {
+    vi.useFakeTimers()
+    const total = 1000
+    const all = Array.from({ length: total }, (_, i) => ({
+      role: (i % 2 === 0 ? 'user' : 'assistant') as 'user' | 'assistant',
+      text: `row ${String(i).padStart(4, '0')} batch ${Math.floor(i / 100) + 1}`,
+    }))
+    const calls: Array<{ session_id?: string; before?: number; limit?: number }> = []
+    await fakeGateway((method: string, params: { session_id?: string; before?: number; limit?: number }) => {
+      if (method === 'session.resume') {
+        calls.push(params)
+        const lim = params.limit ?? 100
+        const before = Math.min(params.before ?? total, total)
+        const start = Math.max(0, before - lim)
+        return Promise.resolve({
+          session_id: params.session_id,
+          messages: all.slice(start, before),
+          total_messages: total,
+          oldest_index: start,
+          has_more: start > 0,
+        })
+      }
+      return Promise.resolve({})
+    })
+
+    // Open s-alpha starting with settled 6 batches (batches 5..10 = rows 400..999) at tail.
+    setCurrent('s-alpha')
+    act(() => {
+      noteEarlier('', 0, false)
+      mount.stopStream()
+      document.getElementById('stage')!.innerHTML = ''
+      mount.releaseLanes()
+    })
+    const sixBatches = all.slice(400)
+    act(() => {
+      noteEarlier('s-alpha', sixBatches.length, true, sixBatches, 400)
+      mount.history(sixBatches)
+    })
+    // Settled at the tail (rows 960..999): 560+ rows sit above, so no extra fetches fire yet.
+    await act(async () => { await vi.advanceTimersByTimeAsync(500) })
+    expect(calls).toHaveLength(0)
+
+    // Reader widens / scrolls upward to batch 5 (row 0400): StageView's scroll/edge tracking fires.
+    while (edge()) reach()
+    const sc = scroller()
+    size(12000, 500, 0)
+    sc.getBoundingClientRect = () => ({ top: 0, bottom: 500 }) as DOMRect
+    const askRows = [...sc.querySelectorAll<HTMLElement>('[data-ask]')]
+    askRows.forEach((el, idx) => {
+      el.getBoundingClientRect = () => ({ top: idx * 40, bottom: idx * 40 + 30 }) as DOMRect
+    })
+    act(() => { sc.dispatchEvent(new Event('scroll')) })
+
+    // Batches 4 (before 400 -> 300..399) and 3 (before 300 -> 200..299) prefetch automatically.
+    await act(async () => { await vi.advanceTimersByTimeAsync(200) })
+    await act(async () => { await vi.advanceTimersByTimeAsync(200) })
+    expect(calls).toEqual([
+      { session_id: 's-alpha', before: 400, limit: 100 },
+      { session_id: 's-alpha', before: 300, limit: 100 },
+    ])
+    // Hold viewport at batch 5 across another full debounce window: no 3rd request fires yet.
+    await act(async () => { await vi.advanceTimersByTimeAsync(600) })
+    expect(calls).toHaveLength(2)
+    expect(cachedEarlier('s-alpha')!.rows[0]!.text).toContain('row 0200 batch 3')
+    expect(mount.shownLane()!.segs.filter((s) => s.kind === 'ask')).toHaveLength(400)
+
+    // Widen to reach batch 4 (row 0300) and batch 3 (row 0200) in the rendered transcript.
+    while (edge()) reach()
+    const afterRows = [...sc.querySelectorAll<HTMLElement>('[data-ask]')]
+    expect(afterRows.some((el) => el.textContent?.includes('row 0200 batch 3'))).toBe(true)
+    const batch4Idx = afterRows.findIndex((el) => el.textContent?.includes('row 0300 batch 4'))
+    expect(batch4Idx).toBeGreaterThanOrEqual(0)
+    afterRows.forEach((el, idx) => {
+      const y = (idx - batch4Idx) * 40
+      el.getBoundingClientRect = () => ({ top: y, bottom: y + 30 }) as DOMRect
+    })
+    act(() => { sc.dispatchEvent(new Event('scroll')) })
+    await act(async () => { await vi.advanceTimersByTimeAsync(500) })
+    expect(calls).toEqual([
+      { session_id: 's-alpha', before: 400, limit: 100 },
+      { session_id: 's-alpha', before: 300, limit: 100 },
+      { session_id: 's-alpha', before: 200, limit: 100 },
+    ])
+    expect(cachedEarlier('s-alpha')!.rows[0]!.text).toContain('row 0100 batch 2')
+    while (edge()) reach()
+    expect(asks().some((el) => el.textContent?.includes('row 0100 batch 2'))).toBe(true)
+  })
+  it('enforces LRU eviction (not FIFO) through real session switch + parking, trims parked victim and draft-started lane, and reloads cleanly on revisit', async () => {
+    vi.useFakeTimers()
+    const total = 1000
+    const mk = (prefix: string, start: number, count: number) => Array.from({ length: count }, (_, i) => ({
+      role: (i % 2 === 0 ? 'user' : 'assistant') as 'user' | 'assistant',
+      text: `${prefix} row ${String(start + i).padStart(4, '0')}`,
+    }))
+    const allA = mk('alpha', 0, total)
+    const allB = mk('beta', 0, total)
+    const allC = mk('gamma', 0, total)
+    const railRows = [
+      { id: 's-a', title: 'Alpha', status: null },
+      { id: 's-b', title: 'Beta', status: null },
+      { id: 's-c', title: 'Gamma', status: null },
+      { id: 's-draft', title: 'Drafted', status: null },
+    ]
+    setSources({
+      rail: {
+        snapshot: () => ({ rows: railRows, current: null, loading: false, error: null }),
+        subscribe: () => () => {},
+        replace: () => {},
+        open: () => {},
+        draw: () => {},
+        endRename: () => {},
+      } as never,
+    })
+    document.body.innerHTML = '<div id="split"></div><button id="wsWide"></button><button id="wsBtn"></button><span id="wsBdg"></span><div id="wsTabs"></div><div id="title"></div><div id="flash"></div><textarea id="ta"></textarea><div id="scroll"><div class="col" id="stage"></div></div>'
+    const calls: Array<{ session_id?: string; before?: number; limit?: number }> = []
+    let bReturnTailOnly = false
+    await fakeGateway((method: string, params: { session_id?: string; before?: number; limit?: number }) => {
+      if (method === 'session.resume') {
+        calls.push(params)
+        const src = params.session_id === 's-a' ? allA : params.session_id === 's-b' ? allB : allC
+        if (params.before !== undefined) {
+          const lim = params.limit ?? 100
+          const before = Math.min(params.before, total)
+          const start = Math.max(0, before - lim)
+          return Promise.resolve({ session_id: params.session_id, info: {}, messages: src.slice(start, before), total_messages: total, oldest_index: start, has_more: start > 0 })
+        }
+        const initialSize = params.session_id === 's-b' && bReturnTailOnly ? TAIL
+          : params.session_id === 's-c' ? 300 : 200
+        return Promise.resolve({ session_id: params.session_id, info: {}, messages: src.slice(total - initialSize), total_messages: total, oldest_index: total - initialSize, has_more: true })
+      }
+      if (method === 'turn.subscribe') return Promise.resolve({ subscription_id: `sub:${params.session_id}`, running: false })
+      return Promise.resolve({})
+    })
+
+    // 1. Open A via real switchTo and start a live turn so switching away parks A's host.
+    setCurrent('s-a')
+    await act(async () => { await sessionRegistry.switchTo(railRows[0] as never) })
+    const aLane = mount.shownLane()!
+    expect(aLane.segs.length).toBeGreaterThan(TAIL)
+    composerTurn.dispatch({ type: 'stream', cancellable: true })
+
+    // 2. Switch to B via real switchTo (parks A) and start a live turn on B so switching away parks B.
+    setCurrent('s-b')
+    await act(async () => { await sessionRegistry.switchTo(railRows[1] as never) })
+    const bLane = mount.shownLane()!
+    const bSegsBefore = bLane.segs.length
+    expect(bSegsBefore).toBeGreaterThan(TAIL)
+    const bOldestAsk = bLane.segs.find((s) => s.kind === 'ask')!
+    const bNewestAsk = bLane.segs.filter((s) => s.kind === 'ask').at(-1)!
+    const bNewestAnswer = bLane.segs.filter((s) => s.kind === 'answer').at(-1)!
+    composerTurn.dispatch({ type: 'stream', cancellable: true })
+
+    // 3. Revisit A via real switchTo (parks B, resumes A in-place and updates A's LRU recency!).
+    setCurrent('s-a')
+    await act(async () => { await sessionRegistry.switchTo(railRows[0] as never) })
+    expect(sessionRegistry.parked('s-b')?.host).toBeTruthy()
+    // B's turn finishes while parked: only then is it evictable. A stays streaming (in-flight guard).
+    sessionRegistry.parked('s-b')!.dispatch({ type: 'idle' })
+    // Keep A busy so switching to C parks A again; LRU order is now B (oldest), A (newer).
+    expect(composerTurn.busy()).toBe(true)
+
+    // 4. Switch to C via real switchTo (parks A, loads 300 rows -> pushes total > BUDGET).
+    setCurrent('s-c')
+    await act(async () => { await sessionRegistry.switchTo(railRows[2] as never) })
+
+    // LRU (not FIFO) evicted B (oldest), NOT A (recently revisited).
+    expect(cachedEarlier('s-a')!.rows).toHaveLength(200)
+    expect(aLane.segs.length).toBeGreaterThan(TAIL)
+    expect(cachedEarlier('s-b')!.rows).toHaveLength(TAIL)
+    expect(cachedEarlier('s-b')!.has).toBe(true)
+    // Parked victim B's older segments were trimmed in exact alignment with cache:
+    // oldest row disappeared, first surviving ask matches cached tail, and BOTH question & answer of newest turn survived.
+    expect(bLane.segs.length).toBeLessThan(bSegsBefore)
+    expect(bLane.segs.length).toBeLessThanOrEqual(TAIL)
+    expect(bLane.segs.some((s) => s.id === bOldestAsk.id)).toBe(false)
+    expect(bLane.segs[0]).toMatchObject({ kind: 'ask', body: cachedEarlier('s-b')!.rows[0]!.text })
+    expect(bLane.segs.includes(bNewestAsk)).toBe(true)
+    expect(bLane.segs.includes(bNewestAnswer)).toBe(true)
+
+    // 5. Draft-started conversation (no earlier cache entry) parked with >TAIL segs is also tracked and trimmed under budget pressure.
+    const draftRt = sessionRegistry.draft()
+    sessionRegistry.adoptRuntime(draftRt)
+    setCurrent(null)
+    act(() => {
+      document.getElementById('stage')!.innerHTML = ''
+      mount.releaseLanes()
+      mount.history(mk('drafted', 0, 300))
+    })
+    const draftLane = mount.shownLane()!
+    const draftSegsBefore = draftLane.segs.length
+    expect(draftSegsBefore).toBeGreaterThan(TAIL)
+    sessionRegistry.mint(draftRt, 's-draft')
+    setCurrent('s-draft')
+    composerTurn.dispatch({ type: 'stream', cancellable: true })
+    // Switch back to C (parks s-draft without any earlier cache entry), then push active C to full BUDGET
+    // so draft-started lane trims AND least-recently-used B hits FULL eviction purely via memory pressure.
+    bReturnTailOnly = true
+    setCurrent('s-c')
+    await act(async () => { await sessionRegistry.switchTo(railRows[2] as never, true) })
+    expect(sessionRegistry.parked('s-draft')?.host).toBeTruthy()
+    sessionRegistry.parked('s-draft')!.dispatch({ type: 'idle' })
+    expect(cachedEarlier('s-draft')).toBeUndefined()
+    act(() => { noteEarlier('s-c', BUDGET, true, allC, 0) })
+    expect(draftLane.segs.length).toBeLessThan(draftSegsBefore)
+    expect(draftLane.segs.length).toBeLessThanOrEqual(TAIL)
+    // B hit FULL eviction automatically: cache rows empty, cursor cleared, parked host dropped (no manual mutation!).
+    expect(cachedEarlier('s-b')).toEqual({ rows: [], has: true })
+    expect(sessionRegistry.parked('s-b')).toBeUndefined()
+
+    // 6. Revisit fully evicted B via real switchTo: reloads cleanly from server tail and eagerly prefetches >=2 batches.
+    composerTurn.dispatch({ type: 'idle' })
+    calls.length = 0
+    setCurrent('s-b')
+    await act(async () => { await sessionRegistry.switchTo(railRows[1] as never) })
+    await act(async () => { await vi.advanceTimersByTimeAsync(600) })
+    expect(calls).toEqual([
+      { session_id: 's-b' },
+      { session_id: 's-b', before: total - TAIL, limit: 100 },
+      { session_id: 's-b', before: total - TAIL - 100, limit: 100 },
+    ])
+    expect(mount.shownLane()!.segs.filter((s) => s.kind === 'ask')).toHaveLength((TAIL + 200) / 2)
+  })
+  it.each(['resolve', 'reject'])('keeps A prefetch alive through lane updates and ignores A late %s while B is pending via real switchTo', async (outcome) => {
+    vi.useFakeTimers()
+    const railRows = [{ id: 's-a', title: 'Alpha', status: null }, { id: 's-b', title: 'Beta', status: null }]
+    setSources({
+      rail: {
+        snapshot: () => ({ rows: railRows, current: null, loading: false, error: null }),
+        subscribe: () => () => {},
+        replace: () => {},
+        open: () => {},
+        draw: () => {},
+        endRename: () => {},
+      } as never,
+    })
+    document.body.innerHTML = '<div id="split"></div><button id="wsWide"></button><button id="wsBtn"></button><span id="wsBdg"></span><div id="wsTabs"></div><div id="title"></div><div id="flash"></div><textarea id="ta"></textarea><div id="scroll"><div class="col" id="stage"></div></div>'
+    let finishAPrefetch!: (v: unknown) => void
+    let rejectAPrefetch!: (e: unknown) => void
+    let finishBPrefetch!: (v: unknown) => void
+    const bPrefetchCalls: Array<{ session_id?: string; before?: number; limit?: number }> = []
+    const wire = (rows: ReturnType<typeof turns>, prefix: string) =>
+      rows.map(({ role, text }) => ({ role, text: `${prefix} ${text}` }))
+    const aInit = wire(turns(30), 'alpha')
+    const bInit = wire(turns(5), 'beta')
+    await fakeGateway((method: string, params: { session_id?: string; before?: number; limit?: number }) => {
+      if (method === 'turn.subscribe') return Promise.resolve({ subscription_id: `sub:${params.session_id}`, running: false })
+      if (method !== 'session.resume') return Promise.resolve({})
+      if (params.session_id === 's-a' && params.before === undefined) {
+        return Promise.resolve({ session_id: 's-a', info: {}, messages: aInit, oldest_index: 100, has_more: true })
+      }
+      if (params.session_id === 's-a') {
+        return new Promise((resolve, reject) => { finishAPrefetch = resolve; rejectAPrefetch = reject })
+      }
+      if (params.session_id === 's-b' && params.before === undefined) {
+        return Promise.resolve({ session_id: 's-b', info: {}, messages: bInit, oldest_index: 10, has_more: true })
+      }
+      bPrefetchCalls.push(params)
+      return new Promise((resolve) => { finishBPrefetch = resolve })
+    })
+
+    setCurrent('s-a')
+    await act(async () => { await sessionRegistry.switchTo(railRows[0] as never, true) })
+    await act(async () => { await vi.advanceTimersByTimeAsync(150) })
+    expect(earlierSnapshot()).toMatchObject({ id: 's-a', busy: true })
+    // A real lane update (widening the window) must not cancel or pause A's active prefetch.
+    reach()
+    expect(earlierSnapshot()).toMatchObject({ id: 's-a', busy: true, paused: false })
+
+    // Switch to B via real switchTo and start B's prefetch so B is pending when A settles late.
+    setCurrent('s-b')
+    await act(async () => { await sessionRegistry.switchTo(railRows[1] as never, true) })
+    await act(async () => { await vi.advanceTimersByTimeAsync(150) })
+    expect(earlierSnapshot()).toMatchObject({ id: 's-b', busy: true })
+    expect(document.querySelector('[role="status"]')?.textContent).toContain('loading_earlier')
+    const bTextsBefore = asks().map((el) => (el.querySelector('.msg.me')?.textContent || '').trim())
+    expect(bTextsBefore).toEqual(['beta question 1', 'beta question 2', 'beta question 3', 'beta question 4', 'beta question 5'])
+
+    // Settle A late while B is still pending: B's visible rows and busy loading state stay intact.
+    await act(async () => {
+      if (outcome === 'resolve') finishAPrefetch({ messages: wire(turns(10), 'stale-alpha'), oldest_index: 0, has_more: false })
+      else rejectAPrefetch(new Error('stale-a-error'))
+      await Promise.resolve()
+    })
+    expect(earlierSnapshot()).toMatchObject({ id: 's-b', busy: true, paused: false })
+    expect(earlierSnapshot().failed).toBeFalsy()
+    expect(document.querySelector('[role="status"]')?.textContent).toContain('loading_earlier')
+    expect(asks().map((el) => (el.querySelector('.msg.me')?.textContent || '').trim())).toEqual(bTextsBefore)
+
+    // Completing B finishes cleanly and prepends B's older rows into the rendered transcript.
+    await act(async () => {
+      finishBPrefetch({
+        messages: [{ role: 'user', text: 'beta older' }, { role: 'assistant', text: 'beta older reply' }],
+        oldest_index: 0,
+        has_more: false,
+      })
+      await Promise.resolve()
+    })
+    expect(bPrefetchCalls).toEqual([{ session_id: 's-b', before: 10, limit: 100 }])
+    expect(earlierSnapshot()).toMatchObject({ id: 's-b', has: false, busy: false })
+    while (edge()) reach()
+    const bTextsAfter = asks().map((el) => (el.querySelector('.msg.me')?.textContent || '').trim())
+    expect(bTextsAfter).toEqual(['beta older', ...bTextsBefore])
+    expect(bTextsAfter.some((txt) => txt.includes('stale-alpha'))).toBe(false)
+  })
+  it.each(['error', 'cap'])('keeps a working manual fallback after background %s and reveals distinct older rows', async (reason) => {
+    vi.useFakeTimers()
+    const olderRows = Array.from({ length: 10 }, (_, i) => ({
+      role: (i % 2 === 0 ? 'user' : 'assistant') as 'user' | 'assistant',
+      text: i % 2 === 0 ? `earlier question ${i / 2 + 1}` : `earlier answer ${(i - 1) / 2 + 1}`,
+    }))
+    const initialRows = reason === 'cap' ? turns(BUDGET / 2) : turns(5)
+    const call = vi.fn().mockImplementation(async (_m: string, params: { before?: number }) => {
+      if (params.before && params.before < 1e9) {
+        return { messages: olderRows, oldest_index: 0, has_more: false }
+      }
+      return { messages: [...olderRows, ...initialRows], oldest_index: 0, has_more: false }
+    })
+    if (reason === 'error') call.mockRejectedValueOnce(new Error('offline'))
+    await fakeGateway(call)
+    setCurrent('s1')
+    const initialWire = initialRows.map(({ role, text }) => ({ role, text }))
+    act(() => {
+      mount.history(initialRows)
+      noteEarlier('s1', initialWire.length, true, initialWire, olderRows.length)
+    })
+    await act(async () => { await vi.advanceTimersByTimeAsync(1000) })
+    const notice = document.querySelector<HTMLElement>('.transcript-earlier-notice[role="status"]')
+    expect(notice?.textContent).toContain(reason === 'cap' ? 'earlier_paused' : 'earlier_failed')
+    expect(document.querySelector('.transcript-earlier-status')).toBeNull()
+    const btn = document.querySelector<HTMLButtonElement>('button.transcript-earlier')!
+    expect(btn.disabled).toBe(false)
+    await act(async () => { btn.click(); await Promise.resolve() })
+    expect(earlierSnapshot()).toMatchObject({ has: false, busy: false })
+    expect(document.querySelector('button.transcript-earlier')).toBeNull()
+    expect(call).toHaveBeenCalledTimes(reason === 'cap' ? 1 : 2)
+    while (edge()) reach()
+    expect(asks().map((el) => el.textContent)).toContain('earlier question 1')
+  })
+  it('preserves existing segment identities and keeps anchor viewport offset at 0px drift on prepend', async () => {
+    vi.useFakeTimers()
+    setCurrent('s1')
+    const initial = turns(50)
+    act(() => { mount.history(initial) })
+    mount.reveal(idOf(5))
+    const sc = scroller()
+    size(5000, 500, 300)
+    sc.getBoundingClientRect = () => ({ top: 0, bottom: 500 }) as DOMRect
+    const beforeAsk = firstAsk()
+    const anchorEl = sc.querySelector<HTMLElement>('#stage [data-ask]')!
+    const anchorSegId = anchorEl.dataset.ask
+    expect(anchorSegId).toBeTruthy()
+    let itemOffset = 420
+    const computeTop = () => itemOffset - sc.scrollTop
+    anchorEl.getBoundingClientRect = () => ({ top: computeTop(), bottom: computeTop() + 80 }) as DOMRect
+    sc.scrollTo = ((opts?: ScrollToOptions | number) => {
+      if (typeof opts === 'object' && opts && typeof opts.top === 'number') sc.scrollTop = opts.top
+    }) as typeof sc.scrollTo
+    const viewportTopBefore = anchorEl.getBoundingClientRect().top
+
+    const older = [
+      { role: 'user' as const, text: 'older question 1' },
+      { role: 'assistant' as const, text: 'older answer 1' },
+      { role: 'user' as const, text: 'older question 2' },
+      { role: 'assistant' as const, text: 'older answer 2' },
+    ]
+    const initialWire = initial.map(({ role, text }) => ({ role, text }))
+    await fakeGateway(() => Promise.resolve({ messages: older, oldest_index: 0, has_more: false }))
+    act(() => { noteEarlier('s1', initialWire.length, true, initialWire, older.length) })
+    const origPrepend = store.prependHistory
+    const prependSpy = vi.spyOn(store, 'prependHistory').mockImplementation((...args) => {
+      origPrepend(...args)
+      // Simulate prepended rows + status row disappearing shifting layout by +316px.
+      itemOffset += 316
+    })
+    await act(async () => { await loadEarlier(true) })
+    prependSpy.mockRestore()
+
+    expect(firstAsk()).toBe(beforeAsk)
+    expect(lastAsk()).not.toBe('question 50')
+    expect(anchorEl.isConnected).toBe(true)
+    expect(sc.querySelector<HTMLElement>(`[data-ask="${anchorSegId}"]`)).toBe(anchorEl)
+    expect(sc.scrollTop).toBe(300 + 316)
+    expect(anchorEl.getBoundingClientRect().top).toBe(viewportTopBefore)
+    reach()
+    expect(asks().map((el) => el.textContent)).toContain('older question 1')
+  })
+  it('preserves live completed turns when background prefetch resumes after turn becomes idle (H2)', async () => {
+    vi.useFakeTimers()
+    setCurrent('s1')
+    const initial = turns(5).map(({ role, text }) => ({ role, text }))
+    const older = [
+      { role: 'user' as const, text: 'older before live' },
+      { role: 'assistant' as const, text: 'older reply before live' },
+    ]
+    await fakeGateway(() => Promise.resolve({ messages: older, oldest_index: 0, has_more: false }))
+    act(() => {
+      mount.history(initial)
+      noteEarlier('s1', initial.length, true, initial, older.length)
+    })
+    // User completes a live turn after opening the session (present in lane.segs, absent from cached tail).
+    composerTurn.dispatch({ type: 'stream', cancellable: true })
+    act(() => {
+      mount.ask('live completed question')
+      mount.answer('live completed answer')
+    })
+    composerTurn.dispatch({ type: 'idle' })
+    await act(async () => { await vi.advanceTimersByTimeAsync(250) })
+
+    // Prepending earlier rows kept BOTH question & answer of the live completed turn intact AND loaded the older rows.
+    const allAsks = mount.shownLane()!.segs.filter((s) => s.kind === 'ask').map((s) => s.body)
+    const allAnswers = mount.shownLane()!.segs.filter((s) => s.kind === 'answer').map((s) => s.text)
+    expect(allAsks).toContain('live completed question')
+    expect(allAnswers).toContain('live completed answer')
+    expect(allAsks[0]).toBe('older before live')
+    expect(lastAsk()).toBe('live completed question')
+  })
+  it('preserves a >100-row completed live turn when tail-reload runs without a cursor (H2)', async () => {
+    vi.useFakeTimers()
+    setCurrent('s1')
+    // Lane holds a completed live turn spanning >100 segments while earlier cache has 0 rows (no cursor).
+    const longLive = turns(60).map(({ role, text }) => ({ role, text: `live ${text}` }))
+    act(() => {
+      mount.history(longLive)
+      noteEarlier('s1', 0, true, [])
+    })
+    const segsBefore = mount.shownLane()!.segs.length
+    expect(segsBefore).toBeGreaterThan(100)
+    await fakeGateway(() => Promise.resolve({
+      messages: turns(50).map(({ role, text }) => ({ role, text: `tail ${text}` })),
+      oldest_index: 50,
+      has_more: true,
+    }))
+    await act(async () => { await loadEarlier(true) })
+    // Tail-reload returned fewer segments than the existing live lane: live content AND its deliveries must NOT be truncated away.
+    const segsAfter = mount.shownLane()!.segs
+    expect(segsAfter.length).toBe(segsBefore)
+    expect(segsAfter.find((s) => s.kind === 'ask')).toMatchObject({ body: 'live question 1' })
+    expect(segsAfter.filter((s) => s.kind === 'answer').at(-1)).toMatchObject({ text: 'live answer 60' })
+  })
+  it('preserves earlier turn file deliveries and rejects mismatched fold/manifest replays while keeping gateway-seeded shelf rows (H2)', async () => {
+    vi.useFakeTimers()
+    resetDeliveries()
+    setCurrent('s1')
+    const baseTail = [
+      { role: 'user' as const, text: 'deliver report turn' },
+      { role: 'assistant' as const, text: '', tool_calls: [{ id: 'del-1', name: 'deliver_files', arguments: '{}' }] },
+      { role: 'tool' as const, text: 'delivered', tool_call_id: 'del-1', name: 'deliver_files', metadata: manifest(['report.md']) },
+      { role: 'assistant' as const, text: 'Here is report.md' },
+      ...turns(5).map(({ role, text }) => ({ role, text: `live ${text}` })),
+    ]
+    act(() => {
+      mount.history(baseTail)
+      seedDeliveries([{ path: '/w/seeded-only.pdf', name: 'seeded-only.pdf', size: 2048, media_type: 'application/pdf', download_path: '/dl/seeded' }])
+      noteEarlier('s1', 0, true, [])
+    })
+    const beforeSegCount = mount.shownLane()!.segs.length
+    expect(deliveriesSnapshot().some((d) => d.name === 'report.md')).toBe(true)
+    expect(deliveriesSnapshot().some((d) => d.name === 'seeded-only.pdf')).toBe(true)
+
+    // 1. Equal rendered segment count with different tool-fold/manifest content MUST fail suffix matching,
+    // keep existing segments/deliveries intact, and NOT commit a mismatched cursor.
+    const differentManifestTail = [
+      { role: 'user' as const, text: 'deliver report turn' },
+      { role: 'assistant' as const, text: '', tool_calls: [{ id: 'del-1', name: 'deliver_files', arguments: '{}' }] },
+      { role: 'tool' as const, text: 'different tool result', tool_call_id: 'del-1', name: 'deliver_files', metadata: manifest(['other.md']) },
+      { role: 'assistant' as const, text: 'Here is report.md' },
+      ...turns(5).map(({ role, text }) => ({ role, text: `live ${text}` })),
+    ]
+    const probeLane = store.newLane('h2-probe', true)
+    const savedDeliveries = deliveriesSnapshot().slice()
+    store.history(probeLane, differentManifestTail)
+    const incomingSegCount = probeLane.segs.length
+    resetDeliveries()
+    // Restore exact pre-probe delivery state before exercising loadEarlier.
+    act(() => {
+      mount.history(baseTail)
+      seedDeliveries([{ path: '/w/seeded-only.pdf', name: 'seeded-only.pdf', size: 2048, media_type: 'application/pdf', download_path: '/dl/seeded' }])
+      noteEarlier('s1', 0, true, [])
+    })
+    expect(savedDeliveries.length).toBeGreaterThan(0)
+    expect(beforeSegCount).toBe(incomingSegCount)
+
+    const replaySpy = vi.spyOn(store, 'history')
+    const rpcCalls: Array<{ before?: number; limit?: number }> = []
+    await fakeGateway((_m: string, params: { before?: number; limit?: number }) => {
+      rpcCalls.push(params)
+      return Promise.resolve({
+        messages: differentManifestTail,
+        oldest_index: 20,
+        has_more: true,
+      })
+    })
+    await act(async () => { await loadEarlier(true) })
+    expect(rpcCalls).toEqual([{ session_id: 's1', before: 1e9, limit: 100 }])
+    expect(replaySpy).toHaveBeenCalled()
+    expect(deliveriesSnapshot().some((d) => d.name === 'report.md')).toBe(true)
+    expect(deliveriesSnapshot().some((d) => d.name === 'other.md')).toBe(false)
+    expect(deliveriesSnapshot().some((d) => d.name === 'seeded-only.pdf')).toBe(true)
+    expect(earlierSnapshot()).toMatchObject({ id: 's1', count: 0, paused: true, oldest: undefined })
+    expect(cachedEarlier('s1')).toEqual({ rows: [], has: true, oldest: undefined, earlierRows: 0 })
+
+    // 2. Successful cursor-free tail replay covering the existing suffix MUST preserve gateway-seeded shelf-only deliveries.
+    const coveredTail = [
+      { role: 'user' as const, text: 'earlier before report' },
+      { role: 'assistant' as const, text: 'earlier answer' },
+      ...baseTail,
+    ]
+    await fakeGateway((_m: string, params: { before?: number; limit?: number }) => {
+      rpcCalls.push(params)
+      return Promise.resolve({
+        messages: coveredTail,
+        oldest_index: 0,
+        has_more: false,
+      })
+    })
+    // Manual fallback click (loadEarlier(false)) unpauses after the earlier rejected auto-reload.
+    await act(async () => { await loadEarlier(false) })
+    replaySpy.mockRestore()
+    expect(deliveriesSnapshot().some((d) => d.name === 'report.md')).toBe(true)
+    expect(deliveriesSnapshot().some((d) => d.name === 'seeded-only.pdf')).toBe(true)
+    expect(deliveriesSnapshot().find((d) => d.name === 'seeded-only.pdf')).toMatchObject({
+      mediaType: 'application/pdf',
+      downloadPath: '/dl/seeded',
+    })
+    expect(mount.shownLane()!.segs[0]).toMatchObject({ kind: 'ask', body: 'earlier before report' })
+  })
+  describe('replay signature checks reject each mismatch independently (H2)', () => {
+    const tail = (over: { result?: string; files?: Array<Record<string, unknown>>; deliveredAt?: number } = {}): HistoryMessage[] => {
+      const md = manifest(['report.md']) as { raven_delivery: { files: Array<Record<string, unknown>>; delivered_at?: number } }
+      if (over.files) md.raven_delivery.files = over.files
+      if (over.deliveredAt !== undefined) md.raven_delivery.delivered_at = over.deliveredAt
+      return [
+        { role: 'user', text: 'deliver report turn' },
+        { role: 'assistant', text: '', tool_calls: [{ id: 'del-1', name: 'deliver_files', arguments: '{}' }] },
+        { role: 'tool', text: over.result ?? 'delivered', tool_call_id: 'del-1', name: 'deliver_files', metadata: md },
+        { role: 'assistant', text: 'Here is report.md' },
+        ...turns(5).map(({ role, text }) => ({ role, text: `live ${text}` })),
+      ]
+    }
+    const file = (patch: Record<string, unknown>): Array<Record<string, unknown>> => {
+      const f = (manifest(['report.md']) as { raven_delivery: { files: Array<Record<string, unknown>> } }).raven_delivery.files[0]!
+      return [{ ...f, ...patch }]
+    }
+    const html = (): string => $$('#stage .turn').map((t) => t.outerHTML).join('')
+    const baseOver = { deliveredAt: 1_700_000_001_000 }
+    const olderPrefix: HistoryMessage[] = [
+      { role: 'user', text: 'older prefix question' },
+      { role: 'assistant', text: 'older prefix answer' },
+    ]
+    it('prepends the older prefix when the replayed tail matches (matched control)', async () => {
+      vi.useFakeTimers()
+      resetDeliveries()
+      setCurrent('s1')
+      act(() => {
+        mount.history(tail(baseOver))
+        noteEarlier('s1', 0, true, [])
+      })
+      openTurns()
+      openRows()
+      expect($('#stage .tfold.open')?.textContent).toContain('delivered')
+      expect($('#stage')?.textContent).not.toContain('a different tool result')
+      const segs = mount.shownLane()!.segs.length
+      const rows = deliveriesSnapshot().map((d) => [d.name, d.title, d.description, d.downloadPath, d.when])
+      const rpc: Array<{ before?: number }> = []
+      await fakeGateway((_m: string, params: { before?: number }) => {
+        rpc.push(params)
+        return Promise.resolve({ messages: [...olderPrefix, ...tail(baseOver)], oldest_index: 20, has_more: true })
+      })
+      await act(async () => { await loadEarlier(true) })
+      expect(rpc).toEqual([expect.objectContaining({ before: 1e9, limit: 100 })])
+      expect(earlierSnapshot()).toMatchObject({
+        id: 's1',
+        count: olderPrefix.length + tail(baseOver).length,
+        paused: false,
+        oldest: 20,
+      })
+      expect(mount.shownLane()!.segs.length).toBeGreaterThan(segs)
+      expect(mount.shownLane()!.segs[0]).toMatchObject({ kind: 'ask', body: 'older prefix question' })
+      while (edge()) reach()
+      expect($('#stage .tfold.open')?.textContent).toContain('delivered')
+      expect($('#stage')?.textContent).toContain('older prefix question')
+      expect(deliveriesSnapshot().map((d) => [d.name, d.title, d.description, d.downloadPath, d.when])).toEqual(rows)
+    })
+    it.each([
+      ['tool result', { result: 'a different tool result' }],
+      ['manifest title', { files: file({ title: 'Other title' }) }],
+      ['manifest description', { files: file({ description: 'Other description' }) }],
+      ['manifest download url', { files: file({ download_path: '/files/download?token=other' }) }],
+      ['delivery timestamp (when)', { deliveredAt: 1_700_000_002_000 }],
+    ])('rejects a replay that differs only in its %s and keeps the rendered content', async (_n, over) => {
+      vi.useFakeTimers()
+      resetDeliveries()
+      setCurrent('s1')
+      act(() => {
+        mount.history(tail(baseOver))
+        noteEarlier('s1', 0, true, [])
+      })
+      openTurns()
+      openRows()
+      expect($('#stage .tfold.open')?.textContent).toContain('delivered')
+      expect($('#stage')?.textContent).not.toContain('a different tool result')
+      const before = html()
+      const segs = mount.shownLane()!.segs.length
+      const rows = deliveriesSnapshot().map((d) => [d.name, d.title, d.description, d.downloadPath, d.when])
+      const rpc: Array<{ before?: number }> = []
+      await fakeGateway((_m: string, params: { before?: number }) => {
+        rpc.push(params)
+        return Promise.resolve({ messages: [...olderPrefix, ...tail({ ...baseOver, ...over })], oldest_index: 20, has_more: true })
+      })
+      await act(async () => { await loadEarlier(true) })
+      expect(rpc).toEqual([expect.objectContaining({ before: 1e9, limit: 100 })])
+      expect(earlierSnapshot()).toMatchObject({ id: 's1', count: 0, paused: true, oldest: undefined })
+      expect(mount.shownLane()!.segs.length).toBe(segs)
+      expect(mount.shownLane()!.segs.some((s) => s.kind === 'ask' && s.body === 'older prefix question')).toBe(false)
+      openTurns()
+      openRows()
+      expect($('#stage .tfold.open')?.textContent).toContain('delivered')
+      expect($('#stage')?.textContent).not.toContain('a different tool result')
+      expect($('#stage')?.textContent).not.toContain('older prefix question')
+      expect(html()).toBe(before)
+      expect(deliveriesSnapshot().map((d) => [d.name, d.title, d.description, d.downloadPath, d.when])).toEqual(rows)
+    })
+    it('keeps gateway-seeded title, description, download url, missing and when when replay records the same path with sparser metadata', async () => {
+      vi.useFakeTimers()
+      resetDeliveries()
+      setCurrent('s1')
+      const live = turns(3).map(({ role, text }) => ({ role, text: `live ${text}` }))
+      act(() => {
+        mount.history(live)
+        seedDeliveries([{ path: '/w/report.md', name: 'report.md', title: 'Quarterly report', description: 'Seeded description', size: 12000, media_type: 'text/markdown', download_path: '/dl/seeded-report', missing: true }])
+        restoreDeliveries(deliveriesSnapshot().map((d) => ({ ...d, when: 1_700_000_005_000 })))
+        noteEarlier('s1', live.length, true, live)
+      })
+      expect(deliveriesSnapshot().find((d) => d.path === '/w/report.md')).toMatchObject({ title: 'Quarterly report', missing: true, when: 1_700_000_005_000 })
+      const sparse = [{ path: '/w/report.md', name: 'report.md', size: 12000, media_type: 'text/markdown' }]
+      const firstReplay = [...tail({ files: sparse }).slice(0, 4), ...live]
+      const replay = vi.spyOn(store, 'history')
+      await fakeGateway(() => Promise.resolve({ messages: firstReplay, oldest_index: 0, has_more: false }))
+      await act(async () => { await loadEarlier(true) })
+      expect(replay).toHaveReturnedWith(true)
+      expect(mount.shownLane()!.segs[0]).toMatchObject({ kind: 'ask', body: 'deliver report turn' })
+      const rows = deliveriesSnapshot().filter((d) => d.path === '/w/report.md')
+      expect(rows).toHaveLength(1)
+      expect(rows[0]!.turn).not.toBeNull()
+      expect(rows[0]).toMatchObject({
+        title: 'Quarterly report',
+        description: 'Seeded description',
+        downloadPath: '/dl/seeded-report',
+        missing: true,
+        when: 1_700_000_005_000,
+      })
+    })
+    it('preserves previously merged gateway-seeded metadata across a second full replay with 1 visible delivery row', async () => {
+      vi.useFakeTimers()
+      resetDeliveries()
+      setCurrent('s1')
+      const live = turns(3).map(({ role, text }) => ({ role, text: `live ${text}` }))
+      const sparse = [{ path: '/w/report.md', name: 'report.md', size: 12000, media_type: 'text/markdown' }]
+      const firstDeliveryTurn = tail({ files: sparse }).slice(0, 4)
+      const secondPrefix: HistoryMessage[] = [
+        { role: 'user', text: 'even older before sparse delivery' },
+        { role: 'assistant', text: 'even older answer' },
+      ]
+      act(() => {
+        mount.history(live)
+        seedDeliveries([{ path: '/w/report.md', name: 'report.md', title: 'Quarterly report', description: 'Seeded description', size: 12000, media_type: 'text/markdown', download_path: '/dl/seeded-report', missing: true }])
+        restoreDeliveries(deliveriesSnapshot().map((d) => ({ ...d, when: 1_700_000_005_000 })))
+        noteEarlier('s1', live.length, true, live)
+      })
+      const replay = vi.spyOn(store, 'history')
+      await fakeGateway(() => Promise.resolve({ messages: [...firstDeliveryTurn, ...live], oldest_index: 0, has_more: true }))
+      await act(async () => { await loadEarlier(true) })
+      expect(replay).toHaveReturnedWith(true)
+      expect(mount.shownLane()!.segs[0]).toMatchObject({ kind: 'ask', body: 'deliver report turn' })
+      const firstRows = deliveriesSnapshot().filter((d) => d.path === '/w/report.md')
+      expect(firstRows).toHaveLength(1)
+      expect(firstRows[0]!.turn).not.toBeNull()
+      expect(firstRows[0]).toMatchObject({
+        title: 'Quarterly report',
+        description: 'Seeded description',
+        downloadPath: '/dl/seeded-report',
+        missing: true,
+        when: 1_700_000_005_000,
+      })
+
+      let accepted = false
+      act(() => { accepted = mount.history([...secondPrefix, ...firstDeliveryTurn, ...live], true) })
+      expect(accepted).toBe(true)
+      expect(mount.shownLane()!.segs[0]).toMatchObject({ kind: 'ask', body: 'even older before sparse delivery' })
+      expect(mount.shownLane()!.segs.filter((s) => s.kind === 'arts')).toHaveLength(1)
+      const rows = deliveriesSnapshot().filter((d) => d.path === '/w/report.md')
+      expect(rows).toHaveLength(1)
+      expect(rows[0]!.turn).not.toBeNull()
+      expect(rows[0]).toMatchObject({
+        title: 'Quarterly report',
+        description: 'Seeded description',
+        downloadPath: '/dl/seeded-report',
+        missing: true,
+        when: 1_700_000_005_000,
+      })
+    })
+  })
+  it('drops misaligned parked host without leaking deliveries on fold-cut eviction and reloads cleanly via switchTo (H4)', async () => {
+    vi.useFakeTimers()
+    resetDeliveries()
+    const railRows = [
+      { id: 's-fold', title: 'Fold Session', status: null },
+      { id: 's-active', title: 'Active Session', status: null },
+    ]
+    setSources({
+      rail: {
+        snapshot: () => ({ rows: railRows, current: null, loading: false, error: null }),
+        subscribe: () => () => {},
+        replace: () => {},
+        open: () => {},
+        draw: () => {},
+        endRename: () => {},
+      } as never,
+    })
+    document.body.innerHTML = '<div id="split"></div><button id="wsWide"></button><button id="wsBtn"></button><span id="wsBdg"></span><div id="wsTabs"></div><div id="title"></div><div id="flash"></div><textarea id="ta"></textarea><div id="scroll"><div class="col" id="stage"></div></div>'
+
+    // Build s-fold with >TAIL rows where the slice(-TAIL) cut lands INSIDE a tool fold whose dropped half has a file delivery!
+    const prefixTurns = turns(60).map(({ role, text }) => ({ role, text: `fold-prefix ${text}` }))
+    const splitFoldTail: HistoryMessage[] = [
+      { role: 'user', text: 'fold question' },
+      { role: 'assistant', text: '', tool_calls: [{ id: 'del-leak', name: 'deliver_files', arguments: '{}' }] },
+      { role: 'tool', text: 'delivered leaked', tool_call_id: 'del-leak', name: 'deliver_files', metadata: manifest(['leaked-from-inactive.pdf']) },
+      { role: 'assistant', text: '', tool_calls: [{ id: 't2', name: 'read', arguments: '{}' }] },
+      { role: 'tool', text: 'out 2', tool_call_id: 't2', name: 'read' },
+      { role: 'assistant', text: 'fold final answer' },
+      { role: 'user', text: 'retained question' },
+      { role: 'assistant', text: '', tool_calls: [{ id: 'del-keep', name: 'deliver_files', arguments: '{}' }] },
+      { role: 'tool', text: 'delivered retained', tool_call_id: 'del-keep', name: 'deliver_files', metadata: manifest(['retained-after-cut.pdf']) },
+      { role: 'assistant', text: 'retained answer' },
+      ...turns(TAIL / 2 - 3).slice(0, TAIL - 7).map(({ role, text }) => ({ role, text: `fold-tail ${text}` })),
+    ]
+    // Verify the exact slice(-TAIL) boundary lands on assistant tool-call `t2` (mid-fold, NOT a user opener).
+    const allFold: HistoryMessage[] = [...prefixTurns, ...splitFoldTail]
+    expect(allFold.slice(-TAIL)[0]).toMatchObject({ role: 'assistant', tool_calls: [{ id: 't2', name: 'read', arguments: '{}' }] })
+
+    const activeRows = turns(150).map(({ role, text }) => ({ role, text: `active ${text}` }))
+    const asksText = (): string[] => [...document.querySelectorAll('#stage [data-ask] .msg.me')].map((el) => el.textContent ?? '')
+    const calls: Array<{ session_id?: string; before?: number; limit?: number }> = []
+    let foldReturnShortTail = false
+    await fakeGateway((method: string, params: { session_id?: string; before?: number; limit?: number }) => {
+      if (method === 'session.resume') {
+        calls.push(params)
+        if (params.session_id === 's-fold') {
+          if (params.before !== undefined) {
+            return Promise.resolve({ session_id: 's-fold', info: {}, messages: allFold, total_messages: allFold.length, oldest_index: 0, has_more: false })
+          }
+          const slice = foldReturnShortTail ? allFold.slice(-TAIL) : allFold
+          return Promise.resolve({
+            session_id: 's-fold',
+            info: {},
+            messages: slice,
+            total_messages: allFold.length,
+            oldest_index: allFold.length - slice.length,
+            has_more: allFold.length > slice.length,
+          })
+        }
+        return Promise.resolve({
+          session_id: 's-active',
+          info: {},
+          messages: activeRows,
+          total_messages: activeRows.length,
+          oldest_index: 0,
+          has_more: false,
+        })
+      }
+      if (method === 'turn.subscribe') return Promise.resolve({ subscription_id: `sub:${params.session_id}`, running: false })
+      return Promise.resolve({})
+    })
+
+    // 1. Open s-fold via real switchTo and mark busy so switching to s-active parks s-fold's host.
+    setCurrent('s-fold')
+    await act(async () => { await sessionRegistry.switchTo(railRows[0] as never) })
+    composerTurn.dispatch({ type: 'stream', cancellable: true })
+
+    // 2. Switch to s-active (parks s-fold and resets active deliveries to s-active's own shelf).
+    setCurrent('s-active')
+    await act(async () => { await sessionRegistry.switchTo(railRows[1] as never) })
+    expect(sessionRegistry.parked('s-fold')?.host).toBeTruthy()
+    expect(deliveriesSnapshot().some((d) => d.name === 'leaked-from-inactive.pdf')).toBe(false)
+
+    // The parked turn finishes: only a settled conversation is evictable (in-flight ones are guarded).
+    sessionRegistry.parked('s-fold')!.dispatch({ type: 'idle' })
+    // 3. Push active s-active memory weight so s-fold undergoes PARTIAL eviction (not full eviction) across the tool fold boundary.
+    const fillerActive = turns((BUDGET - allFold.length + 20) / 2).map(({ role, text }) => ({ role, text: `fill ${text}` }))
+    act(() => { noteEarlier('s-active', fillerActive.length, true, fillerActive, 0) })
+
+    // Zero leakage from inactive s-fold's dropped delivery manifest into active s-active's deliveries store!
+    expect(deliveriesSnapshot().some((d) => d.name === 'leaked-from-inactive.pdf')).toBe(false)
+    expect(deliveriesSnapshot().some((d) => d.name === 'retained-after-cut.pdf')).toBe(false)
+    // Misaligned parked host was dropped AND cursor was cleared (rows emptied, oldest cleared) so revisit won't splice wrong boundaries.
+    expect(sessionRegistry.parked('s-fold')).toBeUndefined()
+    expect(cachedEarlier('s-fold')).toEqual({ rows: [], has: true })
+    expect(cachedEarlier('s-fold')?.oldest).toBeUndefined()
+
+    // 4. Revisit s-fold via real switchTo: performs a clean cursor-free reload from server and preserves t2 / out 2!
+    composerTurn.dispatch({ type: 'idle' })
+    foldReturnShortTail = true
+    calls.length = 0
+    setCurrent('s-fold')
+    await act(async () => { await sessionRegistry.switchTo(railRows[0] as never) })
+    expect(calls[0]).toEqual({ session_id: 's-fold' })
+    const foldSegs = mount.shownLane()!.segs
+    const foldCalls = foldSegs.flatMap((s) => s.kind === 'fold' ? s.steps.flatMap((st) => st.calls) : s.kind === 'step' ? s.calls : [])
+    expect(foldCalls.some((c) => c.name === 'read' && c.res === 'out 2')).toBe(true)
+    expect(foldSegs.some((s) => s.kind === 'answer' && s.text === 'fold final answer')).toBe(true)
+
+    // 5. Rejected cursor-free tail reload on s-fold (mismatching existing lane) must NOT commit a mismatched cursor.
+    act(() => {
+      clearEarlierCursor('s-fold')
+      noteEarlier('s-fold', 0, true, [])
+    })
+    await fakeGateway((method: string, params: { session_id?: string; before?: number; limit?: number }) => {
+      if (method === 'session.resume') {
+        calls.push(params)
+        return Promise.resolve({
+          session_id: 's-fold',
+          info: {},
+          messages: turns(5).map(({ role, text }) => ({ role, text: `unrelated ${text}` })),
+          oldest_index: 50,
+          has_more: true,
+        })
+      }
+      return Promise.resolve({})
+    })
+    const prevSnapshot = earlierSnapshot()
+    const laneBefore = mount.shownLane()!
+    const laneSig = (): string => JSON.stringify(laneBefore.segs.map((g) => [g.id, g.kind]))
+    const answersOf = (): string[] => laneBefore.segs.filter((s) => s.kind === 'answer').map((s) => s.text)
+    const toolResultsOf = (): Array<[string, string]> => laneBefore.segs
+      .flatMap((s) => s.kind === 'fold' ? s.steps.flatMap((st) => st.calls) : s.kind === 'step' ? s.calls : [])
+      .map((c) => [c.name, c.res])
+    const domAnswers = (): string[] => [...document.querySelectorAll('#stage [data-answer]')].map((el) => el.textContent ?? '')
+    while (edge()) reach()
+    openTurns()
+    openRows()
+    const sigBefore = laneSig()
+    const asksBefore = asksText()
+    const answersBefore = answersOf()
+    const domAnswersBefore = domAnswers()
+    const toolResultsBefore = toolResultsOf()
+    expect(answersBefore).toContain('fold final answer')
+    expect(toolResultsBefore).toContainEqual(['read', 'out 2'])
+    expect($('#stage')?.textContent).toContain('out 2')
+    calls.length = 0
+    await act(async () => { await loadEarlier(true) })
+    expect(calls).toEqual([{ session_id: 's-fold', before: 1e9, limit: 100 }])
+    expect(mount.shownLane()).toBe(laneBefore)
+    expect(laneSig()).toBe(sigBefore)
+    expect(asksText()).toEqual(asksBefore)
+    expect(answersOf()).toEqual(answersBefore)
+    expect(domAnswers()).toEqual(domAnswersBefore)
+    expect(toolResultsOf()).toEqual(toolResultsBefore)
+    openTurns()
+    openRows()
+    expect($('#stage')?.textContent).toContain('fold final answer')
+    expect($('#stage')?.textContent).toContain('out 2')
+    expect($('#stage')?.textContent).not.toContain('unrelated')
+    expect(earlierSnapshot()).toMatchObject({ id: 's-fold', count: prevSnapshot.count, oldest: undefined, paused: true })
+    expect(cachedEarlier('s-fold')).toEqual({ rows: [], has: true, oldest: undefined, earlierRows: 0 })
+  })
+  describe('eviction safety and cursor-loaded deliveries', () => {
+    const rail = (ids: string[]) => ids.map((id) => ({ id, title: id, status: null }))
+    const shell = (rows: Array<{ id: string; title: string; status: null }>): void => {
+      setSources({
+        rail: {
+          snapshot: () => ({ rows, current: null, loading: false, error: null }),
+          subscribe: () => () => {}, replace: () => {}, open: () => {}, draw: () => {}, endRename: () => {},
+        } as never,
+      })
+      document.body.innerHTML = '<div id="split"></div><button id="wsWide"></button><button id="wsBtn"></button><span id="wsBdg"></span><div id="wsTabs"></div><div id="title"></div><div id="flash"></div><textarea id="ta"></textarea><div id="scroll"><div class="col" id="stage"></div></div>'
+    }
+    const rowsOf = (prefix: string, n: number): HistoryMessage[] => Array.from({ length: n }, (_, i) => ({
+      role: (i % 2 === 0 ? 'user' : 'assistant') as 'user' | 'assistant', text: `${prefix} ${String(i).padStart(4, '0')}`,
+    }))
+    const serve = (byId: Record<string, HistoryMessage[]>) => fakeGateway((method: string, params: { session_id?: string }) => {
+      if (method === 'session.resume') {
+        const m = byId[params.session_id ?? ''] ?? []
+        return Promise.resolve({ session_id: params.session_id, info: {}, messages: m, total_messages: m.length, oldest_index: 0, has_more: false })
+      }
+      if (method === 'turn.subscribe') return Promise.resolve({ subscription_id: 'sub', running: false })
+      return Promise.resolve({})
+    })
+    it('never drops or clears a parked conversation that is streaming or holds buffered events (a)', async () => {
+      vi.useFakeTimers()
+      resetDeliveries()
+      const r = rail(['s-live', 's-other'])
+      shell(r)
+      await serve({ 's-live': rowsOf('live', 400), 's-other': rowsOf('other', 400) })
+      setCurrent('s-live')
+      await act(async () => { await sessionRegistry.switchTo(r[0] as never) })
+      composerTurn.dispatch({ type: 'stream', cancellable: true })
+      setCurrent('s-other')
+      await act(async () => { await sessionRegistry.switchTo(r[1] as never) })
+      const rt = sessionRegistry.parked('s-live')!
+      const host = rt.host
+      expect(host).toBeTruthy()
+      // Streaming: memory pressure from the active conversation must not touch it.
+      act(() => { noteEarlier('s-other', BUDGET, true, rowsOf('fill', BUDGET) as never, 0) })
+      expect(sessionRegistry.parked('s-live')?.host).toBe(host)
+      expect(rt.events).not.toBeNull()
+      expect(cachedEarlier('s-live')!.rows).toHaveLength(400)
+      // Phase settled but a frame is still buffered: still protected, events intact.
+      rt.dispatch({ type: 'idle' })
+      rt.events = [{ type: 'late-frame' }]
+      act(() => { noteEarlier('s-other', BUDGET, true, rowsOf('fill', BUDGET) as never, 0) })
+      expect(sessionRegistry.parked('s-live')?.host).toBe(host)
+      expect(rt.events).toEqual([{ type: 'late-frame' }])
+      expect(cachedEarlier('s-live')!.rows).toHaveLength(400)
+    })
+    it('keeps a clean cut with a Products card before the cut aligned, with no duplicate prepend (b)', async () => {
+      vi.useFakeTimers()
+      resetDeliveries()
+      const r = rail(['s-clean', 's-act'])
+      shell(r)
+      const head: HistoryMessage[] = [
+        { role: 'user', text: 'clean deliver question' },
+        { role: 'assistant', text: '', tool_calls: [{ id: 'cd', name: 'deliver_files', arguments: '{}' }] },
+        { role: 'tool', text: 'delivered', tool_call_id: 'cd', name: 'deliver_files', metadata: manifest(['before-cut.pdf']) },
+        { role: 'assistant', text: 'clean deliver answer' },
+      ]
+      const clean = [...head, ...rowsOf('clean', 346)]
+      expect(clean.slice(-TAIL)[0]!.role).toBe('user')
+      await serve({ 's-clean': clean, 's-act': rowsOf('act', 400) })
+      setCurrent('s-clean')
+      await act(async () => { await sessionRegistry.switchTo(r[0] as never) })
+      composerTurn.dispatch({ type: 'stream', cancellable: true })
+      setCurrent('s-act')
+      await act(async () => { await sessionRegistry.switchTo(r[1] as never) })
+      sessionRegistry.parked('s-clean')!.dispatch({ type: 'idle' })
+      act(() => { noteEarlier('s-act', BUDGET - 100, true, rowsOf('fill', BUDGET - 100) as never, 0) })
+      const host = sessionRegistry.parked('s-clean')?.host
+      expect(host).toBeTruthy()
+      expect(cachedEarlier('s-clean')!.rows).toHaveLength(TAIL)
+      expect(cachedEarlier('s-clean')!.rows[0]!.text).toBe(clean.slice(-TAIL)[0]!.text)
+      const asksIn = [...host!.querySelectorAll('[data-ask] .msg.me')].map((el) => el.textContent)
+      expect(asksIn[0]).toBe(cachedEarlier('s-clean')!.rows[0]!.text)
+      expect(new Set(asksIn).size).toBe(asksIn.length)
+      expect(deliveriesSnapshot().some((d) => d.name === 'before-cut.pdf')).toBe(false)
+    })
+    it('renders a Products card from cursor-loaded older history under its own turn (c)', async () => {
+      vi.useFakeTimers()
+      resetDeliveries()
+      setCurrent('s1')
+      const tail = turns(5).map(({ role, text }) => ({ role, text: `live ${text}` }))
+      const older: HistoryMessage[] = [
+        { role: 'user', text: 'older deliver question' },
+        { role: 'assistant', text: '', tool_calls: [{ id: 'od', name: 'deliver_files', arguments: '{}' }] },
+        { role: 'tool', text: 'delivered', tool_call_id: 'od', name: 'deliver_files', metadata: manifest(['older-card.md']) },
+        { role: 'assistant', text: 'older deliver answer' },
+      ]
+      act(() => {
+        mount.history(tail)
+        noteEarlier('s1', tail.length, true, tail, 4)
+      })
+      const tailAsks = tail.filter((m) => m.role === 'user').map((m) => m.text)
+      const tailAnswers = tail.filter((m) => m.role === 'assistant').map((m) => m.text)
+      const rpc: Array<{ session_id?: string; before?: number; limit?: number }> = []
+      await fakeGateway((method: string, params: { session_id?: string; before?: number; limit?: number }) => {
+        if (method === 'session.resume') rpc.push(params)
+        return Promise.resolve({ messages: older, oldest_index: 0, has_more: false })
+      })
+      await act(async () => { await loadEarlier(true) })
+      expect(rpc).toEqual([{ session_id: 's1', before: 4, limit: 100 }])
+      expect(deliveriesSnapshot().filter((d) => d.name === 'older-card.md')).toHaveLength(1)
+      while (edge()) reach()
+      const cards = $$('#stage .atile .nm')
+      expect(cards.map((n) => n.textContent)).toEqual(['older-card.md'])
+      const all = $$('#stage .turn')
+      const ownerIdx = all.indexOf((cards[0] as HTMLElement).closest('.turn')!)
+      const asker = all.slice(0, ownerIdx + 1).reverse().find((t) => t.classList.contains('me'))
+      expect(asker?.textContent).toContain('older deliver question')
+      const renderedAsks = $$('#stage [data-ask] .msg.me').map((el) => el.textContent ?? '')
+      const renderedAnswers = $$('#stage [data-answer]').map((el) => el.textContent ?? '')
+      expect(renderedAsks).toEqual(['older deliver question', ...tailAsks])
+      expect(renderedAnswers.map((t) => t.trim())).toEqual(['older deliver answer', ...tailAnswers])
+    })
+    it('renders a cursor-loaded prior turn Products card before an origin-only cron notice and subsequent ask (d)', async () => {
+      vi.useFakeTimers()
+      resetDeliveries()
+      setCurrent('s1')
+      const tail = turns(3).map(({ role, text }) => ({ role, text: `live ${text}` }))
+      const older: HistoryMessage[] = [
+        { role: 'user', text: 'deliver before cron' },
+        { role: 'assistant', text: '', tool_calls: [{ id: 'cron-d1', name: 'deliver_files', arguments: '{}' }] },
+        { role: 'tool', text: 'delivered', tool_call_id: 'cron-d1', name: 'deliver_files', metadata: manifest(['before-cron.md']) },
+        { role: 'assistant', text: 'delivered report' },
+        { role: 'user', origin: 'cron', text: 'Daily check reminder' },
+        { role: 'assistant', text: 'cron ack' },
+        { role: 'user', text: 'normal ask after cron' },
+        { role: 'assistant', text: 'normal answer after cron' },
+      ]
+      act(() => {
+        mount.history(tail)
+        noteEarlier('s1', tail.length, true, tail, older.length)
+      })
+      const rpc: Array<{ session_id?: string; before?: number; limit?: number }> = []
+      await fakeGateway((method: string, params: { session_id?: string; before?: number; limit?: number }) => {
+        if (method === 'session.resume') rpc.push(params)
+        return Promise.resolve({ messages: older, oldest_index: 0, has_more: false })
+      })
+      await act(async () => { await loadEarlier(true) })
+      expect(rpc).toEqual([{ session_id: 's1', before: older.length, limit: 100 }])
+      expect(deliveriesSnapshot().filter((d) => d.name === 'before-cron.md')).toHaveLength(1)
+      while (edge()) reach()
+      const segs = mount.shownLane()!.segs
+      expect(segs.filter((s) => s.kind === 'arts')).toHaveLength(1)
+      const ownerSegIdx = segs.findIndex((s) => s.kind === 'ask' && s.body === 'deliver before cron')
+      const artsSegIdx = segs.findIndex((s) => s.kind === 'arts')
+      const cronSegIdx = segs.findIndex((s) => s.kind === 'ask' && s.auto?.origin === 'cron')
+      const normalAskSegIdx = segs.findIndex((s) => s.kind === 'ask' && s.body === 'normal ask after cron')
+      expect(ownerSegIdx).toBeGreaterThanOrEqual(0)
+      expect(artsSegIdx).toBeGreaterThan(ownerSegIdx)
+      expect(cronSegIdx).toBeGreaterThan(artsSegIdx)
+      expect(normalAskSegIdx).toBeGreaterThan(cronSegIdx)
+
+      const cards = $$('#stage .atile .nm')
+      expect(cards.map((n) => n.textContent)).toEqual(['before-cron.md'])
+      const all = $$('#stage .turn')
+      const ownerTurnIdx = all.findIndex((t) => t.classList.contains('me') && (t.textContent ?? '').includes('deliver before cron'))
+      const cardTurnIdx = all.indexOf((cards[0] as HTMLElement).closest('.turn')!)
+      const cronTurnIdx = all.findIndex((t) => !!t.querySelector('.msg.me[data-auto="true"]'))
+      const normalTurnIdx = all.findIndex((t) => t.classList.contains('me') && (t.textContent ?? '').includes('normal ask after cron'))
+      expect(ownerTurnIdx).toBeGreaterThanOrEqual(0)
+      expect(cardTurnIdx).toBeGreaterThan(ownerTurnIdx)
+      expect(cronTurnIdx).toBeGreaterThan(cardTurnIdx)
+      expect(normalTurnIdx).toBeGreaterThan(cronTurnIdx)
+      const tailAsks = tail.filter((m) => m.role === 'user').map((m) => m.text)
+      expect($$('#stage [data-ask] .msg.me:not([data-auto="true"])').map((el) => el.textContent ?? '')).toEqual([
+        'deliver before cron',
+        'normal ask after cron',
+        ...tailAsks,
+      ])
+    })
+  })
+  it('keeps anchor stability and suppresses arrival animations on answer, top-level step, and open-fold child steps (H3)', async () => {
+    vi.useFakeTimers()
+    setCurrent('s1')
+    const sc = scroller()
+    size(3000, 500, 200)
+    sc.getBoundingClientRect = () => ({ top: 0, bottom: 500 }) as DOMRect
+    // Initial slice starts mid-turn with an opener-less turn containing a fold (with child steps),
+    // an assistant answer, and a later turn whose work stays an un-folded top-level step (single tool call, no closing answer).
+    const splitTail = [
+      { role: 'assistant' as const, text: 'fold step thought', tool_calls: [{ id: 'f1', name: 'read', arguments: '{}' }] },
+      { role: 'tool' as const, text: 'fold out 1', tool_call_id: 'f1', name: 'read' },
+      { role: 'assistant' as const, text: 'split turn answer body' },
+      { role: 'user' as const, text: 'later question' },
+      { role: 'assistant' as const, text: 'top step narration', tool_calls: [{ id: 's-top', name: 'read', arguments: '{}' }] },
+      { role: 'tool' as const, text: 'top step out', tool_call_id: 's-top', name: 'read' },
+    ]
+    act(() => {
+      mount.history(splitTail)
+      // Also attach a live top-level StepData on the lane (as happens when a turn has an open top-level step)
+      // so both a top-level StepView AND an open-fold child StepView are present in the DOM.
+      const topStep = store.newStep(mount.shownLane()!)
+      topStep.setSay('live top-level step')
+      noteEarlier('s1', splitTail.length, true, splitTail, 2)
+    })
+    // Open the fold so its child StepView renders in the DOM before prepend/replay.
+    const foldBtn = sc.querySelector<HTMLButtonElement>('#stage .tfh')!
+    expect(foldBtn).toBeTruthy()
+    act(() => { foldBtn.click() })
+    expect(mount.shownLane()!.segs.some((s) => s.kind === 'fold' && s.open)).toBe(true)
+    expect(mount.shownLane()!.segs.some((s) => s.kind === 'step')).toBe(true)
+
+    // A specific top-level step, identified BEFORE the replay: that exact step must survive it, marked seen.
+    const topStepBefore = sc.querySelector<HTMLElement>('#stage .msg.ai > .step')!
+    expect(topStepBefore).toBeTruthy()
+    const topStepId = topStepBefore.dataset.segId!
+    expect(topStepId).toBeTruthy()
+    expect(mount.shownLane()!.segs.find((s) => String(s.id) === topStepId)).toMatchObject({ kind: 'step' })
+    sc.scrollTop = 200
+    const turnWrapper = sc.querySelector<HTMLElement>('#stage .turn.ai')!
+    const answerEl = sc.querySelector<HTMLElement>('#stage [data-answer]')!
+    const segId = answerEl.dataset.segId
+    expect(turnWrapper).toBeTruthy()
+    expect(segId).toBeTruthy()
+    expect(segId).toBe(answerEl.dataset.answer)
+    let answerOffset = 280
+    sc.scrollTo = ((opts?: ScrollToOptions | number) => {
+      if (typeof opts === 'object' && opts && typeof opts.top === 'number') sc.scrollTop = opts.top
+    }) as typeof sc.scrollTo
+
+    const olderOpener: HistoryMessage[] = [{ role: 'user', text: 'split turn opener question' }]
+    await fakeGateway(() => Promise.resolve({ messages: olderOpener, oldest_index: 0, has_more: false }))
+    const origGetRect = HTMLElement.prototype.getBoundingClientRect
+    const rectSpy = vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+      if (this.dataset?.segId === segId || this.classList?.contains('ai')) {
+        return { top: answerOffset - sc.scrollTop, bottom: answerOffset - sc.scrollTop + 60 } as DOMRect
+      }
+      return origGetRect.call(this)
+    })
+    const topBefore = answerEl.getBoundingClientRect().top
+    const origPrepend = store.prependHistory
+    const spy = vi.spyOn(store, 'prependHistory').mockImplementation((...args) => {
+      origPrepend(...args)
+      // Shift answerOffset by +120px while leaving sc.scrollHeight unchanged (3000) to prove anchor came from [data-seg-id], not scrollHeight fallback!
+      answerOffset += 120
+    })
+    await act(async () => { await loadEarlier(true) })
+    spy.mockRestore()
+    rectSpy.mockRestore()
+
+    const surviving = sc.querySelector<HTMLElement>(`#stage [data-seg-id="${segId}"]`)!
+    expect(surviving).toBeTruthy()
+    expect(surviving.getAttribute('data-promoted')).toBe('1')
+    const foldStepEls = [...sc.querySelectorAll<HTMLElement>('#stage .tfb .step')]
+    const topStepEls = [...sc.querySelectorAll<HTMLElement>('#stage .msg.ai > .step')]
+    expect(foldStepEls.length).toBeGreaterThan(0)
+    expect(topStepEls.length).toBeGreaterThan(0)
+    expect(foldStepEls.every((el) => el.getAttribute('data-seen') === '1')).toBe(true)
+    expect(topStepEls.every((el) => el.getAttribute('data-seen') === '1')).toBe(true)
+    const topStepAfter = sc.querySelector<HTMLElement>(`#stage .msg.ai > .step[data-seg-id="${topStepId}"]`)
+    expect(topStepAfter).toBeTruthy()
+    expect(topStepAfter!.getAttribute('data-seen')).toBe('1')
+    expect(sc.scrollTop).toBe(200 + 120)
+    expect(answerOffset - sc.scrollTop).toBe(topBefore)
+    expect(mount.shownLane()!.segs[0]).toMatchObject({ kind: 'ask', body: 'split turn opener question' })
+
+    // Also verify preserved-window replay (`mount.history(..., true)`) sets data-promoted and data-seen
+    // on the retained answer, a specific retained top-level step, and open-fold child StepViews.
+    const replayTail: HistoryMessage[] = [
+      { role: 'user', text: 'split turn opener question' },
+      { role: 'assistant', text: '', tool_calls: [{ id: 'f-top', name: 'read', arguments: '{}' }] },
+      { role: 'tool', text: 'top step out', tool_call_id: 'f-top', name: 'read' },
+      { role: 'user', text: 'mid-turn nudge', mid_turn: true },
+      { role: 'assistant', text: 'fold step thought', tool_calls: [{ id: 'f1', name: 'read', arguments: '{}' }] },
+      { role: 'tool', text: 'fold out 1', tool_call_id: 'f1', name: 'read' },
+      { role: 'assistant', text: 'split turn answer body' },
+    ]
+    act(() => { mount.history(replayTail) })
+    const foldBtn2 = sc.querySelector<HTMLButtonElement>('#stage .tfh')!
+    expect(foldBtn2).toBeTruthy()
+    act(() => { foldBtn2.click() })
+    const answerEl2 = sc.querySelector<HTMLElement>('#stage [data-answer]')!
+    const segId2 = answerEl2.dataset.segId!
+    const replayTopStepBefore = sc.querySelector<HTMLElement>('#stage .msg.ai > .step')!
+    expect(replayTopStepBefore).toBeTruthy()
+    const replayTopStepId = replayTopStepBefore.dataset.segId!
+    expect(replayTopStepId).toBeTruthy()
+    expect(mount.shownLane()!.segs.find((s) => String(s.id) === replayTopStepId)).toMatchObject({ kind: 'step' })
+    const replayed: HistoryMessage[] = [
+      { role: 'user', text: 'even earlier question' },
+      { role: 'assistant', text: 'even earlier answer' },
+      ...replayTail,
+    ]
+    expect(mount.shownLane()!.segs[0]).toMatchObject({ kind: 'ask', body: 'split turn opener question' })
+    act(() => { expect(mount.history(replayed, true)).toBe(true) })
+    expect(mount.shownLane()!.segs[0]).toMatchObject({ kind: 'ask', body: 'even earlier question' })
+    expect(mount.shownLane()!.segs.some((s) => s.kind === 'answer' && s.text === 'even earlier answer')).toBe(true)
+    const replayedAnswer = sc.querySelector<HTMLElement>(`#stage [data-seg-id="${segId2}"]`)!
+    expect(replayedAnswer).toBeTruthy()
+    expect(replayedAnswer.getAttribute('data-promoted')).toBe('1')
+    const replayTopStepAfter = sc.querySelector<HTMLElement>(`#stage .msg.ai > .step[data-seg-id="${replayTopStepId}"]`)
+    expect(replayTopStepAfter).toBeTruthy()
+    expect(replayTopStepAfter!.getAttribute('data-seen')).toBe('1')
+    const replayedFoldSteps = [...sc.querySelectorAll<HTMLElement>('#stage .tfb .step')]
+    expect(replayedFoldSteps.length).toBeGreaterThan(0)
+    expect(replayedFoldSteps.every((el) => el.getAttribute('data-seen') === '1')).toBe(true)
+  })
+  it('tracks the turn containing viewport top across the 200-row cutoff and handles opener-less leading turns (H1)', async () => {
+    vi.useFakeTimers()
+    setCurrent('s1')
+    // Construct 400 rows where turn 0 (offset 0, <200) is a huge tool-heavy turn spanning 240 rows,
+    // and turn 1 starts at row offset 240 (>200), followed by short turns up to row 399.
+    const rows: Array<{ role: 'user' | 'assistant' | 'tool'; text: string; tool_calls?: Array<{ id: string; name: string; arguments: string }>; tool_call_id?: string; name?: string }> = [
+      { role: 'user', text: 'huge tool turn question' },
+    ]
+    for (let k = 0; k < 119; k += 1) {
+      rows.push({ role: 'assistant', text: '', tool_calls: [{ id: `c${k}`, name: 'read', arguments: '{}' }] })
+      rows.push({ role: 'tool', text: `tool out ${k}`, tool_call_id: `c${k}`, name: 'read' })
+    }
+    rows.push({ role: 'assistant', text: 'huge tool turn answer' })
+    // Turn 1 starts at row index 240 (>200 lookahead cutoff!).
+    for (let j = 0; j < 80; j += 1) {
+      rows.push({ role: 'user', text: `later q ${j}` })
+      rows.push({ role: 'assistant', text: `later a ${j}` })
+    }
+    const calls: Array<{ before?: number; limit?: number }> = []
+    await fakeGateway((method: string, params: { before?: number; limit?: number }) => {
+      if (method === 'session.resume') {
+        calls.push(params)
+        return Promise.resolve({ messages: rows.slice(0, 100), oldest_index: 100, has_more: true })
+      }
+      return Promise.resolve({})
+    })
+    act(() => {
+      noteEarlier('s1', rows.length, true, rows, 200)
+      mount.history(rows)
+    })
+    while (edge()) reach()
+    const sc = scroller()
+    size(20000, 500, 8000)
+    sc.getBoundingClientRect = () => ({ top: 0, bottom: 500 }) as DOMRect
+    const askEls = [...sc.querySelectorAll<HTMLElement>('[data-ask]')]
+    // 1. Viewport sits at turn 1 (offset 240 > 200): NO prefetch should fire.
+    askEls.forEach((el, idx) => {
+      const top = idx === 0 ? -5000 : (idx - 1) * 80
+      el.getBoundingClientRect = () => ({ top, bottom: top + 30 }) as DOMRect
+    })
+    act(() => { sc.dispatchEvent(new Event('scroll')) })
+    await act(async () => { await vi.advanceTimersByTimeAsync(500) })
+    expect(calls).toHaveLength(0)
+
+    // 2. Scroll upward so viewport top sits inside turn 0 (offset 0 < 200, opener at -1200) while turn 1 (offset 240 > 200) starts below viewport top (+200).
+    // If track() wrongly picked turn 1 (first opener with bottom > 0), offset 240 >= 200 would suppress prefetch!
+    askEls.forEach((el, idx) => {
+      const top = idx === 0 ? -1200 : 200 + (idx - 1) * 80
+      el.getBoundingClientRect = () => ({ top, bottom: top + 30 }) as DOMRect
+    })
+    act(() => { sc.dispatchEvent(new Event('scroll')) })
+    await act(async () => { await vi.advanceTimersByTimeAsync(200) })
+    expect(calls).toHaveLength(1)
+    expect(calls[0]).toMatchObject({ before: 200, limit: 100 })
+
+    // 3. Opener-less leading turn (>220 rows before first real opener) + mid-turn user bubble above viewport:
+    // Verify quiet window (0 requests) while settled at opener (offset 222 >= 200), THEN scroll above
+    // the first real opener (with a skipped mid-turn user bubble still above viewport top) -> reports offset 0 and prefetches!
+    calls.length = 0
+    const leadRows: Array<{ role: 'user' | 'assistant' | 'tool'; text: string; mid_turn?: boolean; tool_calls?: Array<{ id: string; name: string; arguments: string }>; tool_call_id?: string; name?: string }> = []
+    for (let k = 0; k < 110; k += 1) {
+      leadRows.push({ role: 'assistant', text: '', tool_calls: [{ id: `l${k}`, name: 'read', arguments: '{}' }] })
+      leadRows.push({ role: 'tool', text: `lead out ${k}`, tool_call_id: `l${k}`, name: 'read' })
+    }
+    leadRows.push({ role: 'user', text: 'mid-turn nudge', mid_turn: true })
+    leadRows.push({ role: 'assistant', text: 'opener-less long leading answer' })
+    // First real opener sits at row index 222 (> 200 cutoff!).
+    for (let j = 0; j < 80; j += 1) {
+      leadRows.push({ role: 'user', text: `lead q ${j}` })
+      leadRows.push({ role: 'assistant', text: `lead a ${j}` })
+    }
+    act(() => {
+      noteEarlier('s1', leadRows.length, true, leadRows, 300)
+      mount.history(leadRows)
+    })
+    while (edge()) reach()
+    size(20000, 500, 15000)
+    const leadAsks = [...sc.querySelectorAll<HTMLElement>('[data-ask]')]
+    // leadAsks[0] is the skipped mid-turn bubble; leadAsks[1] is the first real opener (offset 222 >= 200).
+    expect(leadAsks[0]!.textContent).toContain('mid-turn nudge')
+    expect(leadAsks[1]!.textContent).toContain('lead q 0')
+    // 3a. Viewport sits at the first real opener (offset 222 >= 200): quiet window -> 0 requests!
+    leadAsks.forEach((el, idx) => {
+      const top = idx === 0 ? -500 : (idx - 1) * 80
+      el.getBoundingClientRect = () => ({ top, bottom: top + 30 }) as DOMRect
+    })
+    act(() => { sc.dispatchEvent(new Event('scroll')) })
+    await act(async () => { await vi.advanceTimersByTimeAsync(500) })
+    expect(calls).toHaveLength(0)
+
+    // 3b. Scroll into the opener-less prefix: mid-turn bubble is above viewport (-100), first real opener is below (+300).
+    // Must measure firstMatchedRow (leadAsks[1], top +300 > 1), NOT rows[0] (mid-turn bubble, top -100), so it reports offset 0 and prefetches!
+    leadAsks.forEach((el, idx) => {
+      const top = idx === 0 ? -100 : 300 + (idx - 1) * 80
+      el.getBoundingClientRect = () => ({ top, bottom: top + 30 }) as DOMRect
+    })
+    act(() => { sc.dispatchEvent(new Event('scroll')) })
+    await act(async () => { await vi.advanceTimersByTimeAsync(200) })
+    expect(calls).toHaveLength(1)
+    expect(calls[0]).toMatchObject({ before: 300, limit: 100 })
+  })
+  it('does not overwrite messages appended while a background request is in flight', async () => {
+    vi.useFakeTimers()
+    let finish!: (value: unknown) => void
+    await fakeGateway(() => new Promise((resolve) => { finish = resolve }))
+    setCurrent('s1')
+    act(() => { mount.history(turns(5)); noteEarlier('s1', 10, true) })
+    let pending!: Promise<void>
+    act(() => { pending = loadEarlier(true) })
+    act(() => { mount.ask('new streaming question'); mount.answer('new streaming answer') })
+    await act(async () => { finish({ messages: turns(5), has_more: false }); await pending })
+    expect(lastAsk()).toBe('new streaming question')
+    expect(earlierSnapshot().busy).toBe(false)
   })
 
   it('keeps what the reader is looking at where it was when turns mount above it', () => {

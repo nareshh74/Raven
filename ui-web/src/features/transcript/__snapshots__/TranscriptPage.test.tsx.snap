@@ -2,7 +2,7 @@
 
 exports[`transcript island, history > keeps its rendered shape 1`] = `
 "div[data-tsl=1]
-  div.turn.me.in[data-ask=1]
+  div.turn.me.in[data-ask=1][data-seg-id=1]
     div.msg.me
     div.ansfoot
       div.acts
@@ -13,14 +13,14 @@ exports[`transcript island, history > keeps its rendered shape 1`] = `
       span.turnmeta
   div.turn.ai
     div.msg.ai
-      div.tfold.open
+      div.tfold.open[data-seg-id=5]
         button.tfh
           span.lb
           span.tm
           svg.cv
             path
         div.tfb
-          div.step.in
+          div.step.in[data-seg-id=2]
             div.think.tog
               span.lb
               svg.cv
@@ -56,7 +56,7 @@ exports[`transcript island, history > keeps its rendered shape 1`] = `
                   span.err
                   svg.cv
                     path
-      div.answer.in[data-answer=6]
+      div.answer.in[data-answer=6][data-seg-id=6]
         div.prose
           p
     div.ansfoot

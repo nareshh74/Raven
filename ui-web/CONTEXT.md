@@ -9,7 +9,16 @@ the Layout table in `README.md`, and the conventions a domain follows are
 `CONTRIBUTING.md`; what follows is the vocabulary.
 
 ## Language
-
+**Earlier messages**:
+History preceding the transcript tail returned on open. `state/session/earlier.ts`
+loads 100-row batches in the background until two batches precede the visible
+turn, using source-row offsets rather than scroll-height estimates. The first
+tail renders without waiting for prefetch. Replay preserves the Lane Window and
+scroll position; loading, error and pause status leave a manual load available.
+The conversation cache keeps at most 1,000 rows automatically, trimming the
+least recently viewed non-active conversations to 50-row tails first. The active
+conversation is protected; a revisit re-reads its retained tail from the gateway
+and resumes lookahead. Manual loading may exceed the automatic budget.
 **Domain**:
 One directory under `src/features/`, and everything the page knows about one
 subject: its contract types, everything it knows about the gateway, its state,

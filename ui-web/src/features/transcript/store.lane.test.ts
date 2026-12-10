@@ -6,14 +6,24 @@ import { beforeEach, describe, expect, it } from 'vitest'
 
 import { setTranslator } from '../../i18n/t'
 import { resetSources, setSources } from '../../state/sources'
+import {
+  SESSION as deliveryScope,
+  list as deliveriesList,
+  record as recordDeliveryRow,
+  reset as resetDeliveries,
+  seed as seedDeliveries,
+  snapshot as deliveriesSnapshot,
+  subscribe as subscribeDeliveries,
+} from '../workspace/deliveries'
 import { cleanPreview, okOf } from './source'
 import * as store from './store'
 
-import type { FoldData, Lane, StepData, StepHandle } from './types'
+import type { FoldData, HistoryMessage, Lane, StepData, StepHandle } from './types'
 
 
 beforeEach(() => {
   resetSources()
+  resetDeliveries()
   setTranslator((key: string) => key)
   setSources({
     transcript: { clean: (t: string) => t, okOf: () => true },
@@ -774,5 +784,2497 @@ describe('the turn answer is not what the fold rule reads', () => {
     const [fold] = folds(lane)
     expect(fold?.open).toBe(false)
     expect(fold?.steps[0]?.say).toBe('')
+  })
+})
+
+describe('trimPrefix source-row span alignment', () => {
+  const snapshotOf = (lane: Lane) => ({
+    listV: lane.listV,
+    winFrom: lane.winFrom,
+    winTo: lane.winTo,
+    segs: lane.segs.map((s) => ({ id: s.id, kind: s.kind, srcStart: s.srcStart, srcEnd: s.srcEnd })),
+  })
+
+  it('rejects cutting between an assistant tool-call row and its tool-result row without mutating the lane', () => {
+    const lane = store.newLane('main:call-span', true)
+    const msgs: HistoryMessage[] = [
+      { role: 'user', text: 'first question' },
+      { role: 'assistant', text: '', tool_calls: [{ id: 'c1', name: 'read_file', arguments: '{}' }] },
+      { role: 'tool', text: 'file body', tool_call_id: 'c1', name: 'read_file' },
+      { role: 'assistant', text: 'first answer' },
+      { role: 'user', text: 'second question' },
+      { role: 'assistant', text: 'second answer' },
+    ]
+    store.history(lane, msgs)
+
+    const fold = lane.segs.find((s) => s.kind === 'fold')
+    expect(fold).toMatchObject({ srcStart: 1, srcEnd: 2 })
+
+    const before = snapshotOf(lane)
+    const beforeSegsRef = lane.segs
+    expect(store.trimPrefix(lane, 2)).toEqual({ trimmed: false, aligned: false })
+    expect(lane.segs).toBe(beforeSegsRef)
+    expect(snapshotOf(lane)).toEqual(before)
+  })
+
+  it('bounds a Products card to only delivering rows and rejects straddling cuts without mutating the lane', () => {
+    const lane = store.newLane('main:arts-span', true)
+    const msgs: HistoryMessage[] = [
+      { role: 'user', text: 'deliver question' },
+      { role: 'assistant', text: '', tool_calls: [{ id: 'r1', name: 'read_file', arguments: '{}' }] },
+      { role: 'tool', text: 'read body', tool_call_id: 'r1', name: 'read_file' },
+      { role: 'assistant', text: '', tool_calls: [{ id: 'd1', name: 'deliver_files', arguments: '{}' }] },
+      {
+        role: 'tool',
+        text: 'delivered',
+        tool_call_id: 'd1',
+        name: 'deliver_files',
+        metadata: { raven_delivery: { files: [{ path: '/w/out.md', name: 'out.md' }] } },
+      },
+      { role: 'assistant', text: 'delivered answer' },
+      { role: 'user', text: 'next question' },
+      { role: 'assistant', text: 'next answer' },
+    ]
+    store.history(lane, msgs)
+
+    const arts = lane.segs.find((s) => s.kind === 'arts')
+    expect(arts).toMatchObject({ srcStart: 3, srcEnd: 4 })
+
+    const before = snapshotOf(lane)
+    const beforeSegsRef = lane.segs
+    for (const cut of [2, 3, 4, 5]) {
+      expect(store.trimPrefix(lane, cut)).toEqual({ trimmed: false, aligned: false })
+    }
+    expect(lane.segs).toBe(beforeSegsRef)
+    expect(snapshotOf(lane)).toEqual(before)
+
+    expect(store.trimPrefix(lane, 6)).toEqual({ trimmed: true, aligned: true })
+    expect(lane.segs.map((s) => [s.kind, s.srcStart, s.srcEnd])).toEqual([
+      ['ask', 0, 0],
+      ['answer', 1, 1],
+    ])
+  })
+
+  it('rejects cutting before a late-suffix straddling tool step (call before notice, result after notice) without mutating the lane', () => {
+    const lane = store.newLane('main:late-straddle', true)
+    const msgs: HistoryMessage[] = [
+      { role: 'user', text: 'first question' },
+      { role: 'assistant', text: '', tool_calls: [{ id: 'straddle-1', name: 'read_file', arguments: '{}' }] },
+      { role: 'user', origin: 'cron', text: 'cron notice' },
+      { role: 'tool', text: 'late tool result', tool_call_id: 'straddle-1', name: 'read_file' },
+      { role: 'assistant', text: 'after notice answer' },
+    ]
+    store.history(lane, msgs)
+
+    expect(lane.segs[1]).toMatchObject({ kind: 'ask', srcStart: 2, srcEnd: 2 })
+    expect(lane.segs[2]).toMatchObject({ srcStart: 1, srcEnd: 3 })
+
+    const before = snapshotOf(lane)
+    const beforeSegsRef = lane.segs
+    expect(store.trimPrefix(lane, 2)).toEqual({ trimmed: false, aligned: false })
+    expect(lane.segs).toBe(beforeSegsRef)
+    expect(snapshotOf(lane)).toEqual(before)
+  })
+})
+
+describe('origin-only notice Products closing', () => {
+  it('emits exactly one Products segment before an origin-only cron notice with zero duplicates after or at end of replay', () => {
+    const withNormalAsk = store.newLane('main:cron-then-ask', true)
+    store.history(withNormalAsk, [
+      { role: 'user', text: 'deliver before cron' },
+      { role: 'assistant', text: '', tool_calls: [{ id: 'd1', name: 'deliver_files', arguments: '{}' }] },
+      {
+        role: 'tool',
+        text: 'delivered',
+        tool_call_id: 'd1',
+        name: 'deliver_files',
+        metadata: { raven_delivery: { files: [{ path: '/w/out.md', name: 'out.md' }] } },
+      },
+      { role: 'assistant', text: 'delivered answer' },
+      { role: 'user', origin: 'cron', text: 'Daily check reminder' },
+      { role: 'assistant', text: 'cron ack' },
+      { role: 'user', text: 'normal ask after cron' },
+      { role: 'assistant', text: 'normal answer after cron' },
+    ])
+
+    const arts1 = withNormalAsk.segs.filter((s) => s.kind === 'arts')
+    expect(arts1).toHaveLength(1)
+    const ownerIdx1 = withNormalAsk.segs.findIndex((s) => s.kind === 'ask' && s.body === 'deliver before cron')
+    const artsIdx1 = withNormalAsk.segs.findIndex((s) => s.kind === 'arts')
+    const cronIdx1 = withNormalAsk.segs.findIndex((s) => s.kind === 'ask' && s.auto?.origin === 'cron')
+    const normalIdx1 = withNormalAsk.segs.findIndex((s) => s.kind === 'ask' && s.body === 'normal ask after cron')
+    expect(artsIdx1).toBeGreaterThan(ownerIdx1)
+    expect(cronIdx1).toBeGreaterThan(artsIdx1)
+    expect(normalIdx1).toBeGreaterThan(cronIdx1)
+    expect(withNormalAsk.segs.slice(cronIdx1 + 1).some((s) => s.kind === 'arts')).toBe(false)
+
+    resetDeliveries()
+    const endAfterCron = store.newLane('main:cron-at-end', true)
+    store.history(endAfterCron, [
+      { role: 'user', text: 'deliver before cron' },
+      { role: 'assistant', text: '', tool_calls: [{ id: 'd2', name: 'deliver_files', arguments: '{}' }] },
+      {
+        role: 'tool',
+        text: 'delivered',
+        tool_call_id: 'd2',
+        name: 'deliver_files',
+        metadata: { raven_delivery: { files: [{ path: '/w/out2.md', name: 'out2.md' }] } },
+      },
+      { role: 'assistant', text: 'delivered answer' },
+      { role: 'user', origin: 'cron', text: 'Daily check reminder' },
+      { role: 'assistant', text: 'cron ack' },
+    ])
+
+    const arts2 = endAfterCron.segs.filter((s) => s.kind === 'arts')
+    expect(arts2).toHaveLength(1)
+    const ownerIdx2 = endAfterCron.segs.findIndex((s) => s.kind === 'ask' && s.body === 'deliver before cron')
+    const artsIdx2 = endAfterCron.segs.findIndex((s) => s.kind === 'arts')
+    const cronIdx2 = endAfterCron.segs.findIndex((s) => s.kind === 'ask' && s.auto?.origin === 'cron')
+    expect(artsIdx2).toBeGreaterThan(ownerIdx2)
+    expect(cronIdx2).toBeGreaterThan(artsIdx2)
+    expect(endAfterCron.segs.slice(cronIdx2 + 1).some((s) => s.kind === 'arts')).toBe(false)
+  })
+
+  it('keeps one Products segment and extends its srcStart..srcEnd span when a late delivery lands after an origin-only notice', () => {
+    const lane = store.newLane('main:late-delivery-after-cron', true)
+    const msgs: HistoryMessage[] = [
+      { role: 'user', text: 'deliver before cron' },
+      { role: 'assistant', text: '', tool_calls: [{ id: 'd1', name: 'deliver_files', arguments: '{}' }] },
+      {
+        role: 'tool',
+        text: 'delivered first',
+        tool_call_id: 'd1',
+        name: 'deliver_files',
+        metadata: { raven_delivery: { files: [{ path: '/w/first.md', name: 'first.md' }] } },
+      },
+      { role: 'assistant', text: 'first answer' },
+      { role: 'user', origin: 'cron', text: 'Daily check reminder' },
+      { role: 'assistant', text: '', tool_calls: [{ id: 'd2', name: 'deliver_files', arguments: '{}' }] },
+      {
+        role: 'tool',
+        text: 'delivered late',
+        tool_call_id: 'd2',
+        name: 'deliver_files',
+        metadata: { raven_delivery: { files: [{ path: '/w/late.md', name: 'late.md' }] } },
+      },
+      { role: 'assistant', text: 'cron ack' },
+      { role: 'user', text: 'next question' },
+      { role: 'assistant', text: 'next answer' },
+    ]
+    store.history(lane, msgs)
+
+    const artsSegs = lane.segs.filter((s) => s.kind === 'arts')
+    expect(artsSegs).toHaveLength(1)
+    expect(artsSegs[0]).toMatchObject({ srcStart: 1, srcEnd: 6 })
+    expect(store.deliveriesOf(lane, 1).map((r) => r.path)).toEqual(['/w/first.md', '/w/late.md'])
+
+    const before = {
+      listV: lane.listV,
+      winFrom: lane.winFrom,
+      winTo: lane.winTo,
+      segs: lane.segs.map((s) => ({ id: s.id, kind: s.kind, srcStart: s.srcStart, srcEnd: s.srcEnd })),
+    }
+    const beforeSegsRef = lane.segs
+    expect(store.trimPrefix(lane, 4)).toEqual({ trimmed: false, aligned: false })
+    expect(lane.segs).toBe(beforeSegsRef)
+    expect({
+      listV: lane.listV,
+      winFrom: lane.winFrom,
+      winTo: lane.winTo,
+      segs: lane.segs.map((s) => ({ id: s.id, kind: s.kind, srcStart: s.srcStart, srcEnd: s.srcEnd })),
+    }).toEqual(before)
+
+    expect(store.trimPrefix(lane, 8)).toEqual({ trimmed: true, aligned: true })
+    expect(lane.segs.map((s) => [s.kind, s.srcStart, s.srcEnd])).toEqual([
+      ['ask', 0, 0],
+      ['answer', 1, 1],
+    ])
+  })
+})
+
+describe('same-path multi-turn delivery metadata isolation on replay', () => {
+  it('preserves Turn 1 enriched downloadPath without copying it onto Turn 2 and accepts the replay cleanly', () => {
+    const lane = store.newLane('main:same-path-two-turns', true)
+    const deliveryTurn = (ask: string, callId: string, downloadPath?: string): HistoryMessage[] => [
+      { role: 'user', text: ask },
+      { role: 'assistant', text: '', tool_calls: [{ id: callId, name: 'deliver_files', arguments: '{}' }] },
+      {
+        role: 'tool',
+        text: 'delivered',
+        tool_call_id: callId,
+        name: 'deliver_files',
+        metadata: {
+          raven_delivery: {
+            files: [{
+              path: '/w/report.md', name: 'report.md',
+              ...(downloadPath === undefined ? {} : { download_path: downloadPath }),
+            }],
+          },
+        },
+      },
+      { role: 'assistant', text: `done ${ask}` },
+    ]
+
+    store.history(lane, [
+      ...deliveryTurn('turn one', 'd-1', '/dl/turn1-enriched'),
+      ...deliveryTurn('turn two', 'd-2', ''),
+    ])
+
+    const initialRows = deliveriesSnapshot().filter((d) => d.path === '/w/report.md')
+    expect(initialRows).toHaveLength(2)
+    expect(initialRows.map((d) => ({ turn: d.turn, downloadPath: d.downloadPath }))).toEqual([
+      { turn: 1, downloadPath: '/dl/turn1-enriched' },
+      { turn: 2, downloadPath: '' },
+    ])
+
+    const olderPrefix: HistoryMessage[] = [
+      { role: 'user', text: 'older prefix question' },
+      { role: 'assistant', text: 'older prefix answer' },
+    ]
+    const accepted = store.history(
+      lane,
+      [
+        ...olderPrefix,
+        ...deliveryTurn('turn one', 'd-1', undefined),
+        ...deliveryTurn('turn two', 'd-2', undefined),
+      ],
+      [],
+      true,
+    )
+
+    expect(accepted).toBe(true)
+    expect(lane.segs[0]).toMatchObject({ kind: 'ask', body: 'older prefix question' })
+    const replayedRows = deliveriesSnapshot().filter((d) => d.path === '/w/report.md')
+    expect(replayedRows).toHaveLength(2)
+    expect(replayedRows.map((d) => ({ turn: d.turn, downloadPath: d.downloadPath }))).toEqual([
+      { turn: 2, downloadPath: '/dl/turn1-enriched' },
+      { turn: 3, downloadPath: '' },
+    ])
+  })
+
+  it('keeps enriched delivery A metadata when replay adds a newer same-path delivery B without enriched fields', () => {
+    const lane = store.newLane('main:same-path-newer-b', true)
+    const deliveryTurn = (ask: string, callId: string): HistoryMessage[] => [
+      { role: 'user', text: ask },
+      { role: 'assistant', text: '', tool_calls: [{ id: callId, name: 'deliver_files', arguments: '{}' }] },
+      {
+        role: 'tool',
+        text: 'delivered',
+        tool_call_id: callId,
+        name: 'deliver_files',
+        metadata: {
+          raven_delivery: {
+            files: [{ path: '/w/report.md', name: 'report.md' }],
+          },
+        },
+      },
+      { role: 'assistant', text: `done ${ask}` },
+    ]
+
+    store.recordDelivery(
+      lane,
+      1,
+      {
+        raven_delivery: {
+          delivered_at: 1_700_000_001_000,
+          files: [{
+            path: '/w/report.md',
+            name: 'report.md',
+            title: 'Q4 Final Report',
+            description: 'Enriched delivery A summary',
+            download_path: '/dl/delivery-a',
+            missing: true,
+          }],
+        },
+      },
+      'd-a',
+    )
+
+    expect(
+      deliveriesSnapshot()
+        .filter((d) => d.path === '/w/report.md')
+        .map((d) => ({
+          turn: d.turn,
+          title: d.title,
+          description: d.description,
+          downloadPath: d.downloadPath,
+          missing: d.missing,
+          when: d.when,
+        })),
+    ).toEqual([{
+      turn: 1,
+      title: 'Q4 Final Report',
+      description: 'Enriched delivery A summary',
+      downloadPath: '/dl/delivery-a',
+      missing: true,
+      when: 1_700_000_001_000,
+    }])
+
+    const accepted = store.history(
+      lane,
+      [
+        { role: 'user', text: 'older prefix question' },
+        { role: 'assistant', text: 'older prefix answer' },
+        ...deliveryTurn('turn A', 'd-a'),
+        ...deliveryTurn('turn B', 'd-b'),
+      ],
+      [],
+      true,
+    )
+
+    expect(accepted).toBe(true)
+    const replayedRows = deliveriesSnapshot().filter((d) => d.path === '/w/report.md')
+    expect(replayedRows).toHaveLength(2)
+    expect(
+      replayedRows.map((d) => ({
+        turn: d.turn,
+        title: d.title,
+        description: d.description,
+        downloadPath: d.downloadPath,
+        missing: d.missing,
+        when: d.when,
+      })),
+    ).toEqual([
+      {
+        turn: 2,
+        title: 'Q4 Final Report',
+        description: 'Enriched delivery A summary',
+        downloadPath: '/dl/delivery-a',
+        missing: true,
+        when: 1_700_000_001_000,
+      },
+      {
+        turn: 3,
+        title: 'report.md',
+        description: '',
+        downloadPath: '',
+        missing: false,
+        when: null,
+      },
+    ])
+    expect(store.deliveriesOf(lane, 2)).toEqual([
+      expect.objectContaining({
+        title: 'Q4 Final Report',
+        description: 'Enriched delivery A summary',
+        downloadPath: '/dl/delivery-a',
+        missing: true,
+        when: 1_700_000_001_000,
+      }),
+    ])
+    expect(store.deliveriesOf(lane, 3)).toEqual([
+      expect.objectContaining({
+        title: 'report.md',
+        description: '',
+        downloadPath: '',
+        missing: false,
+        when: null,
+      }),
+    ])
+  })
+
+  it('preserves enriched metadata on a missing-tool_call_id delivery shifted by a prepended same-path turn without leaking it to turn 1', () => {
+    const lane = store.newLane('main:no-call-id-prepend', true)
+    const turnWithoutCallId = (
+      ask: string,
+      timestamp: string,
+      enriched?: { title: string; description: string; download_path: string; missing: boolean; delivered_at: number },
+    ): HistoryMessage[] => [
+      { role: 'user', text: ask, timestamp },
+      { role: 'assistant', text: '', tool_calls: [{ name: 'deliver_files', arguments: '{}' }] },
+      {
+        role: 'tool',
+        text: 'delivered',
+        name: 'deliver_files',
+        metadata: {
+          raven_delivery: {
+            ...(enriched ? { delivered_at: enriched.delivered_at } : {}),
+            files: [{
+              path: '/w/report.md',
+              name: 'report.md',
+              ...(enriched ? {
+                title: enriched.title,
+                description: enriched.description,
+                download_path: enriched.download_path,
+                missing: enriched.missing,
+              } : {}),
+            }],
+          },
+        },
+      },
+      { role: 'assistant', text: `done ${ask}` },
+    ]
+
+    store.history(lane, turnWithoutCallId('summarize Q4', '2026-12-10T10:05:00Z', {
+      title: 'Q4 Enriched Report',
+      description: 'Legacy turn without tool_call_id',
+      download_path: '/dl/no-call-a',
+      missing: true,
+      delivered_at: 1_700_000_002_000,
+    }))
+
+    expect(
+      deliveriesSnapshot()
+        .filter((d) => d.path === '/w/report.md')
+        .map((d) => ({
+          turn: d.turn,
+          title: d.title,
+          description: d.description,
+          downloadPath: d.downloadPath,
+          missing: d.missing,
+          when: d.when,
+        })),
+    ).toEqual([{
+      turn: 1,
+      title: 'Q4 Enriched Report',
+      description: 'Legacy turn without tool_call_id',
+      downloadPath: '/dl/no-call-a',
+      missing: true,
+      when: 1_700_000_002_000,
+    }])
+
+    const accepted = store.history(
+      lane,
+      [
+        ...turnWithoutCallId('earlier Q3 draft', '2026-12-10T09:00:00Z'),
+        ...turnWithoutCallId('summarize Q4', '2026-12-10T10:05:00Z'),
+      ],
+      [],
+      true,
+    )
+
+    expect(accepted).toBe(true)
+    expect(lane.segs.filter((s) => s.kind === 'ask').map((s) => s.kind === 'ask' && s.body)).toEqual([
+      'earlier Q3 draft',
+      'summarize Q4',
+    ])
+
+    const replayedRows = deliveriesSnapshot().filter((d) => d.path === '/w/report.md')
+    expect(replayedRows).toHaveLength(2)
+    expect(
+      replayedRows.map((d) => ({
+        turn: d.turn,
+        title: d.title,
+        description: d.description,
+        downloadPath: d.downloadPath,
+        missing: d.missing,
+        when: d.when,
+      })),
+    ).toEqual([
+      {
+        turn: 1,
+        title: 'report.md',
+        description: '',
+        downloadPath: '',
+        missing: false,
+        when: null,
+      },
+      {
+        turn: 2,
+        title: 'Q4 Enriched Report',
+        description: 'Legacy turn without tool_call_id',
+        downloadPath: '/dl/no-call-a',
+        missing: true,
+        when: 1_700_000_002_000,
+      },
+    ])
+    expect(store.deliveriesOf(lane, 1)).toEqual([
+      expect.objectContaining({
+        title: 'report.md',
+        description: '',
+        downloadPath: '',
+        missing: false,
+        when: null,
+      }),
+    ])
+    expect(store.deliveriesOf(lane, 2)).toEqual([
+      expect.objectContaining({
+        title: 'Q4 Enriched Report',
+        description: 'Legacy turn without tool_call_id',
+        downloadPath: '/dl/no-call-a',
+        missing: true,
+        when: 1_700_000_002_000,
+      }),
+    ])
+  })
+
+  it('does not copy enriched no-ID metadata from omitted turn A onto older same-question/same-timestamp turn B', () => {
+    const lane = store.newLane('main:no-call-id-omitted-a', true)
+    const noIdTurn = (
+      ask: string,
+      timestamp: string,
+      answerText: string,
+      enriched?: { title: string; description: string; download_path: string; missing: boolean; delivered_at: number },
+    ): HistoryMessage[] => [
+      { role: 'user', text: ask, timestamp },
+      { role: 'assistant', text: '', tool_calls: [{ name: 'deliver_files', arguments: '{}' }] },
+      {
+        role: 'tool',
+        text: 'delivered',
+        name: 'deliver_files',
+        metadata: {
+          raven_delivery: {
+            ...(enriched ? { delivered_at: enriched.delivered_at } : {}),
+            files: [{
+              path: '/w/report.md',
+              name: 'report.md',
+              ...(enriched ? {
+                title: enriched.title,
+                description: enriched.description,
+                download_path: enriched.download_path,
+                missing: enriched.missing,
+              } : {}),
+            }],
+          },
+        },
+      },
+      { role: 'assistant', text: answerText },
+    ]
+
+    store.history(lane, noIdTurn('summarize Q4', '2026-12-10T10:05:00Z', 'answer A', {
+      title: 'Turn A Report',
+      description: 'Enriched metadata for turn A only',
+      download_path: '/dl/turn-a-only',
+      missing: true,
+      delivered_at: 1_700_000_003_000,
+    }))
+
+    const observedSnaps: Array<Array<{
+      turn: number | null
+      title: string
+      description: string
+      downloadPath: string
+      missing: boolean
+      when: number | null | undefined
+    }>> = []
+    const unsub = subscribeDeliveries(() => {
+      observedSnaps.push(
+        deliveriesSnapshot()
+          .filter((d) => d.path === '/w/report.md')
+          .map((d) => ({
+            turn: d.turn,
+            title: d.title,
+            description: d.description,
+            downloadPath: d.downloadPath,
+            missing: d.missing,
+            when: d.when,
+          })),
+      )
+    })
+
+    let accepted!: boolean
+    try {
+      accepted = store.history(
+        lane,
+        noIdTurn('summarize Q4', '2026-12-10T10:05:00Z', 'answer B'),
+        [],
+        true,
+      )
+    } finally {
+      unsub()
+    }
+
+    expect(accepted).toBe(false)
+    expect(observedSnaps).toEqual([
+      [],
+      [{
+        turn: 1,
+        title: 'report.md',
+        description: '',
+        downloadPath: '',
+        missing: false,
+        when: null,
+      }],
+      [{
+        turn: 1,
+        title: 'Turn A Report',
+        description: 'Enriched metadata for turn A only',
+        downloadPath: '/dl/turn-a-only',
+        missing: true,
+        when: 1_700_000_003_000,
+      }],
+    ])
+
+    const preloaded = store.newLane('main:no-call-id-prepend-b', true)
+    resetDeliveries()
+    store.history(preloaded, noIdTurn('summarize Q4', '2026-12-10T10:05:00Z', 'answer A', {
+      title: 'Turn A Report',
+      description: 'Enriched metadata for turn A only',
+      download_path: '/dl/turn-a-only',
+      missing: true,
+      delivered_at: 1_700_000_003_000,
+    }))
+
+    store.prependHistory(preloaded, noIdTurn('summarize Q4', '2026-12-10T10:05:00Z', 'answer B'))
+
+    const rowsAfterPrepend = deliveriesSnapshot().filter((d) => d.path === '/w/report.md')
+    expect(rowsAfterPrepend).toHaveLength(2)
+    expect(
+      rowsAfterPrepend.map((d) => ({
+        turn: d.turn,
+        title: d.title,
+        description: d.description,
+        downloadPath: d.downloadPath,
+        missing: d.missing,
+        when: d.when,
+      })),
+    ).toEqual([
+      {
+        turn: 1,
+        title: 'Turn A Report',
+        description: 'Enriched metadata for turn A only',
+        downloadPath: '/dl/turn-a-only',
+        missing: true,
+        when: 1_700_000_003_000,
+      },
+      {
+        turn: -1,
+        title: 'report.md',
+        description: '',
+        downloadPath: '',
+        missing: false,
+        when: null,
+      },
+    ])
+  })
+
+  it('does not transfer enriched no-ID metadata when replay differs only in ask timestamp or omits ask timestamps', () => {
+    const noIdTurn = (
+      timestamp?: string,
+      enriched?: { title: string; description: string; download_path: string; missing: boolean; delivered_at: number },
+    ): HistoryMessage[] => [
+      { role: 'user', text: 'build report', ...(timestamp ? { timestamp } : {}) },
+      { role: 'assistant', text: '', tool_calls: [{ name: 'deliver_files', arguments: '{}' }] },
+      {
+        role: 'tool',
+        text: 'delivered',
+        name: 'deliver_files',
+        metadata: {
+          raven_delivery: {
+            ...(enriched ? { delivered_at: enriched.delivered_at } : {}),
+            files: [{
+              path: '/w/report.md',
+              name: 'report.md',
+              ...(enriched ? {
+                title: enriched.title,
+                description: enriched.description,
+                download_path: enriched.download_path,
+                missing: enriched.missing,
+              } : {}),
+            }],
+          },
+        },
+      },
+      { role: 'assistant', text: 'report built' },
+    ]
+    const enrichedA = {
+      title: 'Enriched Build Report',
+      description: 'Specific to turn A',
+      download_path: '/dl/build-a',
+      missing: true,
+      delivered_at: 1_700_000_005_000,
+    }
+    const readReportRows = () =>
+      deliveriesSnapshot()
+        .filter((d) => d.path === '/w/report.md')
+        .map((d) => ({
+          turn: d.turn,
+          title: d.title,
+          description: d.description,
+          downloadPath: d.downloadPath,
+          missing: d.missing,
+          when: d.when,
+        }))
+
+    const runCase = (
+      key: string,
+      tsA?: string,
+      tsB?: string,
+      prependPrefix: HistoryMessage[] = [],
+    ): { lane: Lane; accepted: boolean; observedSnaps: ReturnType<typeof readReportRows>[] } => {
+      resetDeliveries()
+      const lane = store.newLane(key, true)
+      store.history(lane, noIdTurn(tsA, enrichedA))
+      const observedSnaps: ReturnType<typeof readReportRows>[] = []
+      const unsub = subscribeDeliveries(() => { observedSnaps.push(readReportRows()) })
+      let accepted!: boolean
+      try {
+        accepted = store.history(lane, [...prependPrefix, ...noIdTurn(tsB)], [], true)
+      } finally {
+        unsub()
+      }
+      return { lane, accepted, observedSnaps }
+    }
+
+    const expectedRollbackSnaps = [
+      [],
+      [{
+        turn: 1,
+        title: 'report.md',
+        description: '',
+        downloadPath: '',
+        missing: false,
+        when: null,
+      }],
+      [{
+        turn: 1,
+        title: 'Enriched Build Report',
+        description: 'Specific to turn A',
+        downloadPath: '/dl/build-a',
+        missing: true,
+        when: 1_700_000_005_000,
+      }],
+    ]
+
+    const diffTimestamp = runCase(
+      'main:no-call-id-diff-ts',
+      '2026-12-10T10:05:00Z',
+      '2026-12-10T10:00:00Z',
+    )
+    expect(diffTimestamp.accepted).toBe(false)
+    expect(diffTimestamp.observedSnaps).toEqual(expectedRollbackSnaps)
+
+    const earlierPrefix: HistoryMessage[] = [
+      { role: 'user', text: 'earlier ask', timestamp: '2026-12-10T09:00:00Z' },
+      { role: 'assistant', text: 'earlier answer' },
+    ]
+    const missingTimestamp = runCase('main:no-call-id-missing-ts', undefined, undefined, earlierPrefix)
+    expect(missingTimestamp.accepted).toBe(true)
+    expect(missingTimestamp.lane.segs[0]).toMatchObject({ kind: 'ask', body: 'earlier ask' })
+    expect(missingTimestamp.observedSnaps).toEqual([
+      [],
+      [{
+        turn: 2,
+        title: 'report.md',
+        description: '',
+        downloadPath: '',
+        missing: false,
+        when: null,
+      }],
+    ])
+    expect(store.deliveriesOf(missingTimestamp.lane, 2)).toEqual([
+      expect.objectContaining({
+        title: 'report.md',
+        description: '',
+        downloadPath: '',
+        missing: false,
+        when: null,
+      }),
+    ])
+  })
+
+  it('does not leak parent no-ID delivery seed metadata onto a following delegated turn when parent turn is omitted on replay', () => {
+    const lane = store.newLane('main:delegated-no-call-id', true)
+    const deliveryTool = (
+      enriched?: { title: string; description: string; download_path: string; missing: boolean; delivered_at: number },
+    ): HistoryMessage[] => [
+      { role: 'assistant', text: '', tool_calls: [{ name: 'deliver_files', arguments: '{}' }] },
+      {
+        role: 'tool',
+        text: 'delivered',
+        name: 'deliver_files',
+        metadata: {
+          raven_delivery: {
+            ...(enriched ? { delivered_at: enriched.delivered_at } : {}),
+            files: [{
+              path: '/w/report.md',
+              name: 'report.md',
+              ...(enriched ? {
+                title: enriched.title,
+                description: enriched.description,
+                download_path: enriched.download_path,
+                missing: enriched.missing,
+              } : {}),
+            }],
+          },
+        },
+      },
+    ]
+    const delegatedUser: HistoryMessage = {
+      role: 'user',
+      text: 'subagent finished',
+      timestamp: '2026-12-10T10:06:00Z',
+      delegated: {
+        kind: 'spawn',
+        label: 'worker',
+        status: 'ok',
+        node_id: 'n-1',
+        agent: 'raven',
+      },
+    }
+
+    store.history(lane, [
+      { role: 'user', text: 'run parent job', timestamp: '2026-12-10T10:05:00Z' },
+      ...deliveryTool({
+        title: 'Parent Enriched Report',
+        description: 'Owned strictly by parent turn',
+        download_path: '/dl/parent-only',
+        missing: true,
+        delivered_at: 1_700_000_004_000,
+      }),
+      { role: 'assistant', text: 'parent done' },
+      delegatedUser,
+      { role: 'assistant', text: 'delegated done' },
+    ])
+
+    const observedSnaps: Array<Array<{
+      turn: number | null
+      title: string
+      description: string
+      downloadPath: string
+      missing: boolean
+      when: number | null | undefined
+    }>> = []
+    const unsub = subscribeDeliveries(() => {
+      observedSnaps.push(
+        deliveriesSnapshot()
+          .filter((d) => d.path === '/w/report.md')
+          .map((d) => ({
+            turn: d.turn,
+            title: d.title,
+            description: d.description,
+            downloadPath: d.downloadPath,
+            missing: d.missing,
+            when: d.when,
+          })),
+      )
+    })
+
+    let accepted!: boolean
+    try {
+      accepted = store.history(
+        lane,
+        [
+          delegatedUser,
+          ...deliveryTool(),
+          { role: 'assistant', text: 'delegated done' },
+        ],
+        [],
+        true,
+      )
+    } finally {
+      unsub()
+    }
+
+    expect(accepted).toBe(false)
+    expect(observedSnaps).toEqual([
+      [],
+      [{
+        turn: 1,
+        title: 'report.md',
+        description: '',
+        downloadPath: '',
+        missing: false,
+        when: null,
+      }],
+      [{
+        turn: 1,
+        title: 'Parent Enriched Report',
+        description: 'Owned strictly by parent turn',
+        downloadPath: '/dl/parent-only',
+        missing: true,
+        when: 1_700_000_004_000,
+      }],
+    ])
+
+    const alignedLane = store.newLane('main:delegated-no-call-id-aligned', true)
+    resetDeliveries()
+    store.history(alignedLane, [
+      { role: 'user', text: 'run parent job', timestamp: '2026-12-10T10:05:00Z' },
+      ...deliveryTool({
+        title: 'Parent Enriched Report',
+        description: 'Owned strictly by parent turn',
+        download_path: '/dl/parent-only',
+        missing: true,
+        delivered_at: 1_700_000_004_000,
+      }),
+      { role: 'assistant', text: 'parent done' },
+      delegatedUser,
+      ...deliveryTool(),
+      { role: 'assistant', text: 'delegated done' },
+    ])
+
+    const alignedAccepted = store.history(
+      alignedLane,
+      [
+        { role: 'user', text: 'older prefix', timestamp: '2026-12-10T09:00:00Z' },
+        { role: 'assistant', text: 'older answer' },
+        { role: 'user', text: 'run parent job', timestamp: '2026-12-10T10:05:00Z' },
+        ...deliveryTool(),
+        { role: 'assistant', text: 'parent done' },
+        delegatedUser,
+        ...deliveryTool(),
+        { role: 'assistant', text: 'delegated done' },
+      ],
+      [],
+      true,
+    )
+
+    expect(alignedAccepted).toBe(true)
+    expect(store.deliveriesOf(alignedLane, 2)).toEqual([
+      expect.objectContaining({
+        title: 'Parent Enriched Report',
+        description: 'Owned strictly by parent turn',
+        downloadPath: '/dl/parent-only',
+        missing: true,
+        when: 1_700_000_004_000,
+      }),
+    ])
+    expect(store.deliveriesOf(alignedLane, 3)).toEqual([
+      expect.objectContaining({
+        title: 'report.md',
+        description: '',
+        downloadPath: '',
+        missing: false,
+        when: null,
+      }),
+    ])
+  })
+
+  it('requires delegated turn 2 own identity and does not let timestamped turn 1 authorize no-ID transfer on mismatch or missing opener identity', () => {
+    const parentTurn: HistoryMessage[] = [
+      { role: 'user', text: 'check status', timestamp: '2026-12-10T10:00:00Z' },
+      { role: 'assistant', text: 'checking' },
+    ]
+    const enrichedA = {
+      title: 'Delegated A Report',
+      description: 'Enriched metadata owned by delegated turn A',
+      download_path: '/dl/delegated-a',
+      missing: true,
+      delivered_at: 1_700_000_006_000,
+    }
+    const delegatedTurn = (
+      opts: { timestamp?: string; runId?: string; nodeId?: string },
+      enriched?: typeof enrichedA,
+    ): HistoryMessage[] => [
+      {
+        role: 'user',
+        text: 'worker finished',
+        ...(opts.timestamp ? { timestamp: opts.timestamp } : {}),
+        delegated: {
+          kind: 'spawn',
+          label: 'worker',
+          status: 'ok',
+          agent: 'raven',
+          ...(opts.runId ? { run_id: opts.runId } : {}),
+          ...(opts.nodeId ? { node_id: opts.nodeId } : {}),
+        },
+      },
+      { role: 'assistant', text: '', tool_calls: [{ name: 'deliver_files', arguments: '{}' }] },
+      {
+        role: 'tool',
+        text: 'delivered',
+        name: 'deliver_files',
+        metadata: {
+          raven_delivery: {
+            ...(enriched ? { delivered_at: enriched.delivered_at } : {}),
+            files: [{
+              path: '/w/report.md',
+              name: 'report.md',
+              ...(enriched ? {
+                title: enriched.title,
+                description: enriched.description,
+                download_path: enriched.download_path,
+                missing: enriched.missing,
+              } : {}),
+            }],
+          },
+        },
+      },
+      { role: 'assistant', text: 'delegated done' },
+    ]
+    const readReportRows = () =>
+      deliveriesSnapshot()
+        .filter((d) => d.path === '/w/report.md')
+        .map((d) => ({
+          turn: d.turn,
+          title: d.title,
+          description: d.description,
+          downloadPath: d.downloadPath,
+          missing: d.missing,
+          when: d.when,
+        }))
+
+    const runCase = (
+      key: string,
+      priorOpts: { timestamp?: string; runId?: string; nodeId?: string },
+      replayOpts: { timestamp?: string; runId?: string; nodeId?: string },
+      prependPrefix: HistoryMessage[] = [],
+    ): { lane: Lane; accepted: boolean; observedSnaps: ReturnType<typeof readReportRows>[] } => {
+      resetDeliveries()
+      const lane = store.newLane(key, true)
+      store.history(lane, [...parentTurn, ...delegatedTurn(priorOpts, enrichedA)])
+      const observedSnaps: ReturnType<typeof readReportRows>[] = []
+      const unsub = subscribeDeliveries(() => { observedSnaps.push(readReportRows()) })
+      let accepted!: boolean
+      try {
+        accepted = store.history(lane, [...prependPrefix, ...parentTurn, ...delegatedTurn(replayOpts)], [], true)
+      } finally {
+        unsub()
+      }
+      return { lane, accepted, observedSnaps }
+    }
+
+    const expectedSnaps = [
+      [],
+      [{
+        turn: 2,
+        title: 'report.md',
+        description: '',
+        downloadPath: '',
+        missing: false,
+        when: null,
+      }],
+      [{
+        turn: 2,
+        title: 'Delegated A Report',
+        description: 'Enriched metadata owned by delegated turn A',
+        downloadPath: '/dl/delegated-a',
+        missing: true,
+        when: 1_700_000_006_000,
+      }],
+    ]
+
+    const diffDelegatedTimestamp = runCase(
+      'main:delegated-opener-diff-ts',
+      { timestamp: '2026-12-10T10:05:00Z', nodeId: 'n-1' },
+      { timestamp: '2026-12-10T10:02:00Z', nodeId: 'n-1' },
+    )
+    expect(diffDelegatedTimestamp.accepted).toBe(false)
+    expect(diffDelegatedTimestamp.observedSnaps).toEqual(expectedSnaps)
+
+    const diffDelegatedNodeId = runCase(
+      'main:delegated-opener-diff-node',
+      { timestamp: '2026-12-10T10:05:00Z', nodeId: 'n-a' },
+      { timestamp: '2026-12-10T10:05:00Z', nodeId: 'n-b' },
+    )
+    expect(diffDelegatedNodeId.accepted).toBe(false)
+    expect(diffDelegatedNodeId.observedSnaps).toEqual(expectedSnaps)
+
+    const diffDelegatedRunId = runCase(
+      'main:delegated-opener-diff-run',
+      { timestamp: '2026-12-10T10:05:00Z', runId: 'run-a', nodeId: 'n-1' },
+      { timestamp: '2026-12-10T10:05:00Z', runId: 'run-b', nodeId: 'n-1' },
+    )
+    expect(diffDelegatedRunId.accepted).toBe(false)
+    expect(diffDelegatedRunId.observedSnaps).toEqual(expectedSnaps)
+
+    const earlierPrefix: HistoryMessage[] = [
+      { role: 'user', text: 'earlier ask', timestamp: '2026-12-10T09:50:00Z' },
+      { role: 'assistant', text: 'earlier answer' },
+    ]
+    const missingDelegatedIdentity = runCase('main:delegated-opener-missing-id', {}, {}, earlierPrefix)
+    expect(missingDelegatedIdentity.accepted).toBe(true)
+    expect(missingDelegatedIdentity.lane.segs[0]).toMatchObject({ kind: 'ask', body: 'earlier ask' })
+    expect(missingDelegatedIdentity.observedSnaps).toEqual([
+      [],
+      [{
+        turn: 3,
+        title: 'report.md',
+        description: '',
+        downloadPath: '',
+        missing: false,
+        when: null,
+      }],
+    ])
+    expect(store.deliveriesOf(missingDelegatedIdentity.lane, 3)).toEqual([
+      expect.objectContaining({
+        title: 'report.md',
+        description: '',
+        downloadPath: '',
+        missing: false,
+        when: null,
+      }),
+    ])
+  })
+
+  it('does not let an origin-only runtime notice authorize no-ID metadata transfer when the parent opener is absent', () => {
+    const lane = store.newLane('main:origin-only-notice-no-transfer', true)
+    const cronNotice: HistoryMessage = {
+      role: 'user',
+      origin: 'cron',
+      text: '[Scheduled Task]\nScheduled instruction: nightly check',
+      timestamp: '2026-12-10T10:00:00Z',
+    }
+    const deliveryTail = (
+      enriched?: { title: string; description: string; download_path: string; missing: boolean; delivered_at: number },
+    ): HistoryMessage[] => [
+      { role: 'assistant', text: '', tool_calls: [{ name: 'deliver_files', arguments: '{}' }] },
+      {
+        role: 'tool',
+        text: 'delivered',
+        name: 'deliver_files',
+        metadata: {
+          raven_delivery: {
+            ...(enriched ? { delivered_at: enriched.delivered_at } : {}),
+            files: [{
+              path: '/w/cron-report.md',
+              name: 'cron-report.md',
+              ...(enriched ? {
+                title: enriched.title,
+                description: enriched.description,
+                download_path: enriched.download_path,
+                missing: enriched.missing,
+              } : {}),
+            }],
+          },
+        },
+      },
+      { role: 'assistant', text: 'cron delivered' },
+    ]
+
+    store.history(lane, [
+      cronNotice,
+      ...deliveryTail({
+        title: 'Cron Slice Report',
+        description: 'Must not be authorized by origin-only notice',
+        download_path: '/dl/cron-slice',
+        missing: true,
+        delivered_at: 1_700_000_009_000,
+      }),
+    ])
+
+    expect(store.deliveriesOf(lane, 0)).toEqual([
+      expect.objectContaining({
+        title: 'Cron Slice Report',
+        description: 'Must not be authorized by origin-only notice',
+        downloadPath: '/dl/cron-slice',
+        missing: true,
+        when: 1_700_000_009_000,
+      }),
+    ])
+
+    const accepted = store.history(
+      lane,
+      [
+        { role: 'user', text: 'earlier parent ask', timestamp: '2026-12-10T09:50:00Z' },
+        { role: 'assistant', text: 'earlier parent answer' },
+        cronNotice,
+        ...deliveryTail(),
+      ],
+      [],
+      true,
+    )
+
+    expect(accepted).toBe(true)
+    expect(lane.segs[0]).toMatchObject({ kind: 'ask', body: 'earlier parent ask' })
+    expect(store.deliveriesOf(lane, 1)).toEqual([
+      expect.objectContaining({
+        path: '/w/cron-report.md',
+        title: 'cron-report.md',
+        description: '',
+        downloadPath: '',
+        missing: false,
+        when: null,
+      }),
+    ])
+  })
+
+  it('skips no-ID metadata transfer while accepting replay when delegated turns share only runId without nodeId or stored timestamp', () => {
+    const lane = store.newLane('main:delegated-run-id-only', true)
+    const delegatedTurn = (
+      timestamp?: string,
+      enriched?: { title: string; description: string; download_path: string; missing: boolean; delivered_at: number },
+    ): HistoryMessage[] => [
+      {
+        role: 'user',
+        text: 'dag wave done',
+        ...(timestamp ? { timestamp } : {}),
+        delegated: {
+          kind: 'dag',
+          label: 'worker',
+          status: 'ok',
+          run_id: 'shared-run-only',
+          agent: 'raven',
+        },
+      },
+      { role: 'assistant', text: '', tool_calls: [{ name: 'deliver_files', arguments: '{}' }] },
+      {
+        role: 'tool',
+        text: 'delivered',
+        name: 'deliver_files',
+        metadata: {
+          raven_delivery: {
+            ...(enriched ? { delivered_at: enriched.delivered_at } : {}),
+            files: [{
+              path: '/w/run-only.md',
+              name: 'run-only.md',
+              ...(enriched ? {
+                title: enriched.title,
+                description: enriched.description,
+                download_path: enriched.download_path,
+                missing: enriched.missing,
+              } : {}),
+            }],
+          },
+        },
+      },
+      { role: 'assistant', text: 'delegated done' },
+    ]
+
+    store.history(lane, delegatedTurn(undefined, {
+      title: 'Run-Only Enriched Report',
+      description: 'Should not transfer on runId alone without nodeId',
+      download_path: '/dl/run-only',
+      missing: true,
+      delivered_at: 1_700_000_010_000,
+    }))
+
+    expect(lane.segs.find((s) => s.kind === 'sdlv')).toEqual(
+      expect.objectContaining({
+        kind: 'sdlv',
+        runId: 'shared-run-only',
+        nodeId: '',
+      }),
+    )
+    expect(store.deliveriesOf(lane, 1)).toEqual([
+      expect.objectContaining({
+        path: '/w/run-only.md',
+        title: 'Run-Only Enriched Report',
+        description: 'Should not transfer on runId alone without nodeId',
+        downloadPath: '/dl/run-only',
+        missing: true,
+        when: 1_700_000_010_000,
+      }),
+    ])
+
+    const accepted = store.history(
+      lane,
+      [
+        { role: 'user', text: 'earlier ask', timestamp: '2026-12-10T09:50:00Z' },
+        { role: 'assistant', text: 'earlier answer' },
+        ...delegatedTurn('2026-12-10T10:05:00Z'),
+      ],
+      [],
+      true,
+    )
+
+    expect(accepted).toBe(true)
+    expect(lane.segs[0]).toMatchObject({ kind: 'ask', body: 'earlier ask' })
+    expect(store.deliveriesOf(lane, 2)).toEqual([
+      expect.objectContaining({
+        path: '/w/run-only.md',
+        title: 'run-only.md',
+        description: '',
+        downloadPath: '',
+        missing: false,
+        when: null,
+      }),
+    ])
+  })
+
+  it('does not let a live turn without stored timestamp borrow a prior replayed turn opener to transfer no-ID metadata', () => {
+    const lane = store.newLane('main:live-turn2-after-replayed-turn1', true)
+
+    store.history(lane, [
+      { role: 'user', text: 'first question', timestamp: '2026-12-10T10:00:00Z' },
+      { role: 'assistant', text: 'first answer', timestamp: '2026-12-10T10:00:05Z' },
+    ])
+
+    const liveAsk = store.askText(lane, 'live follow-up')
+    store.recordDelivery(
+      lane,
+      2,
+      {
+        raven_delivery: {
+          delivered_at: 1_700_000_012_000,
+          files: [{
+            path: '/w/live-turn2.md',
+            name: 'live-turn2.md',
+            title: 'Live Turn 2 Report',
+            description: 'Enriched only on live turn 2',
+            download_path: '/dl/live-turn2',
+            missing: true,
+          }],
+        },
+      },
+      '',
+    )
+    const st = store.newStep(lane)
+    st.tool('deliver_files', {}, 'deliver_files').done(true, 'delivered', 0)
+    st.seal()
+    store.collapse(lane)
+    store.answer(lane, 'live turn 2 done', '')
+    store.artifacts(lane, 2)
+
+    expect(store.deliveriesOf(lane, 2)).toEqual([
+      expect.objectContaining({
+        path: '/w/live-turn2.md',
+        title: 'Live Turn 2 Report',
+        description: 'Enriched only on live turn 2',
+        downloadPath: '/dl/live-turn2',
+        missing: true,
+        when: 1_700_000_012_000,
+      }),
+    ])
+
+    const liveTime = new Date(liveAsk.at).toISOString()
+    const accepted = store.history(
+      lane,
+      [
+        { role: 'user', text: 'earlier ask', timestamp: '2026-12-10T09:50:00Z' },
+        { role: 'assistant', text: 'earlier answer', timestamp: '2026-12-10T09:50:05Z' },
+        { role: 'user', text: 'first question', timestamp: '2026-12-10T10:00:00Z' },
+        { role: 'assistant', text: 'first answer', timestamp: '2026-12-10T10:00:05Z' },
+        { role: 'user', text: 'live follow-up', timestamp: liveTime },
+        { role: 'assistant', text: '', tool_calls: [{ name: 'deliver_files', arguments: '{}' }] },
+        {
+          role: 'tool',
+          text: 'delivered',
+          name: 'deliver_files',
+          metadata: {
+            raven_delivery: {
+              files: [{ path: '/w/live-turn2.md', name: 'live-turn2.md' }],
+            },
+          },
+        },
+        { role: 'assistant', text: 'live turn 2 done' },
+      ],
+      [],
+      true,
+    )
+
+    expect(accepted).toBe(true)
+    expect(lane.segs[0]).toMatchObject({ kind: 'ask', body: 'earlier ask' })
+    expect(store.deliveriesOf(lane, 3)).toEqual([
+      expect.objectContaining({
+        path: '/w/live-turn2.md',
+        title: 'live-turn2.md',
+        description: '',
+        downloadPath: '',
+        missing: false,
+        when: null,
+      }),
+    ])
+  })
+
+  it('rejects replay and skips no-ID transfer when delegated timestamps differ only at sub-millisecond precision', () => {
+    const lane = store.newLane('main:delegated-subms-ts', true)
+    const delegatedTurn = (
+      timestamp: string,
+      enriched?: { title: string; description: string; download_path: string; missing: boolean; delivered_at: number },
+    ): HistoryMessage[] => [
+      {
+        role: 'user',
+        text: 'worker finished',
+        timestamp,
+        delegated: {
+          kind: 'spawn',
+          label: 'worker',
+          status: 'ok',
+          run_id: 'r-subms',
+          node_id: 'n-subms',
+          agent: 'raven',
+        },
+      },
+      { role: 'assistant', text: '', tool_calls: [{ name: 'deliver_files', arguments: '{}' }] },
+      {
+        role: 'tool',
+        text: 'delivered',
+        name: 'deliver_files',
+        metadata: {
+          raven_delivery: {
+            ...(enriched ? { delivered_at: enriched.delivered_at } : {}),
+            files: [{
+              path: '/w/subms.md',
+              name: 'subms.md',
+              ...(enriched ? {
+                title: enriched.title,
+                description: enriched.description,
+                download_path: enriched.download_path,
+                missing: enriched.missing,
+              } : {}),
+            }],
+          },
+        },
+      },
+      { role: 'assistant', text: 'delegated done' },
+    ]
+
+    store.history(lane, delegatedTurn('2026-12-10T10:00:00.123001Z', {
+      title: 'Sub-ms Enriched Report',
+      description: 'Belongs to .123001Z delegated turn',
+      download_path: '/dl/subms-a',
+      missing: true,
+      delivered_at: 1_700_000_013_000,
+    }))
+
+    expect(store.deliveriesOf(lane, 1)).toEqual([
+      expect.objectContaining({
+        path: '/w/subms.md',
+        title: 'Sub-ms Enriched Report',
+        description: 'Belongs to .123001Z delegated turn',
+        downloadPath: '/dl/subms-a',
+        missing: true,
+        when: 1_700_000_013_000,
+      }),
+    ])
+
+    const observedSnaps: Array<Array<{
+      turn: number | null
+      title: string
+      description: string
+      downloadPath: string
+      missing: boolean
+      when: number | null | undefined
+    }>> = []
+    const unsub = subscribeDeliveries(() => {
+      observedSnaps.push(
+        deliveriesSnapshot()
+          .filter((d) => d.path === '/w/subms.md')
+          .map((d) => ({
+            turn: d.turn,
+            title: d.title,
+            description: d.description,
+            downloadPath: d.downloadPath,
+            missing: d.missing,
+            when: d.when,
+          })),
+      )
+    })
+
+    let accepted!: boolean
+    try {
+      accepted = store.history(lane, delegatedTurn('2026-12-10T10:00:00.123999Z'), [], true)
+    } finally {
+      unsub()
+    }
+
+    expect(accepted).toBe(false)
+    expect(observedSnaps).toEqual([
+      [],
+      [{
+        turn: 1,
+        title: 'subms.md',
+        description: '',
+        downloadPath: '',
+        missing: false,
+        when: null,
+      }],
+      [{
+        turn: 1,
+        title: 'Sub-ms Enriched Report',
+        description: 'Belongs to .123001Z delegated turn',
+        downloadPath: '/dl/subms-a',
+        missing: true,
+        when: 1_700_000_013_000,
+      }],
+    ])
+    expect(store.deliveriesOf(lane, 1)).toEqual([
+      expect.objectContaining({
+        path: '/w/subms.md',
+        title: 'Sub-ms Enriched Report',
+        description: 'Belongs to .123001Z delegated turn',
+        downloadPath: '/dl/subms-a',
+        missing: true,
+        when: 1_700_000_013_000,
+      }),
+    ])
+  })
+
+  it('rejects replay when aligned mid-turn asks have identical text in the same displayed minute but different full-precision timestamps', () => {
+    const lane = store.newLane('main:mid-turn-full-precision-ts', true)
+    const buildTurn = (
+      midTurnTs: string,
+      enriched?: { title: string; description: string; download_path: string; missing: boolean; delivered_at: number },
+    ): HistoryMessage[] => [
+      { role: 'user', text: 'analyze quarter', timestamp: '2026-12-10T09:59:00Z' },
+      { role: 'assistant', text: '', tool_calls: [{ id: 'r1', name: 'read_file', arguments: '{}' }] },
+      { role: 'tool', text: 'body', tool_call_id: 'r1', name: 'read_file' },
+      { role: 'user', text: 'focus on Q4', mid_turn: true, timestamp: midTurnTs },
+      { role: 'assistant', text: '', tool_calls: [{ name: 'deliver_files', arguments: '{}' }] },
+      {
+        role: 'tool',
+        text: 'delivered',
+        name: 'deliver_files',
+        metadata: {
+          raven_delivery: {
+            ...(enriched ? { delivered_at: enriched.delivered_at } : {}),
+            files: [{
+              path: '/w/mid-turn.md',
+              name: 'mid-turn.md',
+              ...(enriched ? {
+                title: enriched.title,
+                description: enriched.description,
+                download_path: enriched.download_path,
+                missing: enriched.missing,
+              } : {}),
+            }],
+          },
+        },
+      },
+      { role: 'assistant', text: 'here is Q4' },
+    ]
+
+    store.history(lane, buildTurn('2026-12-10T10:00:05Z', {
+      title: 'Mid-Turn Enriched Report',
+      description: 'Belongs to 10:00:05Z mid-turn ask',
+      download_path: '/dl/mid-turn-a',
+      missing: true,
+      delivered_at: 1_700_000_011_000,
+    }))
+
+    const observedSnaps: Array<Array<{
+      turn: number | null
+      title: string
+      description: string
+      downloadPath: string
+      missing: boolean
+      when: number | null | undefined
+    }>> = []
+    const unsub = subscribeDeliveries(() => {
+      observedSnaps.push(
+        deliveriesSnapshot()
+          .filter((d) => d.path === '/w/mid-turn.md')
+          .map((d) => ({
+            turn: d.turn,
+            title: d.title,
+            description: d.description,
+            downloadPath: d.downloadPath,
+            missing: d.missing,
+            when: d.when,
+          })),
+      )
+    })
+
+    let accepted!: boolean
+    try {
+      accepted = store.history(lane, buildTurn('2026-12-10T10:00:45Z'), [], true)
+    } finally {
+      unsub()
+    }
+
+    expect(accepted).toBe(false)
+    expect(observedSnaps).toEqual([
+      [],
+      [{
+        turn: 1,
+        title: 'mid-turn.md',
+        description: '',
+        downloadPath: '',
+        missing: false,
+        when: null,
+      }],
+      [{
+        turn: 1,
+        title: 'Mid-Turn Enriched Report',
+        description: 'Belongs to 10:00:05Z mid-turn ask',
+        downloadPath: '/dl/mid-turn-a',
+        missing: true,
+        when: 1_700_000_011_000,
+      }],
+    ])
+  })
+
+  it('accepts preserving replay with earlier history over a live delivered() turn whose Date.now() timestamp differs from stored server timestamp', () => {
+    const lane = store.newLane('main:live-delivered-replay', true)
+    const serverTime = new Date(Date.now() - 5 * 60_000).toISOString()
+
+    store.delivered(lane, {
+      label: 'worker',
+      isDag: true,
+      runId: 'run-live-1',
+      nodeId: 'node-live-1',
+      agent: 'raven',
+      status: 'ok',
+      body: 'worker finished',
+      open: () => {},
+    })
+    store.recordDelivery(
+      lane,
+      1,
+      {
+        raven_delivery: {
+          delivered_at: 1_700_000_007_000,
+          files: [{
+            path: '/w/live-report.md',
+            name: 'live-report.md',
+            title: 'Live Delegated Report',
+            description: 'Enriched from live turn',
+            download_path: '/dl/live-delegated',
+            missing: true,
+          }],
+        },
+      },
+      '',
+    )
+    const st = store.newStep(lane)
+    st.tool('deliver_files', {}, 'deliver_files').done(true, 'delivered', 0)
+    st.seal()
+    store.collapse(lane)
+    store.answer(lane, 'delegated done', store.stamp(serverTime))
+    store.artifacts(lane, 1)
+
+    const accepted = store.history(
+      lane,
+      [
+        { role: 'user', text: 'earlier question', timestamp: '2026-12-10T09:50:00Z' },
+        { role: 'assistant', text: 'earlier answer', timestamp: '2026-12-10T09:50:05Z' },
+        {
+          role: 'user',
+          text: 'worker finished',
+          timestamp: serverTime,
+          delegated: {
+            kind: 'dag',
+            label: 'worker',
+            status: 'ok',
+            run_id: 'run-live-1',
+            node_id: 'node-live-1',
+            agent: 'raven',
+          },
+        },
+        { role: 'assistant', text: '', tool_calls: [{ name: 'deliver_files', arguments: '{}' }] },
+        {
+          role: 'tool',
+          text: 'delivered',
+          name: 'deliver_files',
+          metadata: {
+            raven_delivery: {
+              files: [{ path: '/w/live-report.md', name: 'live-report.md' }],
+            },
+          },
+        },
+        { role: 'assistant', text: 'delegated done', timestamp: serverTime },
+      ],
+      [],
+      true,
+    )
+
+    expect(accepted).toBe(true)
+    expect(lane.segs[0]).toMatchObject({ kind: 'ask', body: 'earlier question' })
+    expect(lane.segs.filter((s) => s.kind === 'sdlv')).toHaveLength(1)
+    expect(store.deliveriesOf(lane, 2)).toEqual([
+      expect.objectContaining({
+        path: '/w/live-report.md',
+        title: 'Live Delegated Report',
+        description: 'Enriched from live turn',
+        downloadPath: '/dl/live-delegated',
+        missing: true,
+        when: 1_700_000_007_000,
+      }),
+    ])
+  })
+
+  it('distinguishes manual vs runtime auto asks and distinct same-minute ask timestamps for no-ID metadata transfer', () => {
+    const enrichedA = {
+      title: 'Manual Ask Report',
+      description: 'Enriched metadata for original manual ask',
+      download_path: '/dl/manual-ask-a',
+      missing: true,
+      delivered_at: 1_700_000_008_000,
+    }
+    const deliveryTail = (enriched?: typeof enrichedA): HistoryMessage[] => [
+      { role: 'assistant', text: '', tool_calls: [{ name: 'deliver_files', arguments: '{}' }] },
+      {
+        role: 'tool',
+        text: 'delivered',
+        name: 'deliver_files',
+        metadata: {
+          raven_delivery: {
+            ...(enriched ? { delivered_at: enriched.delivered_at } : {}),
+            files: [{
+              path: '/w/report.md',
+              name: 'report.md',
+              ...(enriched ? {
+                title: enriched.title,
+                description: enriched.description,
+                download_path: enriched.download_path,
+                missing: enriched.missing,
+              } : {}),
+            }],
+          },
+        },
+      },
+      { role: 'assistant', text: 'report built' },
+    ]
+    const readReportRows = () =>
+      deliveriesSnapshot()
+        .filter((d) => d.path === '/w/report.md')
+        .map((d) => ({
+          turn: d.turn,
+          title: d.title,
+          description: d.description,
+          downloadPath: d.downloadPath,
+          missing: d.missing,
+          when: d.when,
+        }))
+
+    const runMismatch = (
+      key: string,
+      priorUser: HistoryMessage,
+      replayUser: HistoryMessage,
+    ): { accepted: boolean; observedSnaps: ReturnType<typeof readReportRows>[] } => {
+      resetDeliveries()
+      const lane = store.newLane(key, true)
+      store.history(lane, [priorUser, ...deliveryTail(enrichedA)])
+      const observedSnaps: ReturnType<typeof readReportRows>[] = []
+      const unsub = subscribeDeliveries(() => { observedSnaps.push(readReportRows()) })
+      let accepted!: boolean
+      try {
+        accepted = store.history(lane, [replayUser, ...deliveryTail()], [], true)
+      } finally {
+        unsub()
+      }
+      return { accepted, observedSnaps }
+    }
+
+    const manualVsRuntime = runMismatch(
+      'main:ask-manual-vs-runtime',
+      { role: 'user', text: 'run nightly report', timestamp: '2026-12-10T10:00:05Z' },
+      {
+        role: 'user',
+        origin: 'cron',
+        text: '[Scheduled Task]\nScheduled instruction: run nightly report',
+        timestamp: '2026-12-10T10:00:05Z',
+      },
+    )
+    expect(manualVsRuntime.accepted).toBe(false)
+    expect(manualVsRuntime.observedSnaps).toEqual([
+      [],
+      [{
+        turn: 0,
+        title: 'report.md',
+        description: '',
+        downloadPath: '',
+        missing: false,
+        when: null,
+      }],
+      [{
+        turn: 1,
+        title: 'Manual Ask Report',
+        description: 'Enriched metadata for original manual ask',
+        downloadPath: '/dl/manual-ask-a',
+        missing: true,
+        when: 1_700_000_008_000,
+      }],
+    ])
+
+    const sameMinuteManual = runMismatch(
+      'main:ask-same-minute-seconds',
+      { role: 'user', text: 'run nightly report', timestamp: '2026-12-10T10:00:05Z' },
+      { role: 'user', text: 'run nightly report', timestamp: '2026-12-10T10:00:45Z' },
+    )
+    expect(sameMinuteManual.accepted).toBe(false)
+    expect(sameMinuteManual.observedSnaps).toEqual([
+      [],
+      [{
+        turn: 1,
+        title: 'report.md',
+        description: '',
+        downloadPath: '',
+        missing: false,
+        when: null,
+      }],
+      [{
+        turn: 1,
+        title: 'Manual Ask Report',
+        description: 'Enriched metadata for original manual ask',
+        downloadPath: '/dl/manual-ask-a',
+        missing: true,
+        when: 1_700_000_008_000,
+      }],
+    ])
+  })
+
+  it('preserves turn-null shelf seed metadata across a preserving replay on an empty lane without duplicates', () => {
+    const lane = store.newLane('main:empty-lane-shelf-seeds', true)
+    expect(lane.segs).toHaveLength(0)
+
+    seedDeliveries([
+      {
+        path: '/w/archived.md',
+        name: 'archived.md',
+        title: 'Archived Summary',
+        description: 'From an earlier compacted turn',
+        download_path: '/dl/archived-seed',
+        media_type: 'text/markdown',
+        size: 2048,
+      },
+      {
+        path: '/w/replayed.md',
+        name: 'replayed.md',
+        title: 'Replayed Report',
+        description: 'Enriched by gateway registry',
+        download_path: '/dl/replayed-seed',
+        media_type: 'text/markdown',
+        size: 4096,
+      },
+    ])
+
+    expect(deliveriesSnapshot()).toHaveLength(2)
+    expect(deliveriesSnapshot().every((d) => d.turn === null)).toBe(true)
+
+    const accepted = store.history(
+      lane,
+      [
+        { role: 'user', text: 'deliver the report' },
+        { role: 'assistant', text: '', tool_calls: [{ id: 'd-rep', name: 'deliver_files', arguments: '{}' }] },
+        {
+          role: 'tool',
+          text: 'delivered',
+          tool_call_id: 'd-rep',
+          name: 'deliver_files',
+          metadata: {
+            raven_delivery: {
+              files: [{ path: '/w/replayed.md', name: 'replayed.md' }],
+            },
+          },
+        },
+        { role: 'assistant', text: 'report ready' },
+      ],
+      [],
+      true,
+    )
+
+    expect(accepted).toBe(true)
+    const snap = deliveriesSnapshot()
+    expect(snap).toHaveLength(2)
+    expect(snap.filter((d) => d.path === '/w/replayed.md')).toEqual([
+      expect.objectContaining({
+        path: '/w/replayed.md',
+        turn: 1,
+        title: 'Replayed Report',
+        description: 'Enriched by gateway registry',
+        downloadPath: '/dl/replayed-seed',
+        mediaType: 'text/markdown',
+        size: 4096,
+      }),
+    ])
+    expect(snap.filter((d) => d.path === '/w/archived.md')).toEqual([
+      expect.objectContaining({
+        path: '/w/archived.md',
+        turn: null,
+        title: 'Archived Summary',
+        description: 'From an earlier compacted turn',
+        downloadPath: '/dl/archived-seed',
+        mediaType: 'text/markdown',
+        size: 2048,
+      }),
+    ])
+    expect(deliveriesList().map((d) => ({ path: d.path, turn: d.turn, downloadPath: d.downloadPath }))).toEqual([
+      { path: '/w/replayed.md', turn: 1, downloadPath: '/dl/replayed-seed' },
+      { path: '/w/archived.md', turn: null, downloadPath: '/dl/archived-seed' },
+    ])
+    expect(store.deliveriesOf(lane, 1).map((d) => ({ path: d.path, downloadPath: d.downloadPath }))).toEqual([
+      { path: '/w/replayed.md', downloadPath: '/dl/replayed-seed' },
+    ])
+    expect(lane.segs.map((s) => s.kind)).toEqual(['ask', 'fold', 'answer', 'arts'])
+  })
+
+  it('rejects verified-slot replay when explicit when (0 or empty string) disagrees with prior non-empty when', () => {
+    const readRows = (path: string) =>
+      deliveriesSnapshot()
+        .filter((d) => d.path === path)
+        .map((d) => ({
+          turn: d.turn,
+          title: d.title,
+          description: d.description,
+          downloadPath: d.downloadPath,
+          missing: d.missing,
+          when: d.when,
+        }))
+
+    const explicitWhenLane = store.newLane('main:explicit-when-mismatch', true)
+    const verifiedNoIdTurn = (
+      opts: { delivered_at?: number | ''; missing?: boolean; title?: string; description?: string; download_path?: string },
+    ): HistoryMessage[] => [
+      { role: 'user', text: 'export report', timestamp: '2026-12-10T10:00:00Z' },
+      { role: 'assistant', text: '', tool_calls: [{ name: 'deliver_files', arguments: '{}' }] },
+      {
+        role: 'tool',
+        text: 'delivered',
+        name: 'deliver_files',
+        metadata: {
+          raven_delivery: {
+            ...('delivered_at' in opts ? { delivered_at: opts.delivered_at } : {}),
+            files: [{
+              path: '/w/explicit-when.md',
+              name: 'explicit-when.md',
+              ...(opts.title !== undefined ? { title: opts.title } : {}),
+              ...(opts.description !== undefined ? { description: opts.description } : {}),
+              ...(opts.download_path !== undefined ? { download_path: opts.download_path } : {}),
+              ...(opts.missing !== undefined ? { missing: opts.missing } : {}),
+            }],
+          },
+        },
+      },
+      { role: 'assistant', text: 'export done', timestamp: '2026-12-10T10:00:05Z' },
+    ]
+
+    store.history(explicitWhenLane, verifiedNoIdTurn({
+      delivered_at: 1_700_000_020_000,
+      title: 'Explicit When Report',
+      description: 'Prior verified no-ID delivery',
+      download_path: '/dl/explicit-when',
+      missing: true,
+    }))
+    expect(store.deliveriesOf(explicitWhenLane, 1)).toEqual([
+      expect.objectContaining({
+        path: '/w/explicit-when.md',
+        title: 'Explicit When Report',
+        description: 'Prior verified no-ID delivery',
+        downloadPath: '/dl/explicit-when',
+        missing: true,
+        when: 1_700_000_020_000,
+      }),
+    ])
+
+    const zeroWhenSnaps: ReturnType<typeof readRows>[] = []
+    const unsubZero = subscribeDeliveries(() => { zeroWhenSnaps.push(readRows('/w/explicit-when.md')) })
+    let zeroRejected!: boolean
+    try {
+      zeroRejected = store.history(
+        explicitWhenLane,
+        verifiedNoIdTurn({ delivered_at: 0 }),
+        [],
+        true,
+      )
+    } finally {
+      unsubZero()
+    }
+    expect(zeroRejected).toBe(false)
+    expect(zeroWhenSnaps).toEqual([
+      [],
+      [{
+        turn: 1,
+        title: 'explicit-when.md',
+        description: '',
+        downloadPath: '',
+        missing: false,
+        when: 0,
+      }],
+      [{
+        turn: 1,
+        title: 'Explicit When Report',
+        description: 'Prior verified no-ID delivery',
+        downloadPath: '/dl/explicit-when',
+        missing: true,
+        when: 0,
+      }],
+      [{
+        turn: 1,
+        title: 'Explicit When Report',
+        description: 'Prior verified no-ID delivery',
+        downloadPath: '/dl/explicit-when',
+        missing: true,
+        when: 1_700_000_020_000,
+      }],
+    ])
+
+    const emptyWhenRejected = store.history(
+      explicitWhenLane,
+      verifiedNoIdTurn({ delivered_at: '' }),
+      [],
+      true,
+    )
+    expect(emptyWhenRejected).toBe(false)
+    expect(store.deliveriesOf(explicitWhenLane, 1)).toEqual([
+      expect.objectContaining({
+        path: '/w/explicit-when.md',
+        title: 'Explicit When Report',
+        description: 'Prior verified no-ID delivery',
+        downloadPath: '/dl/explicit-when',
+        missing: true,
+        when: 1_700_000_020_000,
+      }),
+    ])
+  })
+
+  it('rejects verified-slot replay when explicit missing: false disagrees with prior missing: true without overwriting missing', () => {
+    const readRows = (path: string) =>
+      deliveriesSnapshot()
+        .filter((d) => d.path === path)
+        .map((d) => ({
+          turn: d.turn,
+          title: d.title,
+          description: d.description,
+          downloadPath: d.downloadPath,
+          missing: d.missing,
+          when: d.when,
+        }))
+
+    const explicitMissingLane = store.newLane('main:explicit-missing-mismatch', true)
+    const callIdTurn = (
+      opts: { missing?: boolean; delivered_at?: number; title?: string; description?: string; download_path?: string },
+    ): HistoryMessage[] => [
+      { role: 'user', text: 'deliver tracked file', timestamp: '2026-12-10T10:10:00Z' },
+      { role: 'assistant', text: '', tool_calls: [{ id: 'del-miss-1', name: 'deliver_files', arguments: '{}' }] },
+      {
+        role: 'tool',
+        text: 'delivered',
+        tool_call_id: 'del-miss-1',
+        name: 'deliver_files',
+        metadata: {
+          raven_delivery: {
+            ...(opts.delivered_at !== undefined ? { delivered_at: opts.delivered_at } : {}),
+            files: [{
+              path: '/w/explicit-missing.md',
+              name: 'explicit-missing.md',
+              ...(opts.title !== undefined ? { title: opts.title } : {}),
+              ...(opts.description !== undefined ? { description: opts.description } : {}),
+              ...(opts.download_path !== undefined ? { download_path: opts.download_path } : {}),
+              ...(opts.missing !== undefined ? { missing: opts.missing } : {}),
+            }],
+          },
+        },
+      },
+      { role: 'assistant', text: 'tracked file ready', timestamp: '2026-12-10T10:10:05Z' },
+    ]
+
+    store.history(explicitMissingLane, callIdTurn({
+      delivered_at: 1_700_000_021_000,
+      title: 'Tracked Report',
+      description: 'Marked missing before replay',
+      download_path: '/dl/tracked',
+      missing: true,
+    }))
+    expect(store.deliveriesOf(explicitMissingLane, 1)).toEqual([
+      expect.objectContaining({
+        path: '/w/explicit-missing.md',
+        title: 'Tracked Report',
+        description: 'Marked missing before replay',
+        downloadPath: '/dl/tracked',
+        missing: true,
+        when: 1_700_000_021_000,
+      }),
+    ])
+
+    const observedSnaps: ReturnType<typeof readRows>[] = []
+    const unsub = subscribeDeliveries(() => { observedSnaps.push(readRows('/w/explicit-missing.md')) })
+    let missingRejected!: boolean
+    try {
+      missingRejected = store.history(
+        explicitMissingLane,
+        callIdTurn({ missing: false }),
+        [],
+        true,
+      )
+    } finally {
+      unsub()
+    }
+
+    expect(missingRejected).toBe(false)
+    expect(observedSnaps).toEqual([
+      [],
+      [{
+        turn: 1,
+        title: 'explicit-missing.md',
+        description: '',
+        downloadPath: '',
+        missing: false,
+        when: null,
+      }],
+      [{
+        turn: 1,
+        title: 'Tracked Report',
+        description: 'Marked missing before replay',
+        downloadPath: '/dl/tracked',
+        missing: false,
+        when: 1_700_000_021_000,
+      }],
+      [{
+        turn: 1,
+        title: 'Tracked Report',
+        description: 'Marked missing before replay',
+        downloadPath: '/dl/tracked',
+        missing: true,
+        when: 1_700_000_021_000,
+      }],
+    ])
+    expect(store.deliveriesOf(explicitMissingLane, 1)).toEqual([
+      expect.objectContaining({
+        path: '/w/explicit-missing.md',
+        title: 'Tracked Report',
+        description: 'Marked missing before replay',
+        downloadPath: '/dl/tracked',
+        missing: true,
+        when: 1_700_000_021_000,
+      }),
+    ])
+  })
+
+  it('rejects replay when pipe delimiters shift between Products title and description', () => {
+    const lane = store.newLane('main:pipe-delimiter-collision', true)
+    const deliveryTurn = (title: string, description: string): HistoryMessage[] => [
+      { role: 'user', text: 'prepare budget', timestamp: '2026-12-10T10:20:00Z' },
+      { role: 'assistant', text: '', tool_calls: [{ id: 'del-pipe-1', name: 'deliver_files', arguments: '{}' }] },
+      {
+        role: 'tool',
+        text: 'delivered',
+        tool_call_id: 'del-pipe-1',
+        name: 'deliver_files',
+        metadata: {
+          raven_delivery: {
+            delivered_at: 1_700_000_022_000,
+            files: [{
+              path: '/w/budget.md',
+              name: 'budget.md',
+              title,
+              description,
+              download_path: '/dl/budget',
+            }],
+          },
+        },
+      },
+      { role: 'assistant', text: 'budget ready', timestamp: '2026-12-10T10:20:05Z' },
+    ]
+
+    store.history(lane, deliveryTurn('Budget', 'Q4|reviewed'))
+    expect(store.deliveriesOf(lane, 1)).toEqual([
+      expect.objectContaining({
+        path: '/w/budget.md',
+        title: 'Budget',
+        description: 'Q4|reviewed',
+        downloadPath: '/dl/budget',
+        when: 1_700_000_022_000,
+      }),
+    ])
+
+    const accepted = store.history(
+      lane,
+      [
+        { role: 'user', text: 'earlier ask', timestamp: '2026-12-10T10:00:00Z' },
+        { role: 'assistant', text: 'earlier answer', timestamp: '2026-12-10T10:00:05Z' },
+        ...deliveryTurn('Budget|Q4', 'reviewed'),
+      ],
+      [],
+      true,
+    )
+
+    expect(accepted).toBe(false)
+    expect(lane.segs[0]).toMatchObject({ kind: 'ask', body: 'prepare budget' })
+    expect(store.deliveriesOf(lane, 1)).toEqual([
+      expect.objectContaining({
+        path: '/w/budget.md',
+        title: 'Budget',
+        description: 'Q4|reviewed',
+        downloadPath: '/dl/budget',
+        when: 1_700_000_022_000,
+      }),
+    ])
+  })
+
+  it('rejects replay when explicit title matches filename instead of overwriting with prior title', () => {
+    const lane = store.newLane('main:explicit-filename-title', true)
+    const callTurn = (title: string): HistoryMessage[] => [
+      { role: 'user', text: 'prepare budget pdf', timestamp: '2026-12-10T10:30:00Z' },
+      { role: 'assistant', text: '', tool_calls: [{ id: 'del-title-1', name: 'deliver_files', arguments: '{}' }] },
+      {
+        role: 'tool',
+        text: 'delivered',
+        tool_call_id: 'del-title-1',
+        name: 'deliver_files',
+        metadata: {
+          raven_delivery: {
+            delivered_at: 1_700_000_023_000,
+            files: [{
+              path: '/w/budget.pdf',
+              name: 'budget.pdf',
+              title,
+              description: 'Annual budget',
+              download_path: '/dl/budget-pdf',
+            }],
+          },
+        },
+      },
+      { role: 'assistant', text: 'budget pdf ready', timestamp: '2026-12-10T10:30:05Z' },
+    ]
+
+    store.history(lane, callTurn('Budget'))
+    expect(store.deliveriesOf(lane, 1)).toEqual([
+      expect.objectContaining({
+        path: '/w/budget.pdf',
+        name: 'budget.pdf',
+        title: 'Budget',
+        description: 'Annual budget',
+        downloadPath: '/dl/budget-pdf',
+      }),
+    ])
+
+    const observedTitles: Array<Array<{ turn: number | null; title: string }>> = []
+    const unsub = subscribeDeliveries(() => {
+      observedTitles.push(
+        deliveriesSnapshot()
+          .filter((d) => d.path === '/w/budget.pdf')
+          .map((d) => ({ turn: d.turn, title: d.title })),
+      )
+    })
+    let accepted!: boolean
+    try {
+      accepted = store.history(
+        lane,
+        [
+          { role: 'user', text: 'earlier ask', timestamp: '2026-12-10T10:00:00Z' },
+          { role: 'assistant', text: 'earlier answer', timestamp: '2026-12-10T10:00:05Z' },
+          ...callTurn('budget.pdf'),
+        ],
+        [],
+        true,
+      )
+    } finally {
+      unsub()
+    }
+
+    expect(accepted).toBe(false)
+    expect(observedTitles).toEqual([
+      [],
+      [{ turn: 2, title: 'budget.pdf' }],
+      [{ turn: 1, title: 'Budget' }],
+    ])
+    expect(store.deliveriesOf(lane, 1)).toEqual([
+      expect.objectContaining({ path: '/w/budget.pdf', title: 'Budget' }),
+    ])
+  })
+
+  it('pairs skipped older same-path omissions to their own Products slot instead of borrowing a newer verified slot metadata', () => {
+    const lane = store.newLane('main:skipped-older-verified-newer-slot', true)
+    const olderSkippedTurn = (enriched?: { title: string; description: string; download_path: string }): HistoryMessage[] => [
+      { role: 'user', text: 'older untimestamped ask' },
+      { role: 'assistant', text: '', tool_calls: [{ name: 'deliver_files', arguments: '{}' }] },
+      {
+        role: 'tool',
+        text: 'delivered',
+        name: 'deliver_files',
+        metadata: {
+          raven_delivery: {
+            files: [{
+              path: '/w/shared.md',
+              name: 'shared.md',
+              ...(enriched ?? {}),
+            }],
+          },
+        },
+      },
+      { role: 'assistant', text: 'older done' },
+    ]
+    const newerVerifiedTurn = (enriched?: { title: string; description: string; download_path: string }): HistoryMessage[] => [
+      { role: 'user', text: 'newer verified ask', timestamp: '2026-12-10T10:40:00Z' },
+      { role: 'assistant', text: '', tool_calls: [{ name: 'deliver_files', arguments: '{}' }] },
+      {
+        role: 'tool',
+        text: 'delivered',
+        name: 'deliver_files',
+        metadata: {
+          raven_delivery: {
+            files: [{
+              path: '/w/shared.md',
+              name: 'shared.md',
+              ...(enriched ?? {}),
+            }],
+          },
+        },
+      },
+      { role: 'assistant', text: 'newer done', timestamp: '2026-12-10T10:40:05Z' },
+    ]
+
+    store.history(lane, [
+      ...olderSkippedTurn({ title: 'Older Draft', description: 'Turn 1 summary', download_path: '/dl/older-draft' }),
+      ...newerVerifiedTurn({ title: 'Newer Final', description: 'Turn 2 summary', download_path: '/dl/newer-final' }),
+    ])
+    expect(store.deliveriesOf(lane, 1)).toEqual([
+      expect.objectContaining({ title: 'Older Draft', description: 'Turn 1 summary', downloadPath: '/dl/older-draft' }),
+    ])
+    expect(store.deliveriesOf(lane, 2)).toEqual([
+      expect.objectContaining({ title: 'Newer Final', description: 'Turn 2 summary', downloadPath: '/dl/newer-final' }),
+    ])
+
+    const accepted = store.history(
+      lane,
+      [
+        { role: 'user', text: 'earliest ask', timestamp: '2026-12-10T09:00:00Z' },
+        { role: 'assistant', text: 'earliest answer', timestamp: '2026-12-10T09:00:05Z' },
+        ...olderSkippedTurn(),
+        ...newerVerifiedTurn(),
+      ],
+      [],
+      true,
+    )
+
+    expect(accepted).toBe(true)
+    expect(lane.segs[0]).toMatchObject({ kind: 'ask', body: 'earliest ask' })
+    expect(store.deliveriesOf(lane, 2)).toEqual([
+      expect.objectContaining({ path: '/w/shared.md', title: 'shared.md', description: '', downloadPath: '' }),
+    ])
+    expect(store.deliveriesOf(lane, 3)).toEqual([
+      expect.objectContaining({ path: '/w/shared.md', title: 'Newer Final', description: 'Turn 2 summary', downloadPath: '/dl/newer-final' }),
+    ])
+  })
+
+  it('rejects replay when colon delimiters shift between delegated label and body', () => {
+    const lane = store.newLane('main:sdlv-colon-collision', true)
+    const delegatedMsg = (label: string, body: string): HistoryMessage[] => [
+      {
+        role: 'user',
+        text: body,
+        timestamp: '2026-12-10T10:50:00Z',
+        delegated: {
+          kind: 'spawn',
+          label,
+          status: 'ok',
+          run_id: 'run-colon',
+          node_id: 'node-colon',
+          agent: 'raven',
+        },
+      },
+      { role: 'assistant', text: 'delegated reply', timestamp: '2026-12-10T10:50:05Z' },
+    ]
+
+    store.history(lane, delegatedMsg('A:B', 'C'))
+    expect(lane.segs[0]).toMatchObject({ kind: 'sdlv', label: 'A:B', body: 'C' })
+
+    const accepted = store.history(
+      lane,
+      [
+        { role: 'user', text: 'earlier ask', timestamp: '2026-12-10T10:00:00Z' },
+        { role: 'assistant', text: 'earlier answer', timestamp: '2026-12-10T10:00:05Z' },
+        ...delegatedMsg('A', 'B:C'),
+      ],
+      [],
+      true,
+    )
+
+    expect(accepted).toBe(false)
+    expect(lane.segs[0]).toMatchObject({ kind: 'sdlv', label: 'A:B', body: 'C' })
+  })
+})
+
+describe('explicit delivery fields during preserving replay', () => {
+  const report = { path: '/w/report.md', name: 'report.md' }
+  const enriched = {
+    title: 'Quarterly report', description: 'Reviewed report', download_path: '/dl/reviewed',
+  }
+  const enrichedRow = {
+    title: enriched.title, description: enriched.description, downloadPath: enriched.download_path,
+  }
+  const defaults = { title: report.name, description: '', downloadPath: '', missing: false }
+  const earlier: HistoryMessage[] = [
+    { role: 'user', text: 'earlier question', timestamp: '2026-12-10T09:00:00Z' },
+    { role: 'assistant', text: 'earlier answer' },
+  ]
+  const deliveryTurn = (
+    files: Array<Record<string, unknown>>, ask = 'deliver reports', timestamp = '2026-12-10T10:00:00Z',
+  ): HistoryMessage[] => [
+    { role: 'user', text: ask, timestamp },
+    { role: 'tool', name: 'deliver_files', text: 'delivered', metadata: { raven_delivery: { files } } },
+    { role: 'assistant', text: 'reports delivered' },
+  ]
+
+  it('rejects each explicit empty text field instead of filling it from the verified turn', () => {
+    const lane = store.newLane('main:explicit-empty-text', true)
+    for (const field of ['download_path', 'description', 'title'] as const) {
+      store.history(lane, deliveryTurn([{ ...report, ...enriched }]))
+      const before = store.deliveriesOf(lane, 1)
+      expect(before).toMatchObject([{ ...report, ...enrichedRow }])
+
+      const replay = deliveryTurn([{ ...report, [field]: '' }])
+      expect(store.history(lane, [...earlier, ...replay], [], true), field).toBe(false)
+      expect(lane.segs[0]).toMatchObject({ kind: 'ask', body: 'deliver reports' })
+      expect(deliveriesSnapshot()).toEqual(before)
+    }
+  })
+
+  it('rejects explicit missing false against gateway enrichment and isolates same-path no-ID turns', () => {
+    const lane = store.newLane('main:gateway-missing-same-path', true)
+    seedDeliveries([{ ...report, ...enriched, missing: true }])
+    expect(deliveriesSnapshot()).toMatchObject([{ ...report, turn: null, missing: true }])
+
+    const sparse = deliveryTurn([report])
+    expect(store.history(lane, sparse, [], true)).toBe(true)
+    const before = store.deliveriesOf(lane, 1)
+    expect(before).toMatchObject([{ ...report, ...enrichedRow, missing: true }])
+
+    const observed: Array<{ downloadPath: string; missing: boolean }> = []
+    const unsubscribe = subscribeDeliveries(() => {
+      const replayed = store.deliveriesOf(lane, 2)[0]
+      if (replayed) observed.push({ downloadPath: replayed.downloadPath, missing: replayed.missing })
+    })
+    const olderDelivery = deliveryTurn([report], 'deliver older report', '2026-12-10T09:00:00Z')
+    try {
+      const explicit = deliveryTurn([{ ...report, missing: false }])
+      expect(store.history(lane, [...olderDelivery, ...explicit], [], true)).toBe(false)
+    } finally {
+      unsubscribe()
+    }
+    expect(observed.at(-1)).toEqual({ downloadPath: enrichedRow.downloadPath, missing: false })
+    expect(deliveriesSnapshot()).toEqual(before)
+
+    expect(store.history(lane, [...olderDelivery, ...sparse], [], true)).toBe(true)
+    expect(lane.segs[0]).toMatchObject({ kind: 'ask', body: 'deliver older report' })
+    expect(store.deliveriesOf(lane, 1)).toMatchObject([{ ...report, ...defaults }])
+    expect(store.deliveriesOf(lane, 2)).toMatchObject([{ ...report, ...enrichedRow, missing: true }])
+  })
+
+  it('preserves a single Products card with 30 files when replay prepends an earlier turn', () => {
+    const lane = store.newLane('main:multi-file-products', true)
+    const files = Array.from({ length: 30 }, (_, index) => ({
+      path: `/w/report-${index}.md`, name: `report-${index}.md`, title: `Report ${index}`,
+      description: `Section ${index}`, download_path: `/dl/report-${index}`,
+    }))
+    const expected = files.map(({ download_path, ...file }) => ({ ...file, downloadPath: download_path }))
+    const history = deliveryTurn(files)
+    store.history(lane, history)
+    expect(store.deliveriesOf(lane, 1)).toMatchObject(expected)
+    expect(lane.segs.filter((seg) => seg.kind === 'arts')).toMatchObject([{ turn: 1 }])
+
+    expect(store.history(lane, [...earlier, ...history], [], true)).toBe(true)
+    expect(lane.segs[0]).toMatchObject({ kind: 'ask', body: 'earlier question' })
+    expect(lane.segs.filter((seg) => seg.kind === 'arts')).toMatchObject([{ turn: 2 }])
+    expect(store.deliveriesOf(lane, 2)).toMatchObject(expected)
+  })
+
+  it('restores explicit presence after rollback and starts fresh when the delivery scope is reset', () => {
+    const laneKey = 'main:presence-reset'
+    const lane = store.newLane(laneKey, true)
+    const original = deliveryTurn([{ ...report, ...enriched, description: '', missing: true }], undefined, '')
+    seedDeliveries([{ ...report, description: 'Description from gateway' }])
+    expect(store.history(lane, original, [], false, true, undefined, false)).toBe(true)
+    const expected = { ...report, ...enrichedRow, turn: 1, description: '', missing: true }
+    expect(store.deliveriesOf(lane, 1)).toMatchObject([expected])
+    const before = deliveriesSnapshot().slice()
+
+    const conflicting = deliveryTurn([{ ...report, title: 'Different report' }], undefined, '')
+    expect(store.history(lane, conflicting, [], true, true, undefined, false)).toBe(false)
+    expect(deliveriesSnapshot()).toEqual(before)
+
+    expect(store.history(lane, original, [], true, false, undefined, false)).toBe(true)
+    expect(deliveriesSnapshot()).toMatchObject([expected])
+
+    const sparse = deliveryTurn([report])
+    expect(store.history(lane, [...earlier, ...original], [], true)).toBe(true)
+    const fresh = store.newLane(laneKey, true)
+    expect(store.history(fresh, [])).toBe(true)
+    expect(deliveriesSnapshot()).toEqual([])
+    seedDeliveries([{ ...report, title: 'Fresh report', download_path: '/dl/fresh' }])
+    recordDeliveryRow(deliveryScope, 2, sparse[1]!.metadata)
+    expect(store.deliveriesOf(fresh, 2)).toMatchObject([{ ...report, ...defaults }])
+
+    expect(store.history(fresh, [...earlier, ...sparse], [], true, false)).toBe(true)
+    expect(fresh.segs[0]).toMatchObject({ kind: 'ask', body: 'earlier question' })
+    expect(deliveriesSnapshot()).toMatchObject([{
+      ...report, ...defaults, turn: 2, title: 'Fresh report', downloadPath: '/dl/fresh',
+    }])
+  })
+
+  it('aligns a shifted Products slot using only deliveries from the active scope', () => {
+    const otherLane = store.newLane('agent:other-products', false)
+    const otherFile = { path: '/w/delegated.md', name: 'delegated.md', title: 'Delegated report' }
+    store.agentPaintLane(otherLane, { messages: deliveryTurn([otherFile]), status: 'ok' }, { key: 'other-products' })
+    const otherRows = store.deliveriesOf(otherLane, 1)
+    expect(otherRows).toMatchObject([{ ...otherFile, turn: 1 }])
+
+    const lane = store.newLane('main:shifted-products', true)
+    const original = deliveryTurn([{ ...report, ...enriched, missing: true }], undefined, '')
+    expect(store.history(lane, original)).toBe(true)
+    expect(store.deliveriesOf(lane, 1)).toMatchObject([{ ...report, ...enrichedRow, turn: 1, call: '', missing: true }])
+    expect(lane.segs.filter((seg) => seg.kind === 'arts')).toMatchObject([{ turn: 1 }])
+
+    const sparse = deliveryTurn([report], undefined, '')
+    const accepted = store.history(lane, [...earlier, ...sparse], [], true)
+
+    expect(accepted).toBe(true)
+    expect(lane.segs[0]).toMatchObject({ kind: 'ask', body: 'earlier question' })
+    expect(lane.segs.filter((seg) => seg.kind === 'arts')).toMatchObject([{ turn: 2 }])
+    expect(store.deliveriesOf(lane, 1)).toEqual([])
+    expect(store.deliveriesOf(lane, 2)).toMatchObject([{ ...report, ...defaults, turn: 2, call: '' }])
+    expect(store.deliveriesOf(otherLane, 1)).toEqual(otherRows)
   })
 })

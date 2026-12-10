@@ -20,7 +20,7 @@ import { draw as sessionDraw, endRename, markNew as markNewCurrent, reconcileRow
 import { plainTitle } from '../../features/rail/title'
 import { leaveDeletedSession } from '../../features/rail/wire'
 import { loadPermMode } from '../../features/settings/source'
-import { killStatus, status as transcriptStatus, stopStream } from '../../features/transcript/mount'
+import { hostSegCount, killStatus, releaseLanes, status as transcriptStatus, stopStream, trimHost, trimHostPrefix } from '../../features/transcript/mount'
 import { renderHistory } from '../../features/transcript/source'
 import { wsOnHistory } from '../../features/workspace/record'
 import { wsSetRoot } from '../../features/workspace/source'
@@ -40,9 +40,9 @@ import { clearStaged as clearStagedWorkdir } from '../workdir'
 import { reset as wsReset, setOpen as setWs } from '../ws'
 import { noteRow, pitch, readOnly, unpitch } from './conversation'
 import { applyUsage } from './ctxReport'
-import { dropAll as dropHeldHosts } from './hosts'
+import { cached, clearCursor, LOOKAHEAD, note as noteEarlier, onEvict, reconcile as reconcileEarlier, registerEvictionGuard as registerEarlierEvictionGuard, registerParkedIds as registerEarlierParkedIds, registerWeight as registerEarlierWeight, TAIL as EARLIER_TAIL, touch as touchEarlier } from './earlier'
+import { drop as dropHeldHost, dropAll as dropHeldHosts } from './hosts'
 import { park, resume as resumeInPlace } from './residency'
-import { note as noteEarlier } from './earlier'
 import { refreshDag, resume as resumeConversation } from './resume'
 import { open as sessionOpen, replace as sessionReplace, rows as sessionRows, sess } from './rows'
 import { drain, SessionRuntime, reset as resetTurnState } from './runtime'
@@ -52,6 +52,54 @@ import type { SessRow } from '../../features/rail/types'
 
 const byKey = new Map<string, SessionRuntime>()
 const bySub = new Map<string, SessionRuntime>()
+
+function hasInFlightTurn(rt: SessionRuntime): boolean {
+  return (rt.events?.length ?? 0) > 0
+    || rt.phase.phase !== 'idle' || rt.st !== null || rt.open.size > 0 || rt.holding
+}
+
+registerEarlierEvictionGuard((id) => {
+  const rt = byKey.get(id)
+  return !!rt && hasInFlightTurn(rt)
+})
+
+onEvict((id, full, droppedRows) => {
+  const rt = byKey.get(id)
+  if (!rt?.host || hasInFlightTurn(rt)) return
+  const dropParked = (): void => {
+    if (!rt.host || hasInFlightTurn(rt)) return
+    dropHeldHost(rt.host)
+    rt.host = null
+    rt.events = null
+    if (typeof releaseLanes === 'function') releaseLanes()
+  }
+  if (full) {
+    dropParked()
+    return
+  }
+  if (droppedRows.length && typeof trimHostPrefix === 'function') {
+    const res = trimHostPrefix(rt.host, droppedRows.length, EARLIER_TAIL)
+    if (!res.aligned) {
+      dropParked()
+      clearCursor(id)
+    }
+    return
+  }
+  if (typeof trimHost === 'function') {
+    trimHost(rt.host, undefined, EARLIER_TAIL)
+  }
+})
+
+registerEarlierWeight((id) => {
+  const rt = byKey.get(id)
+  return rt?.host && typeof hostSegCount === 'function' ? hostSegCount(rt.host) : 0
+})
+
+registerEarlierParkedIds(() => {
+  const ids: string[] = []
+  byKey.forEach((rt, id) => { if (rt.host) ids.push(id) })
+  return ids
+})
 
 /* The new-task screen: a conversation that does not exist on disk yet. It is a
    runtime like any other so that a model, a tier and a permission mode picked
@@ -136,6 +184,7 @@ export function mint(rt: SessionRuntime, key: string): void {
   if (rt.subscriptionId) bySub.set(rt.subscriptionId, rt)
   if (draftRt === rt) draftRt = null
   activeRt = rt
+  touchEarlier(key)
 }
 
 /* ---- subscriptions ----------------------------------------------------- */
@@ -243,6 +292,7 @@ function resetView(rt: SessionRuntime): void {
      that kept its turn: `park` above took that host off and filed it on the
      runtime it belongs to. */
   $('#stage')!.innerHTML = ''
+  if (typeof releaseLanes === 'function') releaseLanes()
   $('#flash')!.textContent = ''
   drawMeter(); goState(); drawBanner()
 }
@@ -362,6 +412,11 @@ export async function switchTo(s: SessRow, turnOver = false): Promise<void> {
   if (rt.events) {
     sessionSet(s.id)
     resume(rt)
+    touchEarlier(s.id)
+    const retained = cached(s.id)
+    if (retained) {
+      noteEarlier(s.id, retained.rows.length, retained.has, retained.rows, retained.rows.length ? retained.oldest : undefined, LOOKAHEAD, retained.earlierRows ?? 0)
+    }
     /* Unconditional, where this used to claim the recorded subscription itself
        and fall back to subscribing when there was none: `subscribe` already
        does exactly that, and one path through it is what keeps the rule in a
@@ -431,16 +486,25 @@ export async function switchTo(s: SessRow, turnOver = false): Promise<void> {
        stamped them onto the rows that started them. This is the only source
        that survives a run the reader never saw start: no live event reached
        this page for it, so nothing was written down -- see state/session/resume.ts. */
-    const dagRuns = (r.messages || [])
+    const fresh = r.messages || []
+    const merged = reconcileEarlier(
+      s.id,
+      fresh,
+      !!r.has_more,
+      typeof r.oldest_index === 'number' ? r.oldest_index : undefined,
+      typeof r.total_messages === 'number' ? r.total_messages : undefined,
+    )
+    const dagRuns = merged.rows
       .map((m) => (m && m.dag_run_id) || '')
       .filter((id): id is string => !!id)
-    noteEarlier(s.id, (r.messages || []).length, !!r.has_more)
-    if (r.messages && r.messages.length) {
-      renderHistory(r.messages)
+    const retainedEarlierRows = Math.max(0, merged.rows.length - fresh.length)
+    noteEarlier(s.id, merged.rows.length, merged.has, merged.rows, merged.oldest, LOOKAHEAD, retainedEarlierRows)
+    if (merged.rows.length) {
+      renderHistory(merged.rows)
       /* Rebuild what the panel can from the replay. Stored messages keep the
          tool name and its result but not the call arguments, so this recovers
          the changed paths and counts the rest -- see wsOnHistory. */
-      wsOnHistory(r.messages)
+      wsOnHistory(merged.rows)
     } else if (isImportedKey(s.id)) {
       /* Not the empty state: a package with no session record still has a
          trajectory, and the empty state is what takes the toggle to it away. */
@@ -587,6 +651,8 @@ export { holdsHost } from './hosts'
    conversation must not be the next case's active one. */
 export function _resetForTests(): void {
   if (listedRunTimer) { clearTimeout(listedRunTimer); listedRunTimer = null }
+  byKey.clear()
+  bySub.clear()
   draftRt = null
   activeRt = null
   switches = 0
