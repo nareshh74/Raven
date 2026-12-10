@@ -169,3 +169,6 @@ agents/*/config.migrations.json
 # `git add -A` next to a live workspace would otherwise commit them.
 tool-output/
 tools/raven-skillpack/target/
+
+# graft's local graph cache — regenerable, not committed (run `graft build`).
+/graft/

@@ -121,3 +121,40 @@ def test_resume_cache_lives_on_the_raven_config_and_is_writable():
     c = RavenConfig.model_validate({"sessions": {"warmRecent": 3, "resumeTail": 7}})
     assert (c.sessions.warm_recent, c.sessions.resume_tail) == (3, 7)
     assert "sessions.warmRecent" in console._SETTINGS_SIMPLE_KEYS and "sessions.resumeTail" in console._SETTINGS_SIMPLE_KEYS
+
+
+def test_peek_metadata_reads_newest_record_without_full_load_and_invalidates(tmp_path, monkeypatch):
+    import raven.session.manager as mod
+
+    m = SessionManager(tmp_path)
+    p = tmp_path / "sessions" / "tui" / "big.jsonl"
+    _write(p, 200)
+    # Append a newer metadata record (e.g. from append_metadata_patch)
+    m.append_metadata_patch("tui:big", {"title": "Updated", "reasoning_effort": "high"})
+
+    def _boom(*args, **kwargs):
+        raise AssertionError("full read_session_file must not be called for metadata reads")
+
+    monkeypatch.setattr(mod, "read_session_file", _boom)
+
+    meta = m.peek_metadata("tui:big")
+    assert meta is not None
+    assert meta["title"] == "Updated"
+    assert meta["reasoning_effort"] == "high"
+    # Second read hits metadata cache; unknown key returns None without caching a ghost
+    assert m.peek_metadata("tui:big") == meta
+    assert m.peek_metadata("tui:missing") is None
+    assert "tui:missing" not in m._cache
+
+    # External write invalidates stamp
+    m.append_metadata_patch("tui:big", {"title": "Third"})
+    assert m.peek_metadata("tui:big")["title"] == "Third"
+
+
+def test_warm_recent_tails_skips_subagents_directories(tmp_path):
+    m = SessionManager(tmp_path)
+    _write(tmp_path / "sessions" / "tui" / "a.jsonl", 4)
+    _write(tmp_path / "sessions" / "tui" / "subagents" / "sub1.jsonl", 4)
+    m.configure_resume_cache(5, 2)
+    assert m.warm_recent_tails() == 1
+    assert list(m._tails) == ["tui:a"]
