@@ -183,3 +183,49 @@ def test_peek_reuses_four_entry_lru_and_invalidates_on_append(tmp_path, monkeypa
     assert len(m.peek("tui:a").messages) == 11
     assert loads[-1] == "tui:a"
     assert m.peek("tui:missing") is None
+
+
+def test_peek_invalidates_on_managed_write_delete_and_same_size_rewrite(tmp_path):
+    import os
+
+    m = SessionManager(tmp_path)
+    key = "tui:same_size"
+    path = m.session_path(key)
+    _write(path, 4)
+
+    first = m.peek(key)
+    assert first is not None and first.messages[0]["content"] == "m0 héllo 漢字"
+
+    # 1. Explicit invalidation on managed metadata patch & save.
+    assert m.append_metadata_patch(key, {"title": "Patched"})
+    assert key not in m._peek_cache
+    patched = m.peek(key)
+    assert patched is not None and patched.metadata.get("title") == "Patched"
+
+    live = m.get_or_create(key)
+    live.messages[0]["content"] = "msg X"
+    live._refile_rows = True
+    m.save(live)
+    assert key not in m._peek_cache
+    m.invalidate(key)
+    reloaded = m.peek(key)
+    assert reloaded is not None and reloaded.messages[0]["content"] == "msg X"
+
+    # 2. External file replacement preserving exact mtime and byte size (different inode/ctime).
+    orig_stat = path.stat()
+    orig_bytes = path.read_bytes()
+    replaced_bytes = orig_bytes.replace(b'"msg X"', b'"msg Y"')
+    assert replaced_bytes != orig_bytes
+    assert len(replaced_bytes) == len(orig_bytes)
+    tmp_file = path.with_suffix(".tmp")
+    tmp_file.write_bytes(replaced_bytes)
+    os.utime(tmp_file, ns=(orig_stat.st_atime_ns, orig_stat.st_mtime_ns))
+    os.replace(tmp_file, path)
+    os.utime(path, ns=(orig_stat.st_atime_ns, orig_stat.st_mtime_ns))
+    after_replace = m.peek(key)
+    assert after_replace is not None and after_replace.messages[0]["content"] == "msg Y"
+
+    # 3. Managed delete drops peek cache.
+    assert m.delete(key) is True
+    assert key not in m._peek_cache
+    assert m.peek(key) is None

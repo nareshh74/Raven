@@ -21,7 +21,7 @@ import { plainTitle } from '../../features/rail/title'
 import { leaveDeletedSession } from '../../features/rail/wire'
 import { loadPermMode } from '../../features/settings/source'
 import { hostSegCount, killStatus, releaseLanes, status as transcriptStatus, stopStream, trimHost, trimHostPrefix } from '../../features/transcript/mount'
-import { renderHistory } from '../../features/transcript/source'
+import { historyVersion, prependHistory, preserveAnchor, renderHistory } from '../../features/transcript/source'
 import { wsOnHistory } from '../../features/workspace/record'
 import { wsSetRoot } from '../../features/workspace/source'
 import { loadDeliveries } from '../../features/workspace/store'
@@ -40,7 +40,7 @@ import { clearStaged as clearStagedWorkdir } from '../workdir'
 import { reset as wsReset, setOpen as setWs } from '../ws'
 import { noteRow, pitch, readOnly, unpitch } from './conversation'
 import { applyUsage } from './ctxReport'
-import { cached, clearCursor, leave as leaveEarlier, note as noteEarlier, onEvict, reconcile as reconcileEarlier, registerEvictionGuard as registerEarlierEvictionGuard, registerParkedIds as registerEarlierParkedIds, registerWeight as registerEarlierWeight, TAIL as EARLIER_TAIL, touch as touchEarlier } from './earlier'
+import { cached, clearCursor, connectHistoryView, leave as leaveEarlier, note as noteEarlier, onEvict, reconcile as reconcileEarlier, registerEvictionGuard as registerEarlierEvictionGuard, registerParkedIds as registerEarlierParkedIds, registerWeight as registerEarlierWeight, resumeEarlierDemand, TAIL as EARLIER_TAIL, touch as touchEarlier } from './earlier'
 import { drop as dropHeldHost, dropAll as dropHeldHosts } from './hosts'
 import { park, resume as resumeInPlace } from './residency'
 import { refreshDag, resume as resumeConversation } from './resume'
@@ -52,6 +52,9 @@ import type { SessRow } from '../../features/rail/types'
 
 const byKey = new Map<string, SessionRuntime>()
 const bySub = new Map<string, SessionRuntime>()
+
+connectHistoryView({ busy: () => turn.busy(), version: historyVersion, render: renderHistory, prepend: prependHistory, preserveAnchor })
+turn.onIdle?.(resumeEarlierDemand)
 
 function hasInFlightTurn(rt: SessionRuntime): boolean {
   if (rt.parkedDone) return false

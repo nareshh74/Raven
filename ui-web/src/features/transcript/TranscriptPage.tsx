@@ -2008,9 +2008,12 @@ export function StageView({ lane }: { lane: Lane }): ReactElement {
   const anchor = useRef<Anchor | null>(null)
   const isWindowMutatingRef = useRef(false)
   const nearTopRef = useRef(false)
+  const nearBottomRef = useRef(false)
   const [nearTop, setNearTop] = useState(false)
+  const [awayFromBottom, setAwayFromBottom] = useState(false)
   const lastDirection = useRef<'top' | 'bottom' | null>(null)
   const underflowFilled = useRef(false)
+  const onEdgeRef = useRef<(side: 'top' | 'bottom', near: boolean) => void>(() => {})
   const earlier = useSyncExternalStore(earlierSubscribe, earlierSnapshot)
   /* Tail-follow after the commit, so the new height is the one measured. A
      reader following the tail reads nothing above it, so a window grown that
@@ -2018,8 +2021,8 @@ export function StageView({ lane }: { lane: Lane }): ReactElement {
   useEffect(() => {
     if (!lane.main) return
     tail.down()
-    if (tail.isStuck()) {
-      if (lane.main && earlierSnapshot().oldest !== undefined && !earlierSnapshot().busy) compactHistory(store.compactToTail(lane))
+    if (tail.isStuck() && lane.winTo === 0) {
+      if (earlierSnapshot().oldest !== undefined && !earlierSnapshot().busy) compactHistory(store.compactToTail(lane))
       store.trimWindow(lane)
     }
   }, [lane, req])
@@ -2034,7 +2037,7 @@ export function StageView({ lane }: { lane: Lane }): ReactElement {
     const scroll = document.getElementById('scroll')
     if (held && scroll && held.row.isConnected) {
       const shift = held.row.getBoundingClientRect().top - held.top
-      if (shift) scroll.scrollTo({ top: Math.max(0, scroll.scrollTop + shift), behavior: 'instant' })
+      if (shift) tail.correctScroll(scroll, scroll.scrollTop + shift)
     }
     isWindowMutatingRef.current = false
   }, [lane, from, lane.winTo, lane.listV])
@@ -2043,10 +2046,20 @@ export function StageView({ lane }: { lane: Lane }): ReactElement {
     if (!lane.main || !scroll) return
     let top = scroll.scrollTop
     const atEnd = (): void => {
-      if (isWindowMutatingRef.current) return
+      if (tail.consumeCorrection(scroll) || isWindowMutatingRef.current) {
+        top = scroll.scrollTop
+        return
+      }
+      const prevDir = lastDirection.current
       if (scroll.scrollTop !== top) lastDirection.current = scroll.scrollTop < top ? 'top' : 'bottom'
       top = scroll.scrollTop
-      if (scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight < 4) {
+      const gap = scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight
+      setAwayFromBottom(gap >= 4)
+      if (lastDirection.current && lastDirection.current !== prevDir) {
+        if (lastDirection.current === 'top' && nearTopRef.current) onEdgeRef.current('top', true)
+        if (lastDirection.current === 'bottom' && nearBottomRef.current) onEdgeRef.current('bottom', true)
+      }
+      if (lane.winTo === 0 && gap < 4) {
         if (earlierSnapshot().oldest !== undefined && !earlierSnapshot().busy) compactHistory(store.compactToTail(lane))
         store.trimWindow(lane)
       }
@@ -2066,6 +2079,8 @@ export function StageView({ lane }: { lane: Lane }): ReactElement {
     if (side === 'top') {
       nearTopRef.current = near
       setNearTop(near)
+    } else {
+      nearBottomRef.current = near
     }
     if (!near || isWindowMutatingRef.current) return
     const scroll = document.getElementById('scroll')
@@ -2100,12 +2115,23 @@ export function StageView({ lane }: { lane: Lane }): ReactElement {
     } else if (!lastDirection.current) return
     void requestEarlier()
   }
+  onEdgeRef.current = onEdge
+  const jumpToLatest = (): void => {
+    lastDirection.current = 'bottom'
+    setAwayFromBottom(false)
+    tail.setStuck(true)
+    store.windowToTail(lane)
+    if (lane.main && earlierSnapshot().oldest !== undefined && !earlierSnapshot().busy) compactHistory(store.compactToTail(lane))
+    store.trimWindow(lane)
+    tail.down()
+  }
   useEffect(() => {
     if (!nearTopRef.current || !lane.main || earlier.busy || earlier.failed || earlier.mismatch || !earlier.has) return
     const remaining = lane.segs.slice(0, startIndex(lane.segs, lane.winFrom)).filter(opens).length
     if (lastDirection.current === 'top' && remaining <= WIDEN_TURNS) void requestEarlier()
   }, [lane, lane.listV, earlier.busy, earlier.failed, earlier.mismatch, earlier.has])
   const ownsEarlier = lane.main && earlier.id === currentSession()
+  const showJumpLatest = lane.main && (lane.winTo > 0 || awayFromBottom)
   return (
     <>
       {ownsEarlier && earlier.busy && nearTop ? (
@@ -2124,6 +2150,17 @@ export function StageView({ lane }: { lane: Lane }): ReactElement {
       {start > 0 || (ownsEarlier && earlier.has) ? <WindowEdge side="top" at={`${from}:${lane.listV}:${earlier.busy}`} onEdge={onEdge} mutating={isWindowMutatingRef} /> : null}
       {stageRows(lane, start, end)}
       {end < lane.segs.length ? <WindowEdge side="bottom" at={`${lane.winTo}:${lane.listV}`} onEdge={onEdge} mutating={isWindowMutatingRef} /> : null}
+      {showJumpLatest ? (
+        <button
+          type="button"
+          className="transcript-jump-latest"
+          data-testid="jump-to-latest"
+          aria-label={t('gui.transcript.jump_latest')}
+          onClick={jumpToLatest}
+        >
+          {t('gui.transcript.jump_latest')}
+        </button>
+      ) : null}
     </>
   )
 }

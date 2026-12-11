@@ -6196,7 +6196,7 @@ describe('transcript island, the lane window', () => {
     await act(async () => { await Promise.resolve() })
     expect(calls).toEqual([{ session_id: 's1', before: 100, limit: 100 }])
     expect(cachedEarlier('s1')!.rows).toHaveLength(TAIL)
-    expect(document.body.textContent).not.toContain('earlier_paused')
+    expect(document.body.textContent).not.toContain('Background loading paused')
   })
   it('retains only a recent raw tail while normalized history remains scrollable', async () => {
     const initial = turns(200)
@@ -6240,7 +6240,7 @@ describe('transcript island, the lane window', () => {
         return new Promise((resolve, reject) => { finishAPrefetch = resolve; rejectAPrefetch = reject })
       }
       if (params.session_id === 's-b' && params.before === undefined) {
-        return Promise.resolve({ session_id: 's-b', info: {}, messages: bInit, oldest_index: 10, has_more: true })
+        return Promise.resolve({ session_id: 's-b', info: {}, messages: bInit, oldest_index: 2, has_more: true })
       }
       bPrefetchCalls.push(params)
       return new Promise((resolve) => { finishBPrefetch = resolve })
@@ -6285,7 +6285,7 @@ describe('transcript island, the lane window', () => {
       })
       await Promise.resolve()
     })
-    expect(bPrefetchCalls).toEqual([{ session_id: 's-b', before: 10, limit: 100 }])
+    expect(bPrefetchCalls).toEqual([{ session_id: 's-b', before: 2, limit: 100 }])
     expect(earlierSnapshot()).toMatchObject({ id: 's-b', has: false, busy: false })
     while (edge()) reach()
     const bTextsAfter = asks().map((el) => (el.querySelector('.msg.me')?.textContent || '').trim())
@@ -7001,7 +7001,7 @@ describe('transcript island, the lane window', () => {
     }) as typeof sc.scrollTo
 
     const olderOpener: HistoryMessage[] = [{ role: 'user', text: 'split turn opener question' }]
-    await fakeGateway(() => Promise.resolve({ messages: olderOpener, oldest_index: 0, has_more: false }))
+    await fakeGateway(() => Promise.resolve({ messages: olderOpener, oldest_index: 1, has_more: false }))
     const origGetRect = HTMLElement.prototype.getBoundingClientRect
     const rectSpy = vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
       if (this.dataset?.segId === segId || this.classList?.contains('ai')) {
@@ -7229,5 +7229,131 @@ describe('transcript island, the lane window', () => {
       })
     }
     expect(asks()).toHaveLength(45)
+  })
+
+  it('does not compact history when hitting the bottom of a mid-history window (winTo > 0)', () => {
+    const big = turns(800)
+    setCurrent('s1')
+    act(() => {
+      // Initial load: start at 500 turns, then prepend 300 more so lane holds 1600 source rows without tail-follow compacting on open.
+      tail.setStuck(false)
+      mount.history(big)
+      noteEarlier('s1', big.length, true, big.slice(-TAIL) as never, 100)
+    })
+    const lane = mount.shownLane()!
+    // Move to mid-history so winTo > 0 and source rows exceed 1500.
+    const askIds = lane.segs.filter((s) => s.kind === 'ask').map((s) => s.id)
+    expect(askIds).toHaveLength(800)
+    act(() => { mount.reveal(askIds[10]!) })
+    expect(lane.winTo).toBeGreaterThan(0)
+    // Scrolling to the bottom of the mounted mid-history window must NOT discard cached history.
+    size(4000, 500, 3500)
+    act(() => { scroller().dispatchEvent(new Event('scroll')) })
+    expect(lane.segs.filter((s) => s.kind === 'ask')).toHaveLength(800)
+    expect(lane.winTo).toBeGreaterThan(0)
+    expect(earlierSnapshot().oldest).toBe(100)
+    expect(store.compactToTail(lane)).toBe(0)
+  })
+
+  it('shows jump-to-latest when away from tail and jumps directly to newest turns in one click', () => {
+    const big = turns(800)
+    setCurrent('s1')
+    act(() => {
+      tail.setStuck(false)
+      mount.history(big)
+      noteEarlier('s1', big.length, true, big.slice(-TAIL) as never, 100)
+    })
+    const lane = mount.shownLane()!
+    const askIds = lane.segs.filter((s) => s.kind === 'ask').map((s) => s.id)
+    expect(askIds).toHaveLength(800)
+    expect(document.querySelector('[data-testid="jump-to-latest"]')).toBeNull()
+    act(() => { mount.reveal(askIds[10]!) })
+    const jumpBtn = document.querySelector<HTMLButtonElement>('[data-testid="jump-to-latest"]')
+    expect(jumpBtn).not.toBeNull()
+    expect(jumpBtn!.getAttribute('aria-label')).toBeTruthy()
+    const scrollToSpy = vi.spyOn(scroller(), 'scrollTo')
+    act(() => { jumpBtn!.click() })
+    expect(lane.winTo).toBe(0)
+    expect(lastAsk()).toBe('question 800')
+    expect(asks().length).toBeLessThanOrEqual(20)
+    expect(scrollToSpy).toHaveBeenCalled()
+    expect(document.querySelector('[data-testid="jump-to-latest"]')).toBeNull()
+    // Compacted the >1500 source rows on jump to real tail.
+    expect(earlierSnapshot().oldest).toBeGreaterThan(100)
+  })
+
+  it('does not let programmatic anchor scrollTo poison upward scroll direction or stall an intersecting top sentinel', () => {
+    act(() => { mount.history(turns(120)) })
+    const sc = scroller()
+    size(6000, 500, 5500)
+    // User scrolls upward.
+    size(6000, 500, 100)
+    act(() => { sc.dispatchEvent(new Event('scroll')) })
+
+    // Simulate anchor correction firing a queued scroll event after layout effect clears isWindowMutatingRef.
+    const row = sc.querySelector<HTMLElement>('#stage [data-ask]')!
+    let topVal = 120
+    const origRect = HTMLElement.prototype.getBoundingClientRect
+    const rectSpy = vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+      if (this === sc) return { top: 0, bottom: 500 } as DOMRect
+      if (this === row) return { top: topVal, bottom: topVal + 40 } as DOMRect
+      return origRect.call(this)
+    })
+    let queuedTop: number | null = null
+    const origScrollTo = sc.scrollTo
+    sc.scrollTo = ((opts?: ScrollToOptions | number) => {
+      if (typeof opts === 'object' && opts && typeof opts.top === 'number') {
+        queuedTop = opts.top
+      }
+    }) as typeof sc.scrollTo
+
+    // Widen upward once while shifting anchor row down by +400px (mimicking prepended turns above).
+    const origWiden = store.widenWindow
+    const widenSpy = vi.spyOn(store, 'widenWindow').mockImplementation((...args) => {
+      origWiden(...args)
+      topVal += 400
+    })
+    reach('top')
+    widenSpy.mockRestore()
+    rectSpy.mockRestore()
+    sc.scrollTo = origScrollTo
+
+    // Now the browser dispatches the queued scroll event from our programmatic scrollTo (higher scrollTop).
+    expect(queuedTop).toBe(500)
+    size(6400, 500, queuedTop!)
+    act(() => { sc.dispatchEvent(new Event('scroll')) })
+
+    // Because the programmatic scroll event was ignored, a subsequent top-edge intersection (without
+    // synthetic scroll-up helper) must still widen upward!
+    const firstBefore = firstAsk()
+    const io = FakeObserver.made
+      .filter((o) => !o.gone && o.targets.some((t) => (t as HTMLElement).dataset.edge === 'top')).at(-1)!
+    act(() => {
+      io.cb(io.targets.map((target) => ({ target, isIntersecting: true }) as unknown as IntersectionObserverEntry), io as never)
+    })
+    expect(firstAsk()).not.toBe(firstBefore)
+  })
+
+  it('rechecks an already-intersecting top sentinel when genuine user scroll direction reverses to upward', () => {
+    act(() => { mount.history(turns(120)) })
+    const sc = scroller()
+    // User scrolls downward first so lastDirection === 'bottom'.
+    size(6000, 500, 100)
+    act(() => { sc.dispatchEvent(new Event('scroll')) })
+    size(6000, 500, 300)
+    act(() => { sc.dispatchEvent(new Event('scroll')) })
+    const firstBefore = firstAsk()
+    // Fire IntersectionObserver directly without mutating scroll direction:
+    // top sentinel intersects while direction is downward -> ignored, but nearTopRef stays true.
+    const io = FakeObserver.made
+      .filter((o) => !o.gone && o.targets.some((t) => (t as HTMLElement).dataset.edge === 'top')).at(-1)!
+    act(() => {
+      io.cb(io.targets.map((target) => ({ target, isIntersecting: true }) as unknown as IntersectionObserverEntry), io as never)
+    })
+    expect(firstAsk()).toBe(firstBefore)
+    // User genuinely reverses scroll upward without leaving/re-entering the sentinel margin.
+    size(6000, 500, 150)
+    act(() => { sc.dispatchEvent(new Event('scroll')) })
+    expect(firstAsk()).not.toBe(firstBefore)
   })
 })

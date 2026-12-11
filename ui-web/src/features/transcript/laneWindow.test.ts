@@ -136,8 +136,40 @@ describe('mountedTurns', () => {
     it('protects visible segments even when they are not turn openers', () => {
       const down = widenWin(many, { from: 1, to: 121 }, 'bottom', [4])
       expect(startIndex(many, down.from)).toBeLessThanOrEqual(3)
+      expect(mountedTurns(many, down)).toBeLessThanOrEqual(MAX_MOUNTED_TURNS)
       const up = widenWin(many, { from: 161, to: 281 }, 'top', [278])
       expect(endIndex(many, up.to)).toBeGreaterThan(277)
+      expect(mountedTurns(many, up)).toBeLessThanOrEqual(MAX_MOUNTED_TURNS)
+    })
+    it('enforces the strict 60-turn hard cap even when a tall protected turn spans the opposite edge', () => {
+      // Window mounts turns 80..139 (60 turns: segs 161..280). Protected tall turn
+      // at the far tail (turn 139, seg 278) prevents trimming the tail, so widening
+      // upward must shrink the widening step to 0 instead of exceeding 60 turns.
+      const upPinned = widenWin(many, { from: 161, to: 281 }, 'top', [278])
+      expect(mountedTurns(many, upPinned)).toBeLessThanOrEqual(MAX_MOUNTED_TURNS)
+      expect(endIndex(many, upPinned.to)).toBeGreaterThan(277)
+
+      // Partial overscan at tail: protected turn at turn 129 (seg 259/260 -> idx 258/259)
+      // leaves 10 offscreen turns at the tail that can be trimmed, so widening upward adds
+      // only 10 turns (not 20) and stays strictly at 60 turns.
+      const upPartial = widenWin(many, { from: 161, to: 281 }, 'top', [259])
+      expect(mountedTurns(many, upPartial)).toBe(MAX_MOUNTED_TURNS)
+      expect(startIndex(many, upPartial.from)).toBe(140)
+      expect(endIndex(many, upPartial.to)).toBe(260)
+
+      // Same symmetry when widening downward with a tall protected turn near the top.
+      const downPartial = widenWin(many, { from: 1, to: 121 }, 'bottom', [21])
+      expect(mountedTurns(many, downPartial)).toBe(MAX_MOUNTED_TURNS)
+      expect(startIndex(many, downPartial.from)).toBe(20)
+      expect(endIndex(many, downPartial.to)).toBe(140)
+
+      // Full upward and downward sweep with a moving protected anchor never exceeds 60.
+      let win = { from: 361, to: 0 }
+      for (let i = 0; i < 15; i += 1) {
+        const anchorSeg = many[startIndex(many, win.from) + 10]?.id ?? 1
+        win = widenWin(many, win, 'top', [anchorSeg])
+        expect(mountedTurns(many, win)).toBeLessThanOrEqual(MAX_MOUNTED_TURNS)
+      }
     })
     it('uses slack before trimming and never widens an already complete edge', () => {
       const win = widenWin(many, { from: 361, to: 0 }, 'top')

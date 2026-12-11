@@ -96,30 +96,70 @@ export function mountedTurns(segs: readonly Seg[], win: Win): number {
   return openings(segs).filter((i) => i >= start && i < end).length
 }
 
-/** Widen toward demand and trim the opposite edge, retaining protected turns.
- *  Protected ids may name any segment in a turn, not only its opener. */
+/** Widen toward demand and trim the opposite edge under a strict MAX_MOUNTED_TURNS
+ *  hard cap. Protected ids may name any segment in a turn, not only its opener;
+ *  visible protected turns are kept by shrinking the widening step rather than
+ *  exceeding MAX_MOUNTED_TURNS. */
 export function widenWin(segs: readonly Seg[], win: Win, side: 'top' | 'bottom', protectedIds: readonly number[] = []): Win {
   if (side === 'top' ? !win.from : !win.to) return win
-  const next = side === 'top'
-    ? { from: widenFrom(segs, win.from, WIDEN_TURNS), to: win.to }
-    : { from: win.from, to: widenTo(segs, win.to, WIDEN_TURNS) }
-  const start = startIndex(segs, next.from)
-  const end = endIndex(segs, next.to)
-  const at = openings(segs).filter((i) => i >= start && i < end)
-  if (at.length <= MAX_MOUNTED_TURNS) return next
-  const protectedAt = segs.flatMap((seg, i) => protectedIds.includes(seg.id) ? [i] : [])
-  if (side === 'top') {
-    let cut = at[MAX_MOUNTED_TURNS]!
-    for (const i of protectedAt) {
-      if (i >= cut && i < end) cut = openings(segs).find((j) => j > i) ?? segs.length
-    }
-    next.to = cut === segs.length ? 0 : segs[cut]!.id
-  } else {
-    let cut = at[at.length - MAX_MOUNTED_TURNS]!
-    for (const i of protectedAt) {
-      if (i < cut && i >= start) cut = openings(segs).filter((j) => j <= i).at(-1) ?? 0
-    }
-    next.from = cut === 0 ? 0 : segs[cut]!.id
+  const all = openings(segs)
+  if (all.length <= MAX_MOUNTED_TURNS) {
+    return side === 'top'
+      ? { from: widenFrom(segs, win.from, WIDEN_TURNS), to: win.to }
+      : { from: win.from, to: widenTo(segs, win.to, WIDEN_TURNS) }
   }
-  return next
+  const curStart = startIndex(segs, win.from)
+  const curEnd = endIndex(segs, win.to)
+  const curFromK = all.findIndex((i) => i >= curStart)
+  const fromK = curFromK < 0 ? all.length : curFromK
+  const curToK = all.findIndex((i) => i >= curEnd)
+  const toK = curToK < 0 ? all.length : curToK
+
+  const turnOf = (idx: number): number => {
+    let k = -1
+    for (let t = 0; t < all.length; t += 1) {
+      if (all[t]! <= idx) k = t
+      else break
+    }
+    return k
+  }
+
+  let protMin = Infinity
+  let protMax = -1
+  if (protectedIds.length) {
+    const protSet = new Set(protectedIds)
+    for (let i = curStart; i < curEnd; i += 1) {
+      if (!protSet.has(segs[i]!.id)) continue
+      const k = turnOf(i)
+      if (k >= fromK && k < toK) {
+        if (k < protMin) protMin = k
+        if (k > protMax) protMax = k
+      }
+    }
+  }
+
+  let nextFromK = fromK
+  let nextToK = toK
+  if (side === 'top') {
+    const desiredFromK = Math.max(0, fromK - WIDEN_TURNS)
+    // Trim offscreen tail first, never past the last protected turn; if that
+    // cannot keep <= MAX_MOUNTED_TURNS, reduce the upward widening step.
+    const minToK = protMax >= 0 ? Math.min(all.length, protMax + 1) : 0
+    const boundedFromK = Math.max(desiredFromK, minToK - MAX_MOUNTED_TURNS)
+    nextFromK = Math.min(fromK, Math.max(0, boundedFromK))
+    nextToK = Math.min(toK, nextFromK + MAX_MOUNTED_TURNS)
+  } else {
+    const desiredToK = Math.min(all.length, toK + WIDEN_TURNS)
+    // Trim offscreen head first, never past the first protected turn; if that
+    // cannot keep <= MAX_MOUNTED_TURNS, reduce the downward widening step.
+    const maxFromK = protMin < Infinity ? protMin : all.length
+    const boundedToK = Math.min(desiredToK, maxFromK + MAX_MOUNTED_TURNS)
+    nextToK = Math.max(toK, Math.min(all.length, boundedToK))
+    nextFromK = Math.max(fromK, nextToK - MAX_MOUNTED_TURNS)
+  }
+
+  return {
+    from: nextFromK <= 0 ? 0 : segs[all[nextFromK]!]!.id,
+    to: nextToK >= all.length ? 0 : segs[all[nextToK]!]!.id,
+  }
 }

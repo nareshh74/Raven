@@ -6,19 +6,15 @@ const { call, render, prepend, state, idle } = vi.hoisted(() => ({
   state: { busy: false, id: 's1', version: '' }, idle: new Set<() => void>(),
 }))
 vi.mock('../../rpc/gateway', () => ({ gateway: () => ({ call }) }))
-vi.mock('../../features/transcript/source', () => ({
-  renderHistory: render,
-  prependHistory: (rows: unknown[], commit?: () => void) => { prepend(rows); commit?.() },
-  historyVersion: () => state.version,
-}))
-vi.mock('../../features/composer/mount', () => ({
-  turn: { busy: () => state.busy, onIdle: (fn: () => void) => { idle.add(fn) } },
-}))
 vi.mock('../../lib/session', () => ({ current: () => state.id }))
 
 import type { SessionResumeResult, TranscriptMessage } from '../../rpc/generated'
 
-import { _resetForTests, cached, cancel, currentGeneration, evict, loadEarlier, note, onEvict, reconcile, registerEvictionGuard, registerParkedIds, registerWeight, requestEarlier, retryEarlier, snapshot, TAIL, touch } from './earlier'
+import { _resetForTests, cached, cancel, connectHistoryView, currentGeneration, evict, loadEarlier, note, onEvict, reconcile, registerEvictionGuard, registerParkedIds, registerWeight, requestEarlier, resumeEarlierDemand, retryEarlier, snapshot, TAIL, touch } from './earlier'
+
+connectHistoryView({ busy: () => state.busy, version: () => state.version, render,
+  prepend: (rows, commit) => { prepend(rows); commit() }, preserveAnchor: (update) => update() })
+idle.add(resumeEarlierDemand)
 
 const rows = (n: number, from = 0): TranscriptMessage[] => Array.from({ length: n }, (_, i) => ({ role: 'user', text: `row ${from + i}` }))
 const page = (n = 100, oldest = 850, has = true): SessionResumeResult => ({
@@ -28,11 +24,10 @@ const page = (n = 100, oldest = 850, has = true): SessionResumeResult => ({
 })
 beforeEach(() => {
   _resetForTests(); vi.useFakeTimers(); state.id = 's1'; state.busy = false; state.version = ''
-  vi.stubGlobal('document', { getElementById: () => null })
   call.mockReset(); render.mockReset(); prepend.mockReset()
   note('s1', 50, true, rows(50, 950), 950)
 })
-afterEach(() => { _resetForTests(); vi.useRealTimers(); vi.unstubAllGlobals() })
+afterEach(() => { _resetForTests(); vi.useRealTimers() })
 
 describe('demand-driven history', () => {
   it('does not fetch on open or idle timers', async () => {
@@ -80,10 +75,9 @@ describe('demand-driven history', () => {
     expect(snapshot()).toMatchObject({ mismatch: true, has: true, oldest: 950, count: 50 })
     expect(prepend).not.toHaveBeenCalled()
   })
-  it('accepts a verified empty terminal page', async () => {
+  it('rejects an empty terminal page that does not reach the cursor', async () => {
     call.mockResolvedValue(page(0, 0, false)); await requestEarlier()
-    expect(snapshot()).toMatchObject({ has: false, count: 50, busy: false })
-    expect(snapshot().mismatch).toBeFalsy()
+    expect(snapshot()).toMatchObject({ has: true, count: 50, busy: false, mismatch: true })
   })
   it('rejects cursorless replay without mutating its cache', async () => {
     note('s1', 50, true, rows(50)); render.mockReturnValue(false)
@@ -100,6 +94,44 @@ describe('demand-driven history', () => {
     expect(prepend).not.toHaveBeenCalled()
     expect(snapshot()).toMatchObject({ id: 's2', count: 0 })
   })
+  it('rejects misaligned cursor pages when storage shrinks and refreshes suffix cleanly', async () => {
+    const refreshed = page(50, 450, true)
+    refreshed.total_messages = 500
+    // Server clamped `before=950` down to stored total 500 -> returned rows 400..500, which do not join 950.
+    const clamped: SessionResumeResult = { ...page(100, 400, true), total_messages: 500 }
+    call.mockResolvedValueOnce(clamped).mockResolvedValueOnce(refreshed)
+    await requestEarlier()
+    await vi.advanceTimersByTimeAsync(0)
+    expect(prepend).not.toHaveBeenCalled()
+    expect(call).toHaveBeenNthCalledWith(2, 'session.resume', { session_id: 's1' })
+    expect(render).toHaveBeenCalledWith(refreshed.messages)
+    expect(snapshot()).toMatchObject({ count: 50, oldest: 450, has: true, busy: false })
+    expect(snapshot().mismatch).toBeFalsy()
+  })
+  it('rejects a cursor page whose oldest_index + messages.length does not meet held.oldest', async () => {
+    call.mockResolvedValue(page(50, 850, true))
+    await requestEarlier()
+    expect(prepend).not.toHaveBeenCalled()
+    expect(snapshot()).toMatchObject({ mismatch: true, has: true, oldest: 950, count: 50 })
+  })
+  it('ignores stale failures after history version changes or turn becomes busy', async () => {
+    let fail!: (err: Error) => void
+    call.mockReturnValue(new Promise<SessionResumeResult>((_resolve, reject) => { fail = reject }))
+    const pending = requestEarlier()
+    state.version = 'mutated'
+    fail(new Error('stale-net-err'))
+    await pending
+    expect(snapshot().failed).toBeFalsy()
+    expect(snapshot().busy).toBe(false)
+
+    call.mockReturnValue(new Promise<SessionResumeResult>((_resolve, reject) => { fail = reject }))
+    const pending2 = requestEarlier()
+    state.busy = true
+    fail(new Error('busy-net-err'))
+    await pending2
+    expect(snapshot().failed).toBeFalsy()
+    expect(snapshot().busy).toBe(false)
+  })
   it('discards pages that race a history mutation, then resumes deferred demand on idle', async () => {
     let done!: (r: SessionResumeResult) => void
     call.mockReturnValue(new Promise<SessionResumeResult>((resolve) => { done = resolve }))
@@ -108,16 +140,6 @@ describe('demand-driven history', () => {
     expect(snapshot().busy).toBe(false)
     call.mockResolvedValue(page()); idle.forEach((fn) => fn()); await vi.advanceTimersByTimeAsync(0)
     expect(snapshot().count).toBe(150)
-  })
-  it('preserves scroll movement during the RPC', async () => {
-    const sc = { scrollHeight: 1000, scrollTop: 300 }
-    vi.stubGlobal('document', { getElementById: () => sc })
-    note('s1', 50, true, rows(50))
-    let done!: (r: SessionResumeResult) => void
-    call.mockReturnValue(new Promise<SessionResumeResult>((resolve) => { done = resolve }))
-    render.mockImplementation(() => { sc.scrollHeight = 1600 })
-    const pending = requestEarlier(); sc.scrollTop = 100; done(page(150)); await pending
-    expect(sc.scrollTop).toBe(700)
   })
 })
 

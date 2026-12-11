@@ -3,10 +3,9 @@
    whether older ones exist, and fetches older pages on demand in the
    background. Refused while a turn is live: the repaint would drop the
    streaming row. */
-import { turn } from '../../features/composer/mount'
-import { historyVersion, prependHistory, renderHistory } from '../../features/transcript/source'
 import { current } from '../../lib/session'
 import { gateway } from '../../rpc/gateway'
+import { makeStore } from '../store'
 
 import type { ResultOf, TranscriptMessage } from '../../rpc/generated'
 
@@ -162,6 +161,7 @@ export function leave(id: string): void {
 
 /** Source-row prefix removed from the normalized lane on return to bottom. */
 export function compactHistory(dropped: number): void {
+  const held = get()
   if (dropped <= 0 || held.oldest === undefined || held.busy) return
   const h = { ...held, count: Math.max(0, held.count - dropped), oldest: held.oldest + dropped, has: true }
   const e = cache.get(h.id)
@@ -205,29 +205,30 @@ export function reconcile(
   return { rows: freshRows, has: hasMore, oldest: oldestIndex }
 }
 
-let held: Held = { id: '', count: 0, has: false, busy: false }
+const INITIAL_HELD: Held = { id: '', count: 0, has: false, busy: false }
+const store = makeStore<Held>(INITIAL_HELD)
+export const { get, set, subscribe } = store
 let generation = 0
 let demanded = false
 const inFlight = new Map<string, Promise<ResultOf<'session.resume'>>>()
-const subs = new Set<() => void>()
-const set = (h: Held): void => { held = h; subs.forEach((f) => f()) }
 
-let turnSubscribed = false
-function ensureTurnSubscription(): void {
-  if (turnSubscribed) return
-  if (typeof turn?.onIdle === 'function') {
-    turnSubscribed = true
-    turn.onIdle(() => {
-      if (demanded) void requestEarlier()
-    })
-  }
+interface HistoryView {
+  busy(): boolean
+  version(): string
+  render(rows: TranscriptMessage[], preserve?: boolean): boolean | void
+  prepend(rows: TranscriptMessage[], commit: () => void): void
+  preserveAnchor(update: () => void): void
 }
 
-export const subscribe = (f: () => void): (() => void) => { subs.add(f); return () => { subs.delete(f) } }
-export const snapshot = (): Held => held
+let historyView: HistoryView | undefined
+export function connectHistoryView(next: HistoryView): void { historyView = next }
+export function resumeEarlierDemand(): void { if (demanded) void requestEarlier() }
+
+export const snapshot = (): Held => get()
 export const currentGeneration = (): number => generation
 
 export function cancel(id: string, expectedGen?: number): void {
+  const held = get()
   if (held.id !== id) return
   if (expectedGen !== undefined && expectedGen !== generation) return
   generation += 1
@@ -236,7 +237,9 @@ export function cancel(id: string, expectedGen?: number): void {
 }
 
 export function _resetForTests(): void {
-  note('', 0, false)
+  store._resetForTests()
+  generation += 1
+  demanded = false
   cache.clear()
   recency.clear()
   accessSeq = 0
@@ -265,96 +268,66 @@ export function note(
     evict(id)
   }
   set({ id, count, has, busy: false, oldest: oldest ?? cache.get(id)?.oldest })
-  ensureTurnSubscription()
-}
-
-function pickAnchor(scroller: HTMLElement | null): {
-  el?: Element
-  segAttr?: { attr: string; val: string }
-  top?: number
-} {
-  if (!scroller || typeof scroller.getBoundingClientRect !== 'function' || typeof scroller.querySelectorAll !== 'function') {
-    return {}
-  }
-  const scrollerTop = scroller.getBoundingClientRect().top
-  const segSelector = '#stage [data-seg-id], #stage [data-ask], #stage [data-delivered], #stage [data-answer]'
-  for (const el of scroller.querySelectorAll(segSelector)) {
-    const rect = el.getBoundingClientRect()
-    if (rect.bottom > scrollerTop && rect.top < scroller.getBoundingClientRect().bottom) {
-      const htmlEl = el as HTMLElement
-      const segAttr = htmlEl.dataset?.segId ? { attr: 'data-seg-id', val: htmlEl.dataset.segId }
-        : htmlEl.dataset?.ask ? { attr: 'data-ask', val: htmlEl.dataset.ask }
-        : htmlEl.dataset?.delivered ? { attr: 'data-delivered', val: htmlEl.dataset.delivered }
-        : htmlEl.dataset?.answer ? { attr: 'data-answer', val: htmlEl.dataset.answer }
-        : undefined
-      return { el, segAttr, top: rect.top }
-    }
-  }
-  for (const el of scroller.querySelectorAll('#stage .turn')) {
-    const rect = el.getBoundingClientRect()
-    if (rect.bottom > scrollerTop) return { el, top: rect.top }
-  }
-  return {}
 }
 
 export const requestEarlier = (): Promise<void> => loadEarlier()
 
 export function retryEarlier(): Promise<void> {
-  set({ ...held, failed: false })
+  set({ ...get(), failed: false })
   return requestEarlier()
 }
 
 export async function reloadHistory(): Promise<void> {
-  const h = held
+  const h = get()
   const gen = generation
-  if (!h.id || current() !== h.id || h.busy || turn.busy()) return
+  const view = historyView
+  if (!view || !h.id || current() !== h.id || h.busy || view.busy()) return
   set({ ...h, busy: true })
-  const version = historyVersion()
+  const version = view.version()
   try {
     const r = await gateway().call('session.resume', { session_id: h.id })
     if (gen !== generation || current() !== h.id) return
-    if (turn.busy() || version !== historyVersion()) { set({ ...h, busy: false }); return }
-    renderHistory(r.messages)
+    if (view.busy() || version !== view.version()) { set({ ...h, busy: false }); return }
+    if (view.render(r.messages) === false) { set({ ...h, busy: false, mismatch: true }); return }
     note(h.id, r.messages.length, !!r.has_more, r.messages, r.oldest_index)
   } catch {
-    if (gen === generation && current() === h.id) set({ ...h, busy: false, failed: true })
+    if (gen !== generation || current() !== h.id) return
+    if (view.busy() || version !== view.version()) { set({ ...h, busy: false }); return }
+    set({ ...h, busy: false, failed: true })
   }
 }
 
 export async function loadEarlier(): Promise<void> {
-  const h = held
+  const h = get()
   const gen = generation
-  if (!h.id || current() !== h.id || !h.has || h.busy || h.failed || h.mismatch) return
+  const view = historyView
+  if (!view || !h.id || current() !== h.id || !h.has || h.busy || h.failed || h.mismatch) return
   demanded = true
-  if (turn.busy()) return
+  if (view.busy()) return
   demanded = false
   set({ ...h, busy: true })
-  const version = historyVersion()
-  const scroller = document.getElementById('scroll')
+  const version = view.version()
   const useCursor = h.oldest !== undefined && h.oldest > 0
   // Cursorless replay must cover the entire existing suffix.
   const reqParams = useCursor
     ? { session_id: h.id, before: h.oldest!, limit: PAGE }
     : { session_id: h.id, before: 1e9, limit: h.count + PAGE }
   const key = `${h.id}:${reqParams.before}:${reqParams.limit}`
-  let req = inFlight.get(key)
-  if (!req) {
-    req = gateway().call('session.resume', reqParams)
-    inFlight.set(key, req)
-    const cleanup = (): void => { if (inFlight.get(key) === req) inFlight.delete(key) }
-    req.then(cleanup, cleanup)
-  }
   try {
+    let req = inFlight.get(key)
+    if (!req) {
+      req = gateway().call('session.resume', reqParams)
+      inFlight.set(key, req)
+      const cleanup = (): void => { if (inFlight.get(key) === req) inFlight.delete(key) }
+      req.then(cleanup, cleanup)
+    }
     const r = await req
     if (gen !== generation || current() !== h.id) return
-    if (turn.busy() || historyVersion() !== version) {
+    if (view.busy() || view.version() !== version) {
       set({ ...h, busy: false })
       demanded = true
       return
     }
-    const height = scroller?.scrollHeight || 0
-    const top = scroller?.scrollTop || 0
-    const anchor = pickAnchor(scroller)
     const incoming = r.messages || []
     const existingRows = cache.get(h.id)?.rows || []
     const rows = useCursor ? [...incoming, ...existingRows] : incoming
@@ -362,12 +335,21 @@ export async function loadEarlier(): Promise<void> {
     const nextOldest = typeof r.oldest_index === 'number'
       ? r.oldest_index
       : (h.oldest !== undefined ? Math.max(0, h.oldest - Math.max(0, added)) : undefined)
-    if (incoming.length === 0 && !r.has_more) {
+    if (useCursor && r.total_messages !== undefined && r.total_messages < h.oldest! + h.count) {
+      console.warn('session.resume: stored history shrank below mounted suffix', h.id, h.oldest, r.total_messages)
+      set({ ...h, busy: false, mismatch: true })
+      await reloadHistory()
+      return
+    }
+    if (!useCursor && incoming.length === 0 && !r.has_more) {
       set({ ...h, has: false, busy: false })
       return
     }
-    if (added <= 0 || (useCursor && (nextOldest === undefined || nextOldest >= h.oldest!))) {
-      console.warn('session.resume: history cursor did not advance', h.id, h.oldest, nextOldest)
+    if (
+      added <= 0 ||
+      (useCursor && (r.oldest_index === undefined || r.oldest_index < 0 || r.oldest_index + incoming.length !== h.oldest!))
+    ) {
+      console.warn('session.resume: history cursor misaligned', h.id, h.oldest, nextOldest, incoming.length)
       set({ ...h, busy: false, mismatch: true })
       return
     }
@@ -382,34 +364,21 @@ export async function loadEarlier(): Promise<void> {
         oldest: nextOldest,
       })
     }
-    if (useCursor && typeof prependHistory === 'function') {
-      prependHistory(incoming, commitState)
-    } else {
-      const accepted = renderHistory(rows, true) !== false
-      if (!accepted) {
-        // Lane rejected the tail replay (existing lane holds uncovered live/earlier content):
-        // do NOT commit a mismatched cache or cursor that disagrees with the lane.
+    view.preserveAnchor(() => {
+      if (useCursor) view.prepend(incoming, commitState)
+      else if (view.render(rows, true) !== false) commitState()
+      else {
         console.warn('session.resume: history replay did not cover the mounted suffix', h.id)
         set({ ...h, busy: false, mismatch: true })
-        return
       }
-      commitState()
-    }
-    if (scroller) {
-      let shift = scroller.scrollHeight - height
-      if (anchor.top !== undefined) {
-        const target = anchor.el?.isConnected
-          ? anchor.el
-          : (anchor.segAttr ? scroller.querySelector(`#stage [${anchor.segAttr.attr}="${anchor.segAttr.val}"]`) : null)
-        if (target) shift = target.getBoundingClientRect().top - anchor.top
-      }
-      if (shift) {
-        const nextTop = Math.max(0, top + shift)
-        scroller.scrollTo?.({ top: nextTop, behavior: 'instant' })
-        if (!scroller.scrollTo) scroller.scrollTop = nextTop
-      }
-    }
+    })
   } catch {
-    if (gen === generation && current() === h.id) set({ ...h, busy: false, failed: true })
+    if (gen !== generation || current() !== h.id) return
+    if (view.busy() || view.version() !== version) {
+      set({ ...h, busy: false })
+      demanded = true
+      return
+    }
+    set({ ...h, busy: false, failed: true })
   }
 }

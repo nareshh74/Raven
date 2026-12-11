@@ -24,6 +24,7 @@ import { draw as sessionDraw } from '../rail/store'
 import { opens } from './laneWindow'
 import { agentStage, history as drawHistory, prependHistory as drawPrependHistory, reveal, shownLane } from './mount'
 import * as tail from './tail'
+export { preserveAnchor } from './tail'
 import { bringUp } from './TurnNav'
 
 import type { SessRow } from '../rail/types'

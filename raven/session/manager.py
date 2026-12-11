@@ -1048,7 +1048,7 @@ class SessionManager:
         # served from memory and never enter it (nor are they evicted from _cache).
         self._tails: OrderedDict[str, tuple[int, TailView]] = OrderedDict()
         self._tails_lock = threading.Lock()  # peek_tail runs on worker threads
-        self._peek_cache: OrderedDict[str, tuple[int, int, Session]] = OrderedDict()
+        self._peek_cache: OrderedDict[str, tuple[tuple[int, int, int, int, int], Session]] = OrderedDict()
         self._peek_lock = threading.Lock()
         self.warm_recent = 10
         self.resume_tail = 50
@@ -2045,13 +2045,14 @@ class SessionManager:
     def _drop_tail(self, key: str) -> None:
         with self._tails_lock:
             self._tails.pop(key, None)
+        with self._peek_lock:
+            self._peek_cache.pop(key, None)
 
     def invalidate(self, key: str) -> None:
         """Remove a session from the in-memory cache, and from the held map behind it."""
         self._cache.pop(key, None)
         self._held.pop(key, None)
-        with self._tails_lock:
-            self._tails.pop(key, None)
+        self._drop_tail(key)
 
     def delete(self, key: str) -> bool:
         """Remove the session file and invalidate the cache and held-map entries.
@@ -2095,6 +2096,10 @@ class SessionManager:
         """Return True if the session has a file on disk (lazy sessions don't)."""
         return self.session_path(key).exists()
 
+    @staticmethod
+    def _peek_stamp(stat: os.stat_result) -> tuple[int, int, int, int, int]:
+        return (stat.st_dev, stat.st_ino, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size)
+
     def peek(self, key: str) -> "Session | None":
         """Return a live session or a stat-validated, four-entry disk-read LRU.
 
@@ -2107,24 +2112,23 @@ class SessionManager:
         path = self.session_path(key)
         with self._peek_lock:
             try:
-                stat = path.stat()
+                stamp = self._peek_stamp(path.stat())
             except FileNotFoundError:
                 self._peek_cache.pop(key, None)
                 return None
-            stamp = (stat.st_mtime_ns, stat.st_size)
             hit = self._peek_cache.get(key)
-            if hit is not None and hit[:2] == stamp:
+            if hit is not None and hit[0] == stamp:
                 self._peek_cache.move_to_end(key)
-                return hit[2]
+                return hit[1]
             self._peek_cache.pop(key, None)
             session = self._load(key)
             if session is not None:
                 try:
-                    after = path.stat()
+                    after = self._peek_stamp(path.stat())
                 except FileNotFoundError:
                     return session
-                if (after.st_mtime_ns, after.st_size) == stamp:
-                    self._peek_cache[key] = (*stamp, session)
+                if after == stamp:
+                    self._peek_cache[key] = (stamp, session)
                     while len(self._peek_cache) > 4:
                         self._peek_cache.popitem(last=False)
             return session

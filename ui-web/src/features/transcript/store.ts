@@ -430,8 +430,10 @@ export function widenWindowDown(lane: Lane, protectedIds: readonly number[] = []
   setWindow(lane, win.from, win.to)
 }
 
-/** Return the discarded source-row count, retaining a complete tail turn. */
+/** Return the discarded source-row count, retaining a complete tail turn.
+ *  Only valid when the window already reaches the real session tail (`winTo === 0`). */
 export function compactToTail(lane: Lane, keepRows = 400): number {
+  if (lane.winTo !== 0) return 0
   const count = lane.segs.reduce((n, seg) => Math.max(n, (seg.srcEnd ?? -1) + 1), 0)
   if (count <= 1500) return 0
   const boundary = Math.max(0, count - keepRows)

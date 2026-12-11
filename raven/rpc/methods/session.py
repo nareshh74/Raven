@@ -783,7 +783,8 @@ async def session_resume(
         if raw is None:
             raise SessionNotFoundError(f"no session {session_key!r}")
         size = limit if isinstance(limit, int) and limit > 0 else (load_raven_config().sessions.resume_tail or 200)
-        end = min(before, len(raw.messages))
+        total = len(raw.messages)
+        end = min(before, total)
         lo = max(0, end - size)
         # Paged history does not initialize a view. Keep every required banner
         # field on the wire without enumerating skills, tools, or knowledge bases.
@@ -797,7 +798,7 @@ async def session_resume(
         return {
             "session_id": session_key, "info": info,
             "messages": _map_to_wire(raw.messages[lo:end], session_key),
-            "total_messages": len(raw.messages), "oldest_index": lo, "has_more": lo > 0,
+            "total_messages": total, "oldest_index": lo, "has_more": lo > 0,
         }
     # No restore call here: ``_default_session_info`` asks the loop for this
     # session's model, and the loop reads the stored one on first ask. Restoring
