@@ -83,6 +83,7 @@ const ALIAS = {
   agent: 'extAgents',
   machine: 'extAgents',
   answer: 'transcript',
+  autopilot: 'model',
   br: 'browser',
   clarify: 'composer',
   confirm: 'composer',

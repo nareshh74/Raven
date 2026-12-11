@@ -2,10 +2,12 @@
 
 import { t } from '../i18n/t'
 import { gateway } from '../rpc/gateway'
-import { viewRuntime } from './session/registry'
 import { show as toast } from './toast'
 
 import type { SessionRuntime } from './session/runtime'
+
+let readRuntime: (() => SessionRuntime) | undefined
+export function connectRuntime(fn: () => SessionRuntime): void { readRuntime = fn }
 
 export type AutopilotMode = 'manual' | 'balanced' | 'auto'
 export const MODES: readonly AutopilotMode[] = ['manual', 'balanced', 'auto']
@@ -25,7 +27,7 @@ let reads = new WeakMap<SessionRuntime, number>()
 let staged = new WeakSet<SessionRuntime>()
 const listeners = new Set<() => void>()
 
-export const get = (): AutopilotState => state(viewRuntime())
+export const get = (): AutopilotState => (readRuntime ? state(readRuntime()) : empty)
 const state = (rt: SessionRuntime): AutopilotState => states.get(rt) ?? empty
 export function subscribe(fn: () => void): () => void {
   listeners.add(fn)
@@ -36,8 +38,8 @@ function set(rt: SessionRuntime, patch: Partial<AutopilotState>): void {
   for (const fn of listeners) fn()
 }
 
-export async function load(rt: SessionRuntime = viewRuntime()): Promise<void> {
-  if (state(rt).saving) return
+export async function load(rt: SessionRuntime | undefined = readRuntime?.()): Promise<void> {
+  if (!rt || state(rt).saving) return
   const ticket = (reads.get(rt) ?? 0) + 1
   reads.set(rt, ticket)
   try {
@@ -58,8 +60,8 @@ export async function load(rt: SessionRuntime = viewRuntime()): Promise<void> {
 }
 
 export async function pickSession(mode: AutopilotMode): Promise<void> {
-  const rt = viewRuntime()
-  if (state(rt).saving) return
+  const rt = readRuntime?.()
+  if (!rt || state(rt).saving) return
   reads.set(rt, (reads.get(rt) ?? 0) + 1)
   if (!rt.key) {
     staged.add(rt)

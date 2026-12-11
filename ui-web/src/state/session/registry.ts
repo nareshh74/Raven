@@ -30,6 +30,7 @@ import { $ } from '../../lib/dom'
 import { isImportedKey } from '../../lib/imported'
 import { current as sessionCurrent, setCurrent as sessionSet } from '../../lib/session'
 import { gateway } from '../../rpc/gateway'
+import { connectRuntime as connectAutopilotRuntime } from '../autopilot'
 import { draw as drawBanner } from '../banner'
 import { clear as clearCtx } from '../ctxWindow'
 import { load as loadEffort } from '../effort'
@@ -53,6 +54,7 @@ import type { SessRow } from '../../features/rail/types'
 const byKey = new Map<string, SessionRuntime>()
 const bySub = new Map<string, SessionRuntime>()
 
+connectAutopilotRuntime(viewRuntime)
 connectHistoryView({ busy: () => turn.busy(), version: historyVersion, render: renderHistory, prepend: prependHistory, preserveAnchor })
 turn.onIdle?.(resumeEarlierDemand)
 

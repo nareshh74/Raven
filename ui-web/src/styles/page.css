@@ -3571,7 +3571,7 @@ textarea:focus, textarea:focus-visible,
    settings of the same conversation, drawn where the model is chosen rather
    than as chips of their own (state/tier.ts, state/effort.ts). The effort row
    borrows the tier row's rules whole, so the two read as one block. */
-.mpick .model-tier { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 8px; padding: 8px 12px 6px; border-top: 1px solid var(--line-soft); }
+.mpick .model-tier, .mpick .model-subagent-tier, .mpick .model-autopilot { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 8px; padding: 8px 12px 6px; border-top: 1px solid var(--line-soft); }
 .mpick .model-tier-k { flex: 1; min-width: 0; display: inline-flex; align-items: center; gap: 5px; font-size: 11.5px; color: var(--faint); }
 .mpick .model-tier-k svg { width: 12px; height: 12px; flex: none; }
 /* The question mark: the row's one explanation, shown by the page's tooltip

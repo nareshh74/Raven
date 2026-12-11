@@ -287,8 +287,14 @@ const UNSENT = new Set([
   'turn.cancel.busy',
   // session.compress / session.create: 1 each -- only resuming an Imported Session sets read_only
   'session.compress.info.read_only', 'session.create.info.read_only',
+  // model.options: 1 -- decision-model protocol choices are only populated when a decision model is configured
+  'model.options.decision_protocols',
+  // session.resume: 3 -- paging metadata is only sent when stored history exceeds resume_tail or a paged before request is served
+  'session.resume.has_more', 'session.resume.oldest_index', 'session.resume.total_messages',
   // session.resume: 1 -- the page reads no message-tool verdict; the ACP replay and the session list do
   'session.resume.messages[].replied_via_tool',
+  // settings.get / settings.set: 1 each -- decision-model state is omitted when none is configured
+  'settings.get.decisionModel', 'settings.set.decisionModel',
 ])
 
 describe('the offline fixture library', () => {
