@@ -2,7 +2,7 @@
  * turns and always cut at a segment that opens one. */
 import { describe, expect, it } from 'vitest'
 
-import { endIndex, mountedTurns, opens, revealWin, startIndex, tailFrom, widenFrom, widenTo } from './laneWindow'
+import { endIndex, MAX_MOUNTED_TURNS, mountedTurns, opens, revealWin, startIndex, tailFrom, widenFrom, widenTo, widenWin } from './laneWindow'
 
 import type { Seg } from './types'
 
@@ -114,5 +114,37 @@ describe('mountedTurns', () => {
     expect(mountedTurns(SEGS, { from: 8, to: 0 })).toBe(2)
     expect(mountedTurns(SEGS, { from: 0, to: 0 })).toBe(4)
     expect(mountedTurns(TEN, { from: 20, to: 50 })).toBe(3)
+  })
+
+  describe('bidirectional bounds', () => {
+    const many = Array.from({ length: 200 }, (_, i) => [seg(i * 2 + 1, 'ask'), seg(i * 2 + 2, 'answer')]).flat()
+    it('keeps both sweeps bounded and turn-aligned', () => {
+      let win = { from: 361, to: 0 }
+      for (let i = 0; i < 9; i++) {
+        win = widenWin(many, win, 'top')
+        expect(mountedTurns(many, win)).toBeLessThanOrEqual(MAX_MOUNTED_TURNS)
+        expect(win.from === 0 || opens(many[startIndex(many, win.from)]!)).toBe(true)
+      }
+      expect(win.from).toBe(0)
+      for (let i = 0; i < 9; i++) {
+        win = widenWin(many, win, 'bottom')
+        expect(mountedTurns(many, win)).toBeLessThanOrEqual(MAX_MOUNTED_TURNS)
+        expect(win.to === 0 || opens(many[endIndex(many, win.to)]!)).toBe(true)
+      }
+      expect(win.to).toBe(0)
+    })
+    it('protects visible segments even when they are not turn openers', () => {
+      const down = widenWin(many, { from: 1, to: 121 }, 'bottom', [4])
+      expect(startIndex(many, down.from)).toBeLessThanOrEqual(3)
+      const up = widenWin(many, { from: 161, to: 281 }, 'top', [278])
+      expect(endIndex(many, up.to)).toBeGreaterThan(277)
+    })
+    it('uses slack before trimming and never widens an already complete edge', () => {
+      const win = widenWin(many, { from: 361, to: 0 }, 'top')
+      expect(win).toEqual({ from: 321, to: 0 })
+      const next = widenWin(many, win, 'top')
+      expect(next).toEqual({ from: 281, to: 0 })
+      expect(widenWin(many, next, 'bottom')).toEqual(next)
+    })
   })
 })

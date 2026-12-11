@@ -18,6 +18,7 @@ import type { AskData, DeliveredData, Seg } from './types'
 export const TAIL_TURNS = 20
 export const WIDEN_TURNS = 20
 export const TRIM_SLACK = 20
+export const MAX_MOUNTED_TURNS = 60
 
 /* `to` is exclusive: the opening of the first turn left out. */
 export interface Win { from: number; to: number }
@@ -93,4 +94,32 @@ export function mountedTurns(segs: readonly Seg[], win: Win): number {
   const start = startIndex(segs, win.from)
   const end = endIndex(segs, win.to)
   return openings(segs).filter((i) => i >= start && i < end).length
+}
+
+/** Widen toward demand and trim the opposite edge, retaining protected turns.
+ *  Protected ids may name any segment in a turn, not only its opener. */
+export function widenWin(segs: readonly Seg[], win: Win, side: 'top' | 'bottom', protectedIds: readonly number[] = []): Win {
+  if (side === 'top' ? !win.from : !win.to) return win
+  const next = side === 'top'
+    ? { from: widenFrom(segs, win.from, WIDEN_TURNS), to: win.to }
+    : { from: win.from, to: widenTo(segs, win.to, WIDEN_TURNS) }
+  const start = startIndex(segs, next.from)
+  const end = endIndex(segs, next.to)
+  const at = openings(segs).filter((i) => i >= start && i < end)
+  if (at.length <= MAX_MOUNTED_TURNS) return next
+  const protectedAt = segs.flatMap((seg, i) => protectedIds.includes(seg.id) ? [i] : [])
+  if (side === 'top') {
+    let cut = at[MAX_MOUNTED_TURNS]!
+    for (const i of protectedAt) {
+      if (i >= cut && i < end) cut = openings(segs).find((j) => j > i) ?? segs.length
+    }
+    next.to = cut === segs.length ? 0 : segs[cut]!.id
+  } else {
+    let cut = at[at.length - MAX_MOUNTED_TURNS]!
+    for (const i of protectedAt) {
+      if (i < cut && i >= start) cut = openings(segs).filter((j) => j <= i).at(-1) ?? 0
+    }
+    next.from = cut === 0 ? 0 : segs[cut]!.id
+  }
+  return next
 }

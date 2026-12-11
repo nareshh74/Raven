@@ -170,6 +170,7 @@ export class SessionRuntime {
   /* The frames that arrived while this conversation was off screen, or null
      when it is not holding a turn at all. Non-null IS "parked". */
   events: unknown[] | null = null
+  parkedDone = false
 
   /* The rest of what a look at another conversation would otherwise zero: the
      live clock's anchor, the workspace record and which pane was open. */

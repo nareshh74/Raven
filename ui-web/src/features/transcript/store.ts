@@ -10,7 +10,7 @@ import { show as toast } from '../../state/toast'
 import { pane } from '../../state/wsPane'
 import * as dagNodes from '../dag/nodes'
 import * as deliveries from '../workspace/deliveries'
-import { mountedTurns, opens, revealWin, startIndex, TAIL_TURNS, tailFrom, TRIM_SLACK, WIDEN_TURNS, widenFrom, widenTo } from './laneWindow'
+import { mountedTurns, opens, revealWin, startIndex, TAIL_TURNS, tailFrom, TRIM_SLACK, widenWin } from './laneWindow'
 
 import type { SubagentRow } from '../../rpc/generated'
 import type { DeliveryRow } from '../workspace/types'
@@ -420,12 +420,33 @@ export function setWindow(lane: Lane, from: number, to: number): void {
   bumpList(lane)
 }
 
-export function widenWindow(lane: Lane): void {
-  setWindow(lane, widenFrom(lane.segs, lane.winFrom, WIDEN_TURNS), lane.winTo)
+export function widenWindow(lane: Lane, protectedIds: readonly number[] = []): void {
+  const win = widenWin(lane.segs, { from: lane.winFrom, to: lane.winTo }, 'top', protectedIds)
+  setWindow(lane, win.from, win.to)
 }
 
-export function widenWindowDown(lane: Lane): void {
-  setWindow(lane, lane.winFrom, widenTo(lane.segs, lane.winTo, WIDEN_TURNS))
+export function widenWindowDown(lane: Lane, protectedIds: readonly number[] = []): void {
+  const win = widenWin(lane.segs, { from: lane.winFrom, to: lane.winTo }, 'bottom', protectedIds)
+  setWindow(lane, win.from, win.to)
+}
+
+/** Return the discarded source-row count, retaining a complete tail turn. */
+export function compactToTail(lane: Lane, keepRows = 400): number {
+  const count = lane.segs.reduce((n, seg) => Math.max(n, (seg.srcEnd ?? -1) + 1), 0)
+  if (count <= 1500) return 0
+  const boundary = Math.max(0, count - keepRows)
+  const idx = lane.segs.findIndex((seg) => opens(seg) && seg.srcStart !== undefined && seg.srcStart >= boundary)
+  if (idx <= 0) return 0
+  const dropped = lane.segs[idx]!.srcStart!
+  lane.segs = lane.segs.slice(idx)
+  for (const seg of lane.segs) {
+    if (seg.srcStart !== undefined) seg.srcStart -= dropped
+    if (seg.srcEnd !== undefined) seg.srcEnd -= dropped
+  }
+  lane.winFrom = tailFrom(lane.segs, TAIL_TURNS)
+  lane.winTo = 0
+  bumpList(lane)
+  return dropped
 }
 
 /* Only for a reader at the tail: what goes is above anything they are reading.

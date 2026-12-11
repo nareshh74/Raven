@@ -11,7 +11,6 @@ import { gateway } from '../../rpc/gateway'
 import type { ResultOf, TranscriptMessage } from '../../rpc/generated'
 
 const PAGE = 100
-export const LOOKAHEAD = 2
 
 interface Held {
   id: string
@@ -19,25 +18,21 @@ interface Held {
   has: boolean
   busy: boolean
   failed?: boolean
-  paused?: boolean
+  mismatch?: boolean
   oldest?: number
 }
 
-/* Per-conversation cache of the rows last read, least recently viewed first.
-   Over BUDGET total memory units (cached rows + parked rendered segments,
-   including draft-started parked conversations), the oldest rows/segments of
-   the least recently viewed non-active conversation go first down to its TAIL;
-   reload metadata (`has`) survives even if cached rows are dropped completely
-   so a revisit reloads from the tail and prefetches earlier batches cleanly.
-   The active conversation is never evicted. */
-export const BUDGET = 1000
+/* Only idle parked sessions share this budget. Active scrollback and genuinely
+   streaming conversations never compete with it. */
+export const PARKED_ROW_BUDGET = 600
+const PARKED_MAX_CHATS = 4
 export const TAIL = 50
 
 export interface Entry {
   rows: TranscriptMessage[]
   has: boolean
   oldest?: number
-  earlierRows?: number
+  count: number
 }
 
 const cache = new Map<string, Entry>()
@@ -58,7 +53,7 @@ export const onEvict = (fn: (id: string, full: boolean, droppedRows: TranscriptM
 export function clearCursor(id: string): void {
   const e = cache.get(id)
   if (!e) return
-  cache.set(id, { rows: [], has: true })
+  cache.set(id, { rows: [], has: true, count: 0 })
 }
 
 export const registerWeight = (fn: (id: string) => number): (() => void) => {
@@ -83,7 +78,7 @@ function extraWeight(id: string): number {
 }
 
 function entryWeight(id: string, e?: Entry): number {
-  return (e ? e.rows.length : 0) + extraWeight(id)
+  return Math.max(e?.rows.length ?? 0, extraWeight(id))
 }
 
 function allTrackedIds(): string[] {
@@ -105,26 +100,17 @@ function isProtected(id: string): boolean {
   return [...evictionGuards].some((fn) => fn(id))
 }
 
-function prefetchHeadroom(active: string, activeRows: number): number {
-  let protectedWeight = 0
-  for (const id of allTrackedIds()) {
-    if (id !== active && isProtected(id)) protectedWeight += entryWeight(id, cache.get(id))
-  }
-  return Math.max(0, BUDGET - activeRows - protectedWeight)
-}
-
 export function evict(active: string): void {
-  const ids = allTrackedIds()
-  let total = 0
-  for (const id of ids) total += entryWeight(id, cache.get(id))
+  const ids = allTrackedIds().filter((id) => id !== active && !isProtected(id))
+  let total = ids.reduce((n, id) => n + entryWeight(id, cache.get(id)), 0)
+  let hosts = ids.filter((id) => extraWeight(id) > 0).length
   for (const id of ids) {
-    if (total <= BUDGET) return
-    if (id === active || isProtected(id)) continue
+    if (total <= PARKED_ROW_BUDGET && hosts <= PARKED_MAX_CHATS) return
     const e = cache.get(id)
     const rowLen = e ? e.rows.length : 0
     const extra = extraWeight(id)
     if (rowLen > TAIL || extra > TAIL) {
-      const before = rowLen + extra
+      const before = entryWeight(id, e)
       let droppedRows: TranscriptMessage[] = []
       let keptRows: TranscriptMessage[] = []
       if (e) {
@@ -132,35 +118,55 @@ export function evict(active: string): void {
         const droppedCount = rowLen - nextRows.length
         if (droppedCount > 0) droppedRows = e.rows.slice(0, droppedCount)
         keptRows = nextRows
-        const nextOldest = e.oldest !== undefined ? e.oldest + droppedCount : undefined
+        const nextOldest = e.oldest !== undefined ? e.oldest + e.count - nextRows.length : undefined
         cache.set(id, {
           rows: nextRows, has: e.has || droppedCount > 0 || extra > TAIL, oldest: nextOldest,
-          earlierRows: Math.max(0, (e.earlierRows ?? 0) - droppedCount),
+          count: nextRows.length,
         })
       } else if (extra > TAIL) {
-        cache.set(id, { rows: [], has: true })
+        cache.set(id, { rows: [], has: true, count: 0 })
       }
       evictListeners.forEach((fn) => fn(id, false, droppedRows, keptRows))
       total -= Math.max(0, before - entryWeight(id, cache.get(id)))
     }
-    if (total <= BUDGET) return
+    if (total <= PARKED_ROW_BUDGET && hosts <= PARKED_MAX_CHATS) return
     const retained = cache.get(id)
     const retainedExtra = extraWeight(id)
     const before = entryWeight(id, retained)
     if (before <= 0) continue
     const droppedRows = retained ? retained.rows : []
-    cache.set(id, { rows: [], has: !!(retained?.has || droppedRows.length || retainedExtra) })
+    cache.set(id, { rows: [], has: !!(retained?.has || droppedRows.length || retainedExtra), count: 0 })
     evictListeners.forEach((fn) => fn(id, true, droppedRows, []))
+    if (retainedExtra > 0 && extraWeight(id) === 0) hosts -= 1
     total -= Math.max(0, before - entryWeight(id, cache.get(id)))
   }
 }
 
-function remember(id: string, rows: TranscriptMessage[], has: boolean, oldest?: number, earlierRows = 0): void {
+function remember(id: string, rows: TranscriptMessage[], has: boolean, oldest?: number, count = rows.length): void {
   if (!id) return
   cache.delete(id)
-  cache.set(id, { rows, has, oldest, earlierRows })
+  cache.set(id, { rows: oldest !== undefined ? rows.slice(-TAIL) : rows, has, oldest, count })
   markRecent(id)
   evict(id)
+}
+
+export function leave(id: string): void {
+  const e = cache.get(id)
+  if (!e) return
+  const rows = e.rows.slice(-TAIL)
+  cache.set(id, {
+    rows, count: rows.length, has: e.has || e.count > rows.length,
+    oldest: e.oldest !== undefined ? e.oldest + e.count - rows.length : undefined,
+  })
+}
+
+/** Source-row prefix removed from the normalized lane on return to bottom. */
+export function compactHistory(dropped: number): void {
+  if (dropped <= 0 || held.oldest === undefined || held.busy) return
+  const h = { ...held, count: Math.max(0, held.count - dropped), oldest: held.oldest + dropped, has: true }
+  const e = cache.get(h.id)
+  if (e) remember(h.id, e.rows, h.has, h.oldest, h.count)
+  set(h)
 }
 
 export function touch(id: string): void {
@@ -185,6 +191,7 @@ export function reconcile(
   if (
     prev &&
     prev.rows.length > 0 &&
+    prev.count === prev.rows.length &&
     prev.oldest !== undefined &&
     oldestIndex !== undefined &&
     prev.oldest < oldestIndex &&
@@ -200,10 +207,7 @@ export function reconcile(
 
 let held: Held = { id: '', count: 0, has: false, busy: false }
 let generation = 0
-let above: number | undefined
-let prefetchedRows = 0
-let minRows = 0
-let timer: ReturnType<typeof setTimeout> | undefined
+let demanded = false
 const inFlight = new Map<string, Promise<ResultOf<'session.resume'>>>()
 const subs = new Set<() => void>()
 const set = (h: Held): void => { held = h; subs.forEach((f) => f()) }
@@ -214,7 +218,7 @@ function ensureTurnSubscription(): void {
   if (typeof turn?.onIdle === 'function') {
     turnSubscribed = true
     turn.onIdle(() => {
-      if (held.id && held.has) schedulePrefetch()
+      if (demanded) void requestEarlier()
     })
   }
 }
@@ -227,8 +231,7 @@ export function cancel(id: string, expectedGen?: number): void {
   if (held.id !== id) return
   if (expectedGen !== undefined && expectedGen !== generation) return
   generation += 1
-  if (timer !== undefined) clearTimeout(timer)
-  timer = undefined
+  demanded = false
   set({ ...held, busy: false })
 }
 
@@ -246,48 +249,23 @@ export function note(
   has: boolean,
   rows: TranscriptMessage[] = [],
   oldest?: number,
-  eagerBatches = 0,
-  retainedEarlierRows = 0,
 ): void {
   generation += 1
-  if (timer !== undefined) clearTimeout(timer)
-  timer = undefined
-  above = undefined
-  prefetchedRows = Math.max(0, retainedEarlierRows)
-  minRows = Math.max(0, eagerBatches) * PAGE
-  if (rows.length) remember(id, rows, has, oldest, prefetchedRows)
+  demanded = false
+  if (rows.length) remember(id, rows, has, oldest, count)
   else if (id && count === 0 && !has) {
     cache.delete(id)
     markRecent(id)
     evict(id)
   } else if (id && (has || oldest !== undefined)) {
     const prev = cache.get(id)
-    const nextOldest = rows.length ? oldest : undefined
-    remember(id, prev?.rows || [], has, prev?.rows.length ? (oldest ?? prev.oldest) : nextOldest, prefetchedRows)
+    remember(id, prev?.rows || [], has, oldest ?? prev?.oldest, count)
   } else if (id) {
     markRecent(id)
     evict(id)
   }
-  const effectiveOldest = rows.length ? oldest : (cache.get(id)?.rows.length ? (oldest ?? cache.get(id)?.oldest) : undefined)
-  set({ id, count, has, busy: false, paused: prefetchHeadroom(id, count) <= 0, oldest: effectiveOldest })
+  set({ id, count, has, busy: false, oldest: oldest ?? cache.get(id)?.oldest })
   ensureTurnSubscription()
-  schedulePrefetch()
-}
-
-/** Report the visible turn's source-row offset, independent of row heights. */
-export function viewed(id: string, offset: number): void {
-  if (held.id !== id) return
-  above = Math.max(0, offset)
-  schedulePrefetch()
-}
-
-export function needsPrefetch(): boolean {
-  const h = held
-  if (!h.id || current() !== h.id || !h.has || h.busy || h.failed || h.paused || turn.busy()) return false
-  if (prefetchHeadroom(h.id, h.count) <= 0) return false
-  if (prefetchedRows < minRows) return true
-  const before = above ?? Math.max(0, h.count - 1)
-  return before < LOOKAHEAD * PAGE
 }
 
 function pickAnchor(scroller: HTMLElement | null): {
@@ -302,7 +280,7 @@ function pickAnchor(scroller: HTMLElement | null): {
   const segSelector = '#stage [data-seg-id], #stage [data-ask], #stage [data-delivered], #stage [data-answer]'
   for (const el of scroller.querySelectorAll(segSelector)) {
     const rect = el.getBoundingClientRect()
-    if (rect.bottom > scrollerTop) {
+    if (rect.bottom > scrollerTop && rect.top < scroller.getBoundingClientRect().bottom) {
       const htmlEl = el as HTMLElement
       const segAttr = htmlEl.dataset?.segId ? { attr: 'data-seg-id', val: htmlEl.dataset.segId }
         : htmlEl.dataset?.ask ? { attr: 'data-ask', val: htmlEl.dataset.ask }
@@ -319,29 +297,45 @@ function pickAnchor(scroller: HTMLElement | null): {
   return {}
 }
 
-export async function loadEarlier(auto = false): Promise<void> {
+export const requestEarlier = (): Promise<void> => loadEarlier()
+
+export function retryEarlier(): Promise<void> {
+  set({ ...held, failed: false })
+  return requestEarlier()
+}
+
+export async function reloadHistory(): Promise<void> {
   const h = held
   const gen = generation
-  if (!h.id || current() !== h.id || !h.has || h.busy || turn.busy() || (auto && (h.failed || h.paused))) return
-  const nearTop = (above ?? Math.max(0, h.count - 1)) < LOOKAHEAD * PAGE
-  const deficit = Math.max(0, minRows - prefetchedRows)
-  const pageSize = auto
-    ? Math.min(PAGE, prefetchHeadroom(h.id, h.count), nearTop ? PAGE : deficit)
-    : PAGE
-  if (pageSize <= 0) {
-    set({ ...h, paused: true })
-    return
+  if (!h.id || current() !== h.id || h.busy || turn.busy()) return
+  set({ ...h, busy: true })
+  const version = historyVersion()
+  try {
+    const r = await gateway().call('session.resume', { session_id: h.id })
+    if (gen !== generation || current() !== h.id) return
+    if (turn.busy() || version !== historyVersion()) { set({ ...h, busy: false }); return }
+    renderHistory(r.messages)
+    note(h.id, r.messages.length, !!r.has_more, r.messages, r.oldest_index)
+  } catch {
+    if (gen === generation && current() === h.id) set({ ...h, busy: false, failed: true })
   }
+}
+
+export async function loadEarlier(): Promise<void> {
+  const h = held
+  const gen = generation
+  if (!h.id || current() !== h.id || !h.has || h.busy || h.failed || h.mismatch) return
+  demanded = true
+  if (turn.busy()) return
+  demanded = false
   set({ ...h, busy: true })
   const version = historyVersion()
   const scroller = document.getElementById('scroll')
-  const cachedEntry = cache.get(h.id)
-  const useCursor = h.oldest !== undefined && h.oldest > 0 && (cachedEntry?.rows.length ?? 0) > 0 && cachedEntry!.rows.length === h.count
-  // Cursorless replay requests the total tail window (h.count + capped pageSize)
-  // to retain existing rows while adding at most pageSize; cursor limits count only new rows.
+  const useCursor = h.oldest !== undefined && h.oldest > 0
+  // Cursorless replay must cover the entire existing suffix.
   const reqParams = useCursor
-    ? { session_id: h.id, before: h.oldest!, limit: pageSize }
-    : { session_id: h.id, before: 1e9, limit: h.count + pageSize }
+    ? { session_id: h.id, before: h.oldest!, limit: PAGE }
+    : { session_id: h.id, before: 1e9, limit: h.count + PAGE }
   const key = `${h.id}:${reqParams.before}:${reqParams.limit}`
   let req = inFlight.get(key)
   if (!req) {
@@ -355,7 +349,7 @@ export async function loadEarlier(auto = false): Promise<void> {
     if (gen !== generation || current() !== h.id) return
     if (turn.busy() || historyVersion() !== version) {
       set({ ...h, busy: false })
-      if (!turn.busy()) schedulePrefetch()
+      demanded = true
       return
     }
     const height = scroller?.scrollHeight || 0
@@ -364,20 +358,27 @@ export async function loadEarlier(auto = false): Promise<void> {
     const incoming = r.messages || []
     const existingRows = cache.get(h.id)?.rows || []
     const rows = useCursor ? [...incoming, ...existingRows] : incoming
-    const added = rows.length - h.count
+    const added = useCursor ? incoming.length : rows.length - h.count
     const nextOldest = typeof r.oldest_index === 'number'
       ? r.oldest_index
       : (h.oldest !== undefined ? Math.max(0, h.oldest - Math.max(0, added)) : undefined)
+    if (incoming.length === 0 && !r.has_more) {
+      set({ ...h, has: false, busy: false })
+      return
+    }
+    if (added <= 0 || (useCursor && (nextOldest === undefined || nextOldest >= h.oldest!))) {
+      console.warn('session.resume: history cursor did not advance', h.id, h.oldest, nextOldest)
+      set({ ...h, busy: false, mismatch: true })
+      return
+    }
     const commitState = (): void => {
-      if (above !== undefined) above += Math.max(0, added)
-      if (added > 0) prefetchedRows += added
-      remember(h.id, rows, !!r.has_more, nextOldest, prefetchedRows)
+      const count = h.count + added
+      remember(h.id, rows, !!r.has_more, nextOldest, count)
       set({
         id: h.id,
-        count: rows.length,
+        count,
         has: !!r.has_more,
         busy: false,
-        paused: prefetchHeadroom(h.id, rows.length) <= 0 || (added <= 0 && !!r.has_more),
         oldest: nextOldest,
       })
     }
@@ -388,7 +389,8 @@ export async function loadEarlier(auto = false): Promise<void> {
       if (!accepted) {
         // Lane rejected the tail replay (existing lane holds uncovered live/earlier content):
         // do NOT commit a mismatched cache or cursor that disagrees with the lane.
-        set({ ...h, busy: false, paused: true })
+        console.warn('session.resume: history replay did not cover the mounted suffix', h.id)
+        set({ ...h, busy: false, mismatch: true })
         return
       }
       commitState()
@@ -407,19 +409,7 @@ export async function loadEarlier(auto = false): Promise<void> {
         if (!scroller.scrollTo) scroller.scrollTop = nextTop
       }
     }
-    schedulePrefetch()
   } catch {
     if (gen === generation && current() === h.id) set({ ...h, busy: false, failed: true })
   }
-}
-
-export function schedulePrefetch(): void {
-  ensureTurnSubscription()
-  if (!held.id || !held.has) return
-  if (turn.busy()) return
-  if (timer !== undefined) return
-  timer = setTimeout(() => {
-    timer = undefined
-    if (needsPrefetch()) void loadEarlier(true)
-  }, 150)
 }

@@ -158,3 +158,28 @@ def test_warm_recent_tails_skips_subagents_directories(tmp_path):
     m.configure_resume_cache(5, 2)
     assert m.warm_recent_tails() == 1
     assert list(m._tails) == ["tui:a"]
+
+
+def test_peek_reuses_four_entry_lru_and_invalidates_on_append(tmp_path, monkeypatch):
+    m = SessionManager(tmp_path)
+    for key in "abcde":
+        _write(m.session_path(f"tui:{key}"), 10)
+    loads = []
+    original = m._load
+
+    def load(key):
+        loads.append(key)
+        return original(key)
+
+    monkeypatch.setattr(m, "_load", load)
+    for key in "abcd":
+        assert len(m.peek(f"tui:{key}").messages) == 10
+    assert m.peek("tui:a") is m.peek("tui:a")
+    m.peek("tui:e")
+    m.peek("tui:b")
+    assert loads == ["tui:a", "tui:b", "tui:c", "tui:d", "tui:e", "tui:b"]
+    with m.session_path("tui:a").open("ab") as f:
+        f.write(b'{"role":"assistant","content":"appended"}\n')
+    assert len(m.peek("tui:a").messages) == 11
+    assert loads[-1] == "tui:a"
+    assert m.peek("tui:missing") is None

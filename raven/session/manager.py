@@ -1048,6 +1048,8 @@ class SessionManager:
         # served from memory and never enter it (nor are they evicted from _cache).
         self._tails: OrderedDict[str, tuple[int, TailView]] = OrderedDict()
         self._tails_lock = threading.Lock()  # peek_tail runs on worker threads
+        self._peek_cache: OrderedDict[str, tuple[int, int, Session]] = OrderedDict()
+        self._peek_lock = threading.Lock()
         self.warm_recent = 10
         self.resume_tail = 50
         self.is_running: Callable[[str], bool] = lambda key: False
@@ -2094,7 +2096,7 @@ class SessionManager:
         return self.session_path(key).exists()
 
     def peek(self, key: str) -> "Session | None":
-        """Return the session in memory if present, cached or held elsewhere; else load it from disk without caching.
+        """Return a live session or a stat-validated, four-entry disk-read LRU.
 
         Callers that need read-only access to a session should use this instead
         of get_or_create, which would cache a fresh empty session for unknown keys.
@@ -2102,7 +2104,30 @@ class SessionManager:
         cached = self._live(key)
         if cached is not None:
             return cached
-        return self._load(key)
+        path = self.session_path(key)
+        with self._peek_lock:
+            try:
+                stat = path.stat()
+            except FileNotFoundError:
+                self._peek_cache.pop(key, None)
+                return None
+            stamp = (stat.st_mtime_ns, stat.st_size)
+            hit = self._peek_cache.get(key)
+            if hit is not None and hit[:2] == stamp:
+                self._peek_cache.move_to_end(key)
+                return hit[2]
+            self._peek_cache.pop(key, None)
+            session = self._load(key)
+            if session is not None:
+                try:
+                    after = path.stat()
+                except FileNotFoundError:
+                    return session
+                if (after.st_mtime_ns, after.st_size) == stamp:
+                    self._peek_cache[key] = (*stamp, session)
+                    while len(self._peek_cache) > 4:
+                        self._peek_cache.popitem(last=False)
+            return session
 
     def peek_metadata(self, key: str) -> dict[str, Any] | None:
         """Return a session's metadata dict without parsing the whole transcript.

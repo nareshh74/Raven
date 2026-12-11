@@ -776,6 +776,29 @@ async def session_resume(
     session_key = params.get("session_id")
     if imported.is_imported_key(session_key):
         return await _imported_resume(session_key, config)
+    before, limit = params.get("before"), params.get("limit")
+    if session_key and isinstance(before, int) and before >= 0:
+        mgr = manager_for(agent_loop, config)
+        raw = await asyncio.to_thread(mgr.peek, session_key)
+        if raw is None:
+            raise SessionNotFoundError(f"no session {session_key!r}")
+        size = limit if isinstance(limit, int) and limit > 0 else (load_raven_config().sessions.resume_tail or 200)
+        end = min(before, len(raw.messages))
+        lo = max(0, end - size)
+        # Paged history does not initialize a view. Keep every required banner
+        # field on the wire without enumerating skills, tools, or knowledge bases.
+        info = {
+            "model": "", "model_id": "", "provider": "", "context_window": 0,
+            "lazy": True, "skills": {}, "tools": {},
+            "usage": {"input": 0, "output": 0, "cost_usd": 0.0, "calls": 0,
+                      "context_max": 0, "context_used": 0, "context_percent": 0},
+            "version": _RAVEN_VERSION, "cwd": "", "mcp_servers": [],
+        }
+        return {
+            "session_id": session_key, "info": info,
+            "messages": _map_to_wire(raw.messages[lo:end], session_key),
+            "total_messages": len(raw.messages), "oldest_index": lo, "has_more": lo > 0,
+        }
     # No restore call here: ``_default_session_info`` asks the loop for this
     # session's model, and the loop reads the stored one on first ask. Restoring
     # from this handler covered only the surface that calls it -- a conversation
@@ -788,25 +811,10 @@ async def session_resume(
             mgr.is_running = turn_module.is_session_answering
             cache = load_raven_config().sessions
             mgr.configure_resume_cache(cache.warm_recent, cache.resume_tail)
-            before, limit = params.get("before"), params.get("limit")
             tail = mgr.resume_tail
             if not getattr(mgr, "_warmed", False):
                 mgr._warmed = True  # once per process, off the loop, never awaited
                 asyncio.get_running_loop().run_in_executor(None, mgr.warm_recent_tails)
-            if isinstance(before, int) and before >= 0:
-                # "Load earlier": a page ending just before the oldest row the client holds.
-                raw = await asyncio.to_thread(mgr.peek, session_key)
-                if raw is not None:
-                    size = limit if isinstance(limit, int) and limit > 0 else (tail or 200)
-                    lo = max(0, min(before, len(raw.messages)) - size)
-                    return {
-                        "session_id": session_key,
-                        "info": info,
-                        "messages": _map_to_wire(raw.messages[lo : min(before, len(raw.messages))], session_key),
-                        "total_messages": len(raw.messages),
-                        "oldest_index": lo,
-                        "has_more": lo > 0,
-                    }
             raw = None
             view = await asyncio.to_thread(mgr.peek_tail, session_key, tail) if tail > 0 else None
             if view is not None and not _last_window_reading(view.messages)[0]:

@@ -40,7 +40,7 @@ import { clearStaged as clearStagedWorkdir } from '../workdir'
 import { reset as wsReset, setOpen as setWs } from '../ws'
 import { noteRow, pitch, readOnly, unpitch } from './conversation'
 import { applyUsage } from './ctxReport'
-import { cached, clearCursor, LOOKAHEAD, note as noteEarlier, onEvict, reconcile as reconcileEarlier, registerEvictionGuard as registerEarlierEvictionGuard, registerParkedIds as registerEarlierParkedIds, registerWeight as registerEarlierWeight, TAIL as EARLIER_TAIL, touch as touchEarlier } from './earlier'
+import { cached, clearCursor, leave as leaveEarlier, note as noteEarlier, onEvict, reconcile as reconcileEarlier, registerEvictionGuard as registerEarlierEvictionGuard, registerParkedIds as registerEarlierParkedIds, registerWeight as registerEarlierWeight, TAIL as EARLIER_TAIL, touch as touchEarlier } from './earlier'
 import { drop as dropHeldHost, dropAll as dropHeldHosts } from './hosts'
 import { park, resume as resumeInPlace } from './residency'
 import { refreshDag, resume as resumeConversation } from './resume'
@@ -54,6 +54,7 @@ const byKey = new Map<string, SessionRuntime>()
 const bySub = new Map<string, SessionRuntime>()
 
 function hasInFlightTurn(rt: SessionRuntime): boolean {
+  if (rt.parkedDone) return false
   return (rt.events?.length ?? 0) > 0
     || rt.phase.phase !== 'idle' || rt.st !== null || rt.open.size > 0 || rt.holding
 }
@@ -354,6 +355,7 @@ export async function switchTo(s: SessRow, turnOver = false): Promise<void> {
      it asks for it, so it cannot tell a switch from the reconnect's reopen. */
   const leaving = activeRt
   park()
+  if (leaving?.key && !leaving.events && !hasInFlightTurn(leaving)) leaveEarlier(leaving.key)
   parkDraft(); loadDraft(s.id)
   const rt = ensure(s.id)
   adoptRuntime(rt)
@@ -415,7 +417,7 @@ export async function switchTo(s: SessRow, turnOver = false): Promise<void> {
     touchEarlier(s.id)
     const retained = cached(s.id)
     if (retained) {
-      noteEarlier(s.id, retained.rows.length, retained.has, retained.rows, retained.rows.length ? retained.oldest : undefined, LOOKAHEAD, retained.earlierRows ?? 0)
+      noteEarlier(s.id, retained.count, retained.has, retained.rows, retained.oldest)
     }
     /* Unconditional, where this used to claim the recorded subscription itself
        and fall back to subscribing when there was none: `subscribe` already
@@ -497,8 +499,7 @@ export async function switchTo(s: SessRow, turnOver = false): Promise<void> {
     const dagRuns = merged.rows
       .map((m) => (m && m.dag_run_id) || '')
       .filter((id): id is string => !!id)
-    const retainedEarlierRows = Math.max(0, merged.rows.length - fresh.length)
-    noteEarlier(s.id, merged.rows.length, merged.has, merged.rows, merged.oldest, LOOKAHEAD, retainedEarlierRows)
+    noteEarlier(s.id, merged.rows.length, merged.has, merged.rows, merged.oldest)
     if (merged.rows.length) {
       renderHistory(merged.rows)
       /* Rebuild what the panel can from the replay. Stored messages keep the

@@ -1735,7 +1735,7 @@ button, [role="button"] { -webkit-user-select: none; user-select: none; }
    reach below the row, so a scrollIntoView that brings a control to the top
    edge only has to clear the title bar. The frost's own fade is inside the
    row, so it never needs room in the scroller. */
-.scroll { flex: 1; overflow-y: auto; overflow-x: hidden; min-height: 0; scroll-behavior: smooth; scrollbar-gutter: stable;
+.scroll { flex: 1; overflow-y: auto; overflow-x: hidden; min-height: 0; scroll-behavior: smooth; overflow-anchor: none; scrollbar-gutter: stable;
   padding-top: var(--topbar-h); scroll-padding-top: var(--topbar-h); }
 /* The transcript stops being painted before it reaches the composer instead of
    sliding under it. The card is opaque (see .dock-in), so a line arriving at
