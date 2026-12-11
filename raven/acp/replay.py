@@ -177,7 +177,7 @@ def _turn_ended(ended: dict[str, Any]) -> list[dict[str, Any]]:
     on the next turn, so replaying it would have the assistant confess in its
     own voice.
     """
-    if ended.get("status") == "cancelled":
+    if ended.get("status") in {"cancelled", "interrupted_restart", "resumed", "parked_mutating", "quarantined_poison"}:
         return []
     return [_chunk("agent_message_chunk", _clip(turn_failure_text(ended.get("reason"))))]
 

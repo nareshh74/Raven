@@ -27,8 +27,8 @@ interface Staged { model: unknown; tier: string | null; perm: string | null }
 interface Listed { id: string; title?: string; message_count?: number; running?: boolean }
 
 async function harness(
-  { rows, deferSubscribe, subscribeRunning, realResidency, listed }: {
-    rows?: Row[]; deferSubscribe?: boolean; subscribeRunning?: boolean
+  { rows, deferSubscribe, subscribeRunning, subscribeNotice, realResidency, listed }: {
+    rows?: Row[]; deferSubscribe?: boolean; subscribeRunning?: boolean; subscribeNotice?: string
     realResidency?: boolean; listed?: () => Listed[]
   } = {},
 ) {
@@ -217,7 +217,7 @@ async function harness(
     }
     if (method === 'session.list') return Promise.resolve({ sessions: listed ? listed() : [] })
     if (method === 'turn.subscribe') {
-      const answer = { subscription_id: `sub:${params.session_key}`, running: !!subscribeRunning }
+      const answer = { subscription_id: `sub:${params.session_key}`, running: !!subscribeRunning, ...(subscribeNotice ? { latest_resume_notice_id: subscribeNotice } : {}) }
       if (!deferSubscribe) return Promise.resolve(answer)
       return new Promise((res) => subs.push({ id: params.session_key!, res: () => res(answer) }))
     }
@@ -616,6 +616,41 @@ describe('the live session switch', () => {
     expect(h.asked('session.resume')).toHaveLength(2)
     expect(painted(h.calls)).toEqual(['a', 'a+answer'])
     expect(h.turnState().phase).toBe('idle')
+  })
+
+  /* An idle snapshot, then a recovery notice that was persisted and pruned from the replay tail
+     before the subscribe: only the ack's id says it exists. Re-read once; with no id (every other
+     case in this file) there is no extra read. */
+  it('re-reads history once when the subscribe ack names a recovery notice the snapshot lacks', async () => {
+    const h = await harness({ rows: [{ id: 'a' }], subscribeNotice: 'n1' })
+
+    h.openLiveSession({ id: 'a', title: 'Alpha' })
+    await h.settle('a', { session_id: 'a', messages: [{ text: 'a' }], info: { running: false } })
+    expect(h.asked('session.resume')).toHaveLength(2)
+    await h.settle('a', { session_id: 'a', messages: [{ text: 'a' }, { text: 'a+notice', turn_ended: { status: 'resumed', notice_id: 'n1' } }], info: { running: false } })
+
+    expect(h.asked('session.resume')).toHaveLength(2) // the second pass does not ask again
+    expect(painted(h.calls)).toEqual(['a', 'a'])
+  })
+
+  it('disarms and re-reads once when a running snapshot meets a finished ack that names a notice', async () => {
+    const h = await harness({ rows: [{ id: 'a' }], subscribeRunning: false, subscribeNotice: 'n1' })
+
+    h.openLiveSession({ id: 'a', title: 'Alpha' })
+    await h.settle('a', { session_id: 'a', messages: [{ text: 'a' }], info: { running: true } })
+    await h.settle('a', { session_id: 'a', messages: [{ text: 'a' }, { text: 'n', turn_ended: { status: 'resumed', notice_id: 'n1' } }], info: { running: false } })
+
+    expect(h.asked('session.resume')).toHaveLength(2)
+    expect(h.turnState().phase).toBe('idle')
+  })
+
+  it('does not re-read when the ack names a notice the snapshot already carries', async () => {
+    const h = await harness({ rows: [{ id: 'a' }], subscribeNotice: 'n1' })
+
+    h.openLiveSession({ id: 'a', title: 'Alpha' })
+    await h.settle('a', { session_id: 'a', messages: [{ text: 'a', turn_ended: { status: 'resumed', notice_id: 'n1' } }], info: { running: false } })
+
+    expect(h.asked('session.resume')).toHaveLength(1)
   })
 
   /* The same disagreement, against the residency module the page actually runs.

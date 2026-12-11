@@ -685,7 +685,7 @@ def _legacy_log_id(key: str, created_at: Any, message_count: int) -> str:
     return uuid.uuid5(uuid.NAMESPACE_URL, f"raven-session-log:{key}:{created_at}:{message_count}").hex
 
 
-_INTERRUPTED_RESULT = "[interrupted] this call never returned"
+_INTERRUPTED_RESULT = "[interrupted] outcome unknown; ask user before retrying"
 
 SYNTHETIC_INTERRUPTED_KEY = "_synthetic_interrupted"
 """Marks the result :func:`repair_dangling_tool_calls` invents on read.

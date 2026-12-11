@@ -194,7 +194,11 @@ export function mint(rt: SessionRuntime, key: string): void {
    call failed. Answered from the far side of the registration, so a `false`
    means the turn ended before this subscription existed and no event of it is
    coming -- see turn_subscribe in raven/rpc/methods/turn.py. */
+/* The newest recovery notice id the last `turn.subscribe` reported, or '' when it reported none. */
+export let lastResumeNoticeId = ''
+
 export async function subscribe(sessionKey: string): Promise<boolean | null> {
+  lastResumeNoticeId = ''
   // One subscription per session per socket: re-opening a session reuses its
   // stream, so a conversation's frames never double up.
   const known = ensure(sessionKey)
@@ -202,6 +206,7 @@ export async function subscribe(sessionKey: string): Promise<boolean | null> {
   try {
     const r = await gateway().call('turn.subscribe', { session_key: sessionKey })
     record(sessionKey, r.subscription_id)
+    lastResumeNoticeId = r.latest_resume_notice_id || ''
     return !!r.running
   } catch (e) {
     toast(t('gui.op.subscribe_failed', { detail: (e as Error).message || e }))
@@ -539,6 +544,14 @@ export async function switchTo(s: SessRow, turnOver = false): Promise<void> {
          that outlives an idle machine on every paint this path does not make. */
       rt.dispatch({ type: 'idle' })
       setLiveAnchor(0)
+      await switchTo(s, true)
+      return
+    }
+    /* A recovery notice persisted after the history read and already pruned from the replay tail
+       is in neither; the subscribe ack names it. Only then re-open (the second pass subscribes
+       to nothing, so it cannot loop): history carries the notice and noteOnce keeps it single. */
+    const noticeId = lastResumeNoticeId
+    if (noticeId && !turnOver && !merged.rows.some((m) => (m as { turn_ended?: { notice_id?: string } })?.turn_ended?.notice_id === noticeId)) {
       await switchTo(s, true)
       return
     }

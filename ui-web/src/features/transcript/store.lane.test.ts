@@ -31,6 +31,53 @@ beforeEach(() => {
   store._resetForTests()
 })
 
+describe('restart recovery notices', () => {
+  const rows = (id: string): HistoryMessage[] => [
+    { role: 'user', text: 'task' },
+    { role: 'assistant', text: 'Resumed after gateway restart.', turn_ended: { status: 'resumed', notice_id: id } },
+  ]
+
+  it('dedups a live notice against replayed history within one lane', () => {
+    const lane = store.newLane('recovery-dedup', false)
+    store.noteOnce(lane, 'k|t|resumed||2', 'Resumed after gateway restart.', '')
+    store.history(lane, rows('k|t|resumed||2'))
+    expect(lane.segs.filter((seg) => seg.kind === 'note')).toHaveLength(1)
+  })
+
+  it('draws persisted notices again after the transcript is cleared and rebuilt', () => {
+    const lane = store.newLane('recovery-rebuild', false)
+    store.history(lane, rows('k|t|resumed||2'))
+    lane.segs.length = 0
+    store.history(lane, rows('k|t|resumed||2'))
+    expect(lane.segs.filter((seg) => seg.kind === 'note')).toHaveLength(1)
+  })
+
+  it('never lets two sessions share a notice id', () => {
+    const a = store.newLane('a', false)
+    const b = store.newLane('b', false)
+    store.noteOnce(a, 'a|t|resumed||2', 'x', '')
+    store.noteOnce(b, 'b|t|resumed||2', 'x', '')
+    expect(a.segs.filter((s) => s.kind === 'note')).toHaveLength(1)
+    expect(b.segs.filter((s) => s.kind === 'note')).toHaveLength(1)
+  })
+
+  it.each([
+    ['interrupted_restart', '(turn interrupted by gateway restart)', ''],
+    ['resumed', 'Resumed after gateway restart.', ''],
+    ['parked_mutating', 'Turn parked after restart; outcome unknown. Ask before retrying.', 'mutating_tool'],
+    ['quarantined_poison', 'Turn quarantined after three recovery attempts. Retry manually.', ''],
+  ])('replays %s as a quiet notice, not a failed turn', (status, text, reason) => {
+    const lane = store.newLane('recovery', false)
+    store.history(lane, [
+      { role: 'user', text: 'task' },
+      { role: 'assistant', text, turn_ended: { status, reason } },
+    ])
+    const notes = lane.segs.filter((seg) => seg.kind === 'note')
+    expect(notes).toHaveLength(1)
+    expect(notes[0]).toMatchObject({ label: text, detail: reason, quiet: true })
+  })
+})
+
 /* A delegated stream is painted a slice at a time, and every slice's turns have
    to keep counting from where the last one stopped. Driven through the store
    rather than the DOM: the numbering is what is under test, and a card would

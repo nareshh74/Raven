@@ -663,6 +663,8 @@ class NoticePayload(_Strict):
         ),
     )
     target: DirectTarget | None = None
+    reason: str = Field("", description="For `session_resume`: why the turn was parked, if it was.")
+    notice_id: str = Field("", description="For `session_resume`: stable id so a replayed frame draws once.")
 
 
 class PermissionReviewPayload(_Strict):
@@ -2349,6 +2351,10 @@ class TurnSubscribeResult(_Strict):
     running: bool = Field(
         default=False,
         description="A turn is in flight on this session, and this subscription receives the rest of it.",
+    )
+    latest_resume_notice_id: str | None = Field(
+        default=None,
+        description="Newest restart-recovery notice published for this session, when there is one.",
     )
 
 
@@ -4505,6 +4511,7 @@ class TranscriptTurnEnded(_Strict):
 
     status: str = Field(..., description="'cancelled' (a person stopped it) or 'failed'.")
     reason: str | None = None
+    notice_id: str = Field("", description="Recovery notices only: the id the live notice carried.")
     full_detail: str | None = Field(
         None,
         description=(

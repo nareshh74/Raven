@@ -12,6 +12,7 @@ import time
 from collections.abc import Awaitable, Callable, Iterable
 from pathlib import Path
 from typing import IO, Any
+from uuid import uuid4
 
 from loguru import logger
 
@@ -105,7 +106,17 @@ def set_gateway_role(role: str) -> None:
     from raven.config.readonly import set_config_readonly
 
     os.environ["RAVEN_GATEWAY_ROLE"] = role
+    os.environ.pop("RAVEN_ADMISSION_SEALED", None)
     set_config_readonly(None if role == "active" else True)
+
+
+def seal_admission() -> None:
+    """Scheduler admission stays closed (role "promoting") while the config gate is already writable."""
+    from raven.config.readonly import set_config_readonly
+
+    os.environ["RAVEN_GATEWAY_ROLE"] = "active"  # channel ingress may start; the scheduler may not admit
+    os.environ["RAVEN_ADMISSION_SEALED"] = "1"
+    set_config_readonly(None)
 
 
 def _stop_threadsafe(loop: asyncio.AbstractEventLoop, stop: Callable[[], None]) -> None:
@@ -152,18 +163,23 @@ class GatewayLifecycle:
         detach: Callable[[], Awaitable[None]] | None = None,
         deactivate: Callable[[], Awaitable[None]] | None = None,
         release_ingress: Callable[[], Awaitable[None]] | None = None,
+        drain: Callable[[], Awaitable[None]] | None = None,
+        on_active: Callable[[], Awaitable[None]] | None = None,
     ) -> None:
         if role not in {"active", "standby"} or (role == "active") != (handle is not None):
             raise ValueError("Only an active gateway may hold the lane lock")
         self.role = role
         self.initialized = False
         self.handle = handle
+        self.activation_token = uuid4().hex if handle is not None else ""
         self.epoch = lock._read_payload(lock._lock_path()).epoch if handle is not None else 0
         self._snapshot, self._roots = snapshot, roots
         self._quiesce, self._activate = quiesce, activate
         self._checkpoint = checkpoint
         self._detach = detach
         self._deactivate = deactivate
+        self._on_active = on_active
+        self._drain = drain
         self._release_ingress = release_ingress
         self._transition = asyncio.Lock()
         if role == "standby":
@@ -204,9 +220,19 @@ class GatewayLifecycle:
                     return {"ok": False, "reason": "busy", **await self.drain_status()}
             leave_agents_running()
             if self._detach is not None:
-                await self._detach()
+                try:
+                    await self._detach()
+                except TimeoutError:
+                    return {"ok": False, "reason": "busy", **await self.drain_status()}
             if not await self._quiesce(max(30.0, grace)):
                 return {"ok": False, "reason": "busy", **await self.drain_status()}
+            # Turns are quiescent: only now revoke write fencing, then drain marker I/O before the lock goes.
+            self.activation_token = ""
+            if self._drain is not None:
+                try:
+                    await self._drain()
+                except TimeoutError:
+                    return {"ok": False, "reason": "busy", **await self.drain_status()}
             # Inventory must be readable before handing its responsibility to a successor.
             await self.drain_status()
             if self._checkpoint is None:
@@ -234,36 +260,58 @@ class GatewayLifecycle:
                 # A refused/interrupted demote still owns the lock: resume ingress + claims.
                 if epoch is not None and epoch != self.epoch:
                     raise ValueError(f"Gateway still owns epoch {self.epoch}")
-                set_gateway_role("active")
+                seal_admission()
                 staying()
                 tick_ledger.resume_claims(epoch=self.epoch)
+                # A refused demote never revoked the token, so a turn that outlived it keeps its fence.
+                prev_token = self.activation_token
+                self.activation_token = prev_token or uuid4().hex
                 try:
                     await self._activate()
                 except BaseException:
+                    # The lock is still held: a surviving turn's fence stays valid.
+                    self.activation_token = prev_token
                     tick_ledger.pause_claims()
                     set_gateway_role("draining")
                     raise
+                set_gateway_role("active")  # admission opens only after the store is attached
                 self.role = "active"
+                if self._on_active is not None:
+                    await self._on_active()
                 return {"ok": True, **await self.drain_status()}
             handle = await asyncio.to_thread(lock.acquire, now=time.time(), epoch=epoch)
             self.handle = handle
             self.epoch = lock._read_payload(lock._lock_path()).epoch
             try:
                 self.role = "promoting"
-                set_gateway_role("active")
+                seal_admission()
                 staying()
                 tick_ledger.resume_claims(epoch=self.epoch)  # before activate: start() checks the gate
+                self.activation_token = uuid4().hex
                 await self._activate()
             except BaseException:
+                # Stop admission and quiesce turns already admitted before their fence is revoked.
+                try:
+                    if self._deactivate is not None:
+                        await self._deactivate()
+                    quiet = await self._quiesce(30.0)
+                except BaseException:
+                    quiet = False
+                if quiet:
+                    self.activation_token = ""
                 tick_ledger.pause_claims()
                 set_gateway_role("standby")
                 logger.exception("Gateway promotion failed; retaining the lane lock until demote quiesces it")
                 self.role = "draining"
                 raise
+            set_gateway_role("active")  # admission opens only after the store is attached
             self.role = "active"
+            if self._on_active is not None:
+                await self._on_active()
             return {"ok": True, **await self.drain_status()}
 
     def close(self) -> None:
+        self.activation_token = ""
         if self.handle is not None:
             self.handle.close()
             self.handle = None

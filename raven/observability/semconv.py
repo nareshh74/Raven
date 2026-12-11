@@ -823,13 +823,21 @@ def turn_open(span, bound: dict[str, Any]) -> None:
 
 def turn(span, bound: dict[str, Any], result: Any, exc: BaseException | None) -> None:
     """Finalize the turn span: output + capabilities snapshot."""
+    import asyncio
+
+    from raven.acp_client.remote import leaving
+
+    interrupted = isinstance(exc, asyncio.CancelledError) and leaving()
+    retry_failed = exc is not None and not isinstance(exc, asyncio.CancelledError) and getattr(
+        _turn_request(bound), "resume_continuation", False
+    )
     user_input = _turn_input(bound)
     out_content = getattr(result, "content", None) if result is not None else None
     span.set(
         {
             "turn.input_preview": _preview(user_input),
             "turn.output_preview": _preview(out_content),
-            "turn.in_progress": False,
+            "turn.in_progress": interrupted or retry_failed,
         }
     )
     span.set(_turn_capabilities(bound.get("self")))

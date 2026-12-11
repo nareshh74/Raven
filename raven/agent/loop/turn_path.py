@@ -5,6 +5,7 @@ persistence.
 from __future__ import annotations
 
 import contextlib
+import contextvars
 import functools
 import hashlib
 from typing import TYPE_CHECKING
@@ -1106,6 +1107,18 @@ def resolve_v2_slash_input(
         {"skills": skills, "explicit_stack_max": explicit_stack_max, "builtin_commands": ("new", "help")},
     )
 
+
+class _TurnLeave:
+    """Released by the _process_message wrapper's finally, so no exit path can leak the in-flight count."""
+
+    def __init__(self, store: Any, key: str) -> None:
+        self._store, self._key = store, key
+
+    def release(self) -> None:
+        self._store.leave_turn(self._key)
+
+
+_ADMISSION: "contextvars.ContextVar[list[asyncio.Lock] | None]" = contextvars.ContextVar("admission", default=None)
 
 class TurnPathMixin:
     """The turn execution path: dispatch, the agent loop, streaming, recovery,
@@ -2758,6 +2771,9 @@ class TurnPathMixin:
                 if on_step is not None:
                     on_step()
 
+                if (store := getattr(self, "_active_turn_store", None)) is not None:
+                    await store.io(store.mark_tool_dispatched, session_key)
+
                 _skill_tracker = getattr(self, "_skill_read_tracker", None)
                 _batch_active = _skill_tracker is not None and len(response.tool_calls) > 1
                 if _batch_active:
@@ -3987,7 +4003,17 @@ class TurnPathMixin:
     @trace.instrument(
         "session.turn", root=True, seed=semconv.turn_seed, on_open=semconv.turn_open, extract=semconv.turn
     )
-    async def _process_message(  # noqa: C901 (cc 47: pre-existing, above the ceiling)
+    async def _process_message(self, *args: Any, **kwargs: Any) -> Any:
+        holder: list[asyncio.Lock] = []
+        token = _ADMISSION.set(holder)
+        try:
+            return await self._process_message_inner(*args, **kwargs)
+        finally:
+            _ADMISSION.reset(token)
+            while holder:
+                holder.pop().release()
+
+    async def _process_message_inner(  # noqa: C901 (cc 47: pre-existing, above the ceiling)
         self,
         req: TurnRequest,
         session_key: str | None = None,
@@ -4040,6 +4066,10 @@ class TurnPathMixin:
         sender_id = req.source.sender_id
         chat_id = req.source.chat_id
         content = req.text
+        if req.resume_continuation:
+            from raven.gateway.session_resume import _CONTINUATION
+
+            content = _CONTINUATION
         metadata = dict(req.source.extras)
         media_paths = [m.path for m in req.media]
         msg_session_key = req.conversation or f"{channel}:{chat_id}"
@@ -4053,7 +4083,7 @@ class TurnPathMixin:
         #
         # Skip the user-inbound hooks for Sentinel / subagent turns (by origin).
         inbound_original = content
-        skip_user_inbound = origin in _SKIP_USER_INBOUND_ORIGINS
+        skip_user_inbound = req.resume_continuation or origin in _SKIP_USER_INBOUND_ORIGINS
         if skip_user_inbound:
             from raven.agent.harness.participants import Intake, read_intake
             from raven.agent.subagent.charter import charter_participants
@@ -4114,6 +4144,14 @@ class TurnPathMixin:
         # processing.
 
         key = session_key or msg_session_key
+        _admit = getattr(self, "_active_turn_store", None)
+        _holder = _ADMISSION.get()
+        if _admit is not None and _holder is not None:
+            _gate = _admit.session_lock(key)
+            await _gate.acquire()  # held until the running marker exists; the wrapper releases on any early exit
+            _holder.append(_gate)
+            _admit.enter_turn(key)  # under the gate, before the load: recovery sees every origin
+            _holder.append(_TurnLeave(_admit, key))
         session = self.sessions.get_or_create(key)
 
         # Slash commands
@@ -4333,18 +4371,31 @@ class TurnPathMixin:
             if fallback_models:
                 logger.info("Router fallback chain: {}", fallback_models)
 
-        initial_messages = await self._assemble_context_messages(
-            session=session,
-            session_key=key,
-            current_message=content,
-            media=media_paths if media_paths else None,
-            channel=channel,
-            chat_id=chat_id,
-            surface=req.source.surface,
-            selected_skills=selected_skills or None,
-            model=routed_model,
-            input_resolution=input_resolution,
-        )
+        try:
+            initial_messages = await self._assemble_context_messages(
+                session=session,
+                session_key=key,
+                current_message=content,
+                media=media_paths if media_paths else None,
+                channel=channel,
+                chat_id=chat_id,
+                surface=req.source.surface,
+                selected_skills=selected_skills or None,
+                model=routed_model,
+                input_resolution=input_resolution,
+            )
+        except Exception as exc:
+            from raven.gateway.session_resume import is_context_overflow
+
+            if (
+                req.resume_continuation
+                and is_context_overflow(exc)
+                and (store := getattr(self, "_active_turn_store", None)) is not None
+            ):
+                await store.park_async(self, session, "context_overflow")
+            raise
+        if req.resume_continuation:
+            initial_messages[-1].update(role="system", _recovery_synthetic=True)
         if (origin_mark := _runtime_origin(req.origin)) and initial_messages:
             # Stamped on the envelope the assembler just built, which is the entry
             # ``_save_turn`` persists as this turn's user message. Marked here
@@ -4389,16 +4440,22 @@ class TurnPathMixin:
         # counts from this turn's own first entry. The save appends it last, so
         # the rows past this index are the question.
         question_at = len(session.messages)
-        self._save_turn(
-            session,
-            initial_messages,
-            turn_start_idx,
-            received_at=turn_received_at,
-            inbound_original=inbound_original,
-            trace_id=turn_trace_id,
-        )
+        if not req.resume_continuation:
+            self._save_turn(
+                session,
+                initial_messages,
+                turn_start_idx,
+                received_at=turn_received_at,
+                inbound_original=inbound_original,
+                trace_id=turn_trace_id,
+            )
         question = session.messages[question_at:]
         self.sessions.save(session)
+        if req.origin == Origin.USER and (store := getattr(self, "_active_turn_store", None)) is not None:
+            await store.io(store.write_running, req)
+        for _held in [h for h in (_holder or ()) if not isinstance(h, _TurnLeave)]:
+            _holder.remove(_held)  # only the gate; _TurnLeave stays until the wrapper's finally
+            _held.release()  # marker exists: recovery now sees a live turn
         prev_len = len(session.messages) - len(question)
 
         def _turn_start() -> int:
@@ -4729,7 +4786,8 @@ class TurnPathMixin:
                 if not answered:
                     if outcome.error:
                         raise AnswerlessTurnError(
-                            outcome.error, full_detail=outcome.error_full, no_output=outcome.no_output
+                            outcome.error, full_detail=outcome.error_full, no_output=outcome.no_output,
+                            error_category=outcome.failure,
                         )
                     if final_content is None:
                         # The other way a turn arrives here with nothing: recovery
@@ -4739,6 +4797,9 @@ class TurnPathMixin:
                         # way rather than dressed as a reply.
                         raise AnswerlessTurnError(_NO_CONTENT_UNRECOVERED, no_output=True)
         except asyncio.CancelledError:
+            from raven.acp_client.remote import leaving
+
+            status = "interrupted_restart" if leaving() else "cancelled"
             # A stop is not a failure, but it is also not amnesia: what already
             # streamed is work the reader saw, so it lands in the session with a
             # note saying a person ended the turn. Then the cancel proceeds.
@@ -4748,11 +4809,16 @@ class TurnPathMixin:
                 persist_from,
                 None,
                 streamed,
-                status="cancelled",
+                status=status,
                 context_used=reading.get("context_used"),
                 context_parts=reading.get("context_parts"),
             )
             self._park_task_board(key, live["log"].added(), turn_received_at, req.turn_id)
+            if (store := getattr(self, "_active_turn_store", None)) is not None and store.owns():
+                if leaving():
+                    await store.io(store.mark_interrupted_restart, key)
+                else:
+                    await store.io(store.clear, key, req.turn_id)
             raise
         except AnswerlessTurnError as exc:
             # The attempt's record, which follows every list a window pass rebound
@@ -4764,13 +4830,14 @@ class TurnPathMixin:
                 persist_from,
                 None,
                 streamed,
-                status="failed",
+                status="interrupted_restart" if req.resume_continuation else "failed",
                 reason=str(exc),
                 full_detail=attach_full_detail(exc),
                 context_used=reading.get("context_used"),
                 context_parts=reading.get("context_parts"),
             )
             self._park_task_board(key, live["log"].added(), turn_received_at, req.turn_id)
+            await self._park_resumed_overflow(req, session, exc)
             raise
         except Exception as exc:
             self._save_broken_turn(
@@ -4779,7 +4846,7 @@ class TurnPathMixin:
                 persist_from,
                 None,
                 streamed,
-                status="failed",
+                status="interrupted_restart" if req.resume_continuation else "failed",
                 # Bounded the way the lane bounds the same crash for its event:
                 # an arbitrary exception message is filed in a session a reader
                 # and a model both read back.
@@ -4789,6 +4856,7 @@ class TurnPathMixin:
                 context_parts=reading.get("context_parts"),
             )
             self._park_task_board(key, live["log"].added(), turn_received_at, req.turn_id)
+            await self._park_resumed_overflow(req, session, exc)
             raise
         self._stash_recovery(key, outcome)
         # The model's last reply is a marker: nothing is sent for it, though the turn is filed
@@ -4918,6 +4986,8 @@ class TurnPathMixin:
         live["filed_ids"].update(self._save_turn(session, turn_msgs, filed_upto))
         turn_entries = session.messages[_turn_start() :]
         self.sessions.save(session)
+        if (store := getattr(self, "_active_turn_store", None)) is not None and store.owns():
+            await store.io(store.clear, key, req.turn_id)
         # Filing detail only, and popped after the closing save so the answer
         # is written under the identifier it was filed by: the rest of the
         # turn reads rows without the key the file uses.
@@ -5169,6 +5239,18 @@ class TurnPathMixin:
         self._consolidation_tasks.add(task)
         task.add_done_callback(self._consolidation_tasks.discard)
 
+    async def _park_resumed_overflow(self, req: Any, session: Any, exc: BaseException) -> None:
+        """A resumed turn the provider refused for context size cannot succeed on retry: park it."""
+        from raven.gateway.session_resume import is_context_overflow
+
+        if (
+            req.resume_continuation
+            and is_context_overflow(exc)
+            and (store := getattr(self, "_active_turn_store", None)) is not None
+            and store.owns()
+        ):
+            await store.park_async(self, session, "context_overflow")
+
     def _save_broken_turn(
         self,
         session: Session,
@@ -5255,7 +5337,11 @@ class TurnPathMixin:
                 ):
                     partial["reasoning_content"] = streamed["thought"]
                 tail.append(partial)
-            word = "cancelled by the user" if status == "cancelled" else f"failed: {_marker_failure(reason)}"
+            word = (
+                "cancelled by the user" if status == "cancelled" else
+                "interrupted by gateway restart" if status == "interrupted_restart" else
+                f"failed: {_marker_failure(reason)}"
+            )
             marker: dict[str, Any] = {
                 "role": "assistant",
                 "content": f"(turn {word})",
@@ -5877,12 +5963,15 @@ class TurnPathMixin:
         # after_turn is a no-op without a turn_id; the history strategy reclaims
         # space on its next assemble.
         if req.deliver_text is not None:
-            session = self.sessions.get_or_create(cid)
-            msg = {"role": "assistant", "content": req.deliver_text}
-            prev_len = len(session.messages)
-            self._save_turn(session, [msg], 0)
-            added = session.messages[prev_len:]
-            self.sessions.save(session)
+            _dstore = getattr(self, "_active_turn_store", None)
+            _dgate = _dstore.session_lock(cid) if _dstore is not None else contextlib.nullcontext()
+            async with _dgate:  # a recovery notice save + invalidate cannot interleave this load/save
+                session = self.sessions.get_or_create(cid)
+                msg = {"role": "assistant", "content": req.deliver_text}
+                prev_len = len(session.messages)
+                self._save_turn(session, [msg], 0)
+                added = session.messages[prev_len:]
+                self.sessions.save(session)
             self._dispatch_backend_store(cid, added)
             await emit(Text(content=req.deliver_text))
             return TurnOutcome(
@@ -6026,9 +6115,15 @@ class TurnPathMixin:
             # paths below -- workdir.bind's finally always resets the ContextVar.
             from raven.token_wise import usage_context
 
+            _store = getattr(self, "_active_turn_store", None)
+            if _store is not None:
+                async with _store.admit(cid):  # cache load must not interleave with a recovery notice save
+                    _usage_owner = self.sessions.get_or_create(cid).metadata.get("usage_owner", {})
+            else:
+                _usage_owner = self.sessions.get_or_create(cid).metadata.get("usage_owner", {})
             with (
                 workdir.bind(turn_workdir),
-                usage_context.bind(cid, self.sessions.get_or_create(cid).metadata.get("usage_owner", {})),
+                usage_context.bind(cid, _usage_owner),
             ):
                 try:
                     await self._start_executor()

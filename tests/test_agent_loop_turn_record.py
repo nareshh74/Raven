@@ -930,7 +930,7 @@ async def test_a_turn_cancelled_mid_call_files_the_preview_not_the_full_body(wor
     _no_window_artifacts(reloaded)
     assert filed[0]["content"] == first_read, "the cancelled turn files what the model read"
     assert len(filed[0]["content"]) < len(_SIXTY_K)
-    assert filed[1]["content"] == "[interrupted] this call never returned"
+    assert filed[1]["content"].startswith("[interrupted]")
     assert reloaded[-1].get("turn_ended", {}).get("status") == "cancelled"
 
     files = _managed(workspace)

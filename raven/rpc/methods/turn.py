@@ -764,7 +764,11 @@ async def turn_subscribe(
             "turn.subscribe requires a SubscriptionEmitter; register_turn_methods must be called with emitter=...",
         )
     sub_id = await emitter.register(parsed.session_key)
-    return {"subscription_id": sub_id, "running": emitter.in_flight(parsed.session_key)}
+    out: dict[str, Any] = {"subscription_id": sub_id, "running": emitter.in_flight(parsed.session_key)}
+    notice_id = emitter.latest_resume_notice_id(parsed.session_key)
+    if notice_id:  # absent unless a recovery notice was published for this session
+        out["latest_resume_notice_id"] = notice_id
+    return out
 
 
 async def turn_unsubscribe(

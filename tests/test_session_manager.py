@@ -1921,7 +1921,7 @@ def test_a_save_does_not_materialize_the_readers_interrupted_repair(tmp_path: Pa
     _seed_dangling_call(SessionManager(tmp_path), "cli:repair")
     reader = SessionManager(tmp_path)
     session = reader.get_or_create("cli:repair")
-    assert any(m.get("content") == "[interrupted] this call never returned" for m in session.messages)
+    assert any(m.get("content") == manager_mod._INTERRUPTED_RESULT for m in session.messages)
     # The dangling call belongs to an earlier turn; cut a later one so the
     # rewrite keeps the call while dropping the turn that followed it.
     session.record({"role": "user", "content": "next"})
@@ -1937,7 +1937,7 @@ def test_a_save_does_not_materialize_the_readers_interrupted_repair(tmp_path: Pa
     text = path.read_text(encoding="utf-8")
     assert "[interrupted]" not in text, "the reader's repair was written into the file"
     reloaded = SessionManager(tmp_path).get_or_create("cli:repair")
-    assert any(m.get("content") == "[interrupted] this call never returned" for m in reloaded.messages), (
+    assert any(m.get("content") == manager_mod._INTERRUPTED_RESULT for m in reloaded.messages), (
         "the repair is still derived on read"
     )
 

@@ -338,6 +338,10 @@ export interface TranscriptTurnEnded {
   status: string;
   reason?: string;
   /**
+   * Recovery notices only: the id the live notice carried.
+   */
+  notice_id?: string;
+  /**
    * The failure's long account beside the bounded reason, for a reader who expands the row: the runner's own text, credentials scrubbed, capped at 8000 characters. Absent when the bounded text already is the whole account.
    */
   full_detail?: string;
@@ -1527,6 +1531,14 @@ export interface NoticeEvent {
      */
     transient?: boolean;
     target?: DirectTarget;
+    /**
+     * For `session_resume`: why the turn was parked, if it was.
+     */
+    reason?: string;
+    /**
+     * For `session_resume`: stable id so a replayed frame draws once.
+     */
+    notice_id?: string;
   };
 }
 export interface TokenDeltaEvent {
@@ -3497,6 +3509,10 @@ export interface TurnSubscribeResult {
    * A turn is in flight on this session, and this subscription receives the rest of it.
    */
   running?: boolean;
+  /**
+   * Newest restart-recovery notice published for this session, when there is one.
+   */
+  latest_resume_notice_id?: string | null;
 }
 export interface TurnUnsubscribeParams {
   subscription_id: string;

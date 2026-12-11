@@ -1977,3 +1977,80 @@ def test_gateway_serves_the_trajectory_view_by_default(monkeypatch, tmp_config) 
         assert policy.current().enabled() is True and policy.current().revision == 0
     finally:
         policy._reset_for_tests()
+
+
+def test_the_gateway_shutdown_drains_marker_io_before_releasing_the_lock() -> None:
+    """Ownership must not be released while recovery-marker writes can still land,
+    and a drain that times out keeps gateway.lock."""
+    src = (Path(__file__).resolve().parents[1] / "raven" / "cli" / "gateway_commands.py").read_text(encoding="utf-8")
+    shutdown = src[src.index("except KeyboardInterrupt:") :]
+    stop = shutdown.index("await stop_session_recovery(agent)")
+    teardown = shutdown.index("await gw_teardown()")
+    drain = shutdown.index("await pause_session_resume(agent")
+    close = shutdown.index("lifecycle.close()")
+
+    assert stop < teardown < drain < close
+    assert "except TimeoutError:" in shutdown[drain:close]
+    assert "else:" in shutdown[drain:close]
+
+
+def test_the_reload_path_drains_turns_before_revoking_the_store_and_never_crashes() -> None:
+    src = (Path(__file__).resolve().parents[1] / "raven" / "cli" / "gateway_commands.py").read_text(encoding="utf-8")
+    unbind = src[src.index("async def _unbind_generation"):src.index("async def _request_swap")]
+    assert (unbind.index("stop_session_recovery(agent)") < unbind.index("await gw_teardown()")
+            < unbind.index("await runtime.dispose()") < unbind.index("pause_session_resume(agent"))
+    assert "except TimeoutError" in unbind and "reload_marker_drain_failed = True" in unbind
+    serve = src[src.index("async def _serve_generations"):]
+    assert "seal_admission()" in unbind and "_resume_sessions(start=False)" in serve
+
+
+def test_activation_prepares_the_store_before_opening_ingress() -> None:
+    src = (Path(__file__).resolve().parents[1] / "raven" / "cli" / "gateway_commands.py").read_text(encoding="utf-8")
+    act = src[src.index("async def _activate"):src.index("async def _start_recovery_async")]
+    assert act.index("_resume_sessions(start=False)") < act.index("resume_ingress()")
+
+
+def test_reload_serializes_with_lifecycle_and_keeps_standby_and_sealed_states() -> None:
+    src = (Path(__file__).resolve().parents[1] / "raven" / "cli" / "gateway_commands.py").read_text(encoding="utf-8")
+    serve = src[src.index("async def _serve_generations"):]
+    assert serve.index("async with lifecycle._transition:") < serve.index("_unbind_generation(was_active)")
+    block = serve[serve.index("if was_active:"):serve.index('_logger.info("generation {} wired')]
+    assert "admission stays sealed" in block
+    assert block.index('_reopen("active")') > block.index("except Exception")
+    assert "_start_recovery()" in block
+    assert "_resume_sessions(start=False)" in src
+
+
+def test_reload_releases_the_transition_lock_on_any_exception() -> None:
+    src = (Path(__file__).resolve().parents[1] / "raven" / "cli" / "gateway_commands.py").read_text(encoding="utf-8")
+    serve = src[src.index("async def _serve_generations"):]
+    assert "async with lifecycle._transition:" in serve and "_transition.acquire()" not in serve and "_transition.release()" not in serve
+    import asyncio
+
+    async def go() -> bool:
+        lock = asyncio.Lock()
+        try:
+            async with lock:
+                raise RuntimeError("bind failed")
+        except RuntimeError:
+            pass
+        return lock.locked()
+
+    assert asyncio.run(go()) is False
+
+
+def test_reload_reads_the_drain_flag_and_shutdown_joins_reload_under_the_transition_lock() -> None:
+    src = (Path(__file__).resolve().parents[1] / "raven" / "cli" / "gateway_commands.py").read_text(encoding="utf-8")
+    serve = src[src.index("async def _serve_generations"):]
+    assert "if was_active and reload_marker_drain_failed:" in serve
+    assert "admission stays sealed" in serve
+    assert src.index("task.cancel()") < src.index("page_mount.teardown()") < src.index("async with lifecycle._transition:")
+    assert "ensure_future(_serve_generations())" in src
+
+
+def test_shutdown_joins_reload_before_scheduler_teardown_and_drains_in_finally() -> None:
+    src = (Path(__file__).resolve().parents[1] / "raven" / "cli" / "gateway_commands.py").read_text(encoding="utf-8")
+    fin = src[src.index("An in-progress reload is cancelled and joined before"):]
+    assert fin.index("task.cancel()") < fin.index("page_mount.teardown()")
+    tail = fin[fin.index("page_mount.teardown()"):]
+    assert tail.index("except Exception") < tail.index("finally:") < tail.index("async with lifecycle._transition:") < tail.index("lifecycle.close()")

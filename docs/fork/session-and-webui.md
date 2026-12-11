@@ -10,6 +10,15 @@ Configured under `sessions` (`raven/config/raven.py::SessionsConfig`):
 |---|---|---|---|
 | `sessions.warmRecent` | `10` | `0..200` | Number of recent idle conversations kept in the warm tail LRU (`SessionManager._tails`). Running sessions stay pinned in the full cache. |
 | `sessions.resumeTail` | `50` | `0..5000` | Trailing messages cached and served first on `session.resume` (`0` serves full history). |
+| `sessions.autoResume` | `false` | Strict boolean | Opt-in recovery of unfinished non-Telegram user turns after active boot/promotion. |
+
+## Interrupted Turn Recovery
+
+The lane-local `active_turns/` directory indexes only open turns; JSONL remains the source of truth. Recovery checks the transcript before admission, never adds a duplicate user prompt, and uses a transient system continuation for the model. Orphan tool results say the outcome is unknown and require user approval before retrying.
+
+Existing transcript `turn_ended.status` carries quiet resumed, parked, quarantined and `interrupted_restart` notices; resumed, parked and quarantined notices are persisted first and then also ride the existing live `notice` event (`kind: session_resume`); `notice_id` (session, turn, status) is stored on the row and deduplicates history against the live frame and a short per-session replay on subscribe. `interrupted_restart` is a stored row only and is never published live. A gateway stop is non-terminal, unlike explicit user cancellation. Unsafe tools, manual autonomy, unresolved questions, stale work and irreducible context overflow park visibly. Three failed recovery attempts quarantine; a manual next turn replaces the marker. Disabling auto-resume preserves markers without replay. With `sessions.autoResume=false` the marker directory is never created, probed or written: recovery is a true no-op, so an unwritable marker path cannot fail startup or turns. The 10-starts/5-minute cap is persisted in `active_turns/starts.rate`; excess candidates are deferred, not dropped. Shutdown and demotion drain turns and marker I/O before releasing `gateway.lock`; a failed drain keeps the lock.
+
+Queued follow-ups, durable interactive waits and local subagent graph frontiers are not recovered. Verification: `tests/test_session_auto_resume.py` and adjacent session-persistence/transcript-store tests.
 
 Key invariants:
 - **`TailView` & `read_session_tail`:** Reads trailing messages with O(1) tail seek for trailing metadata records and repairs dangling tool calls (`repair_dangling_tool_calls(..., mark_synthetic=True)`).

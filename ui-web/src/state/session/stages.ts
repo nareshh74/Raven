@@ -217,6 +217,13 @@ export const STAGES: readonly Stage[] = [
   arm('session.naming_ended', (_rt, p) => { void namingEnded(p.session_id, p.reason) }),
 
   arm('notice', (rt, p) => {
+    /* A recovery notice also lands in the stored transcript, which a reload draws
+       as the same quiet row; the id keeps a replayed frame from drawing it twice. */
+    if (p.kind === 'session_resume') {
+      const id = String(p.notice_id || p.detail || '')
+      transcript.resumeNote(id, p.detail || '', p.reason || '')
+      return
+    }
     /* A transient one reports on a turn still running -- the runtime waiting out
        a failed model call -- so it goes on the status line, which the next
        thinking/token/tool frame kills. Sealing

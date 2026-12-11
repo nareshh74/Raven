@@ -669,6 +669,15 @@ export function note(lane: Lane, label: string, detail: string,
   }
 }
 
+/** A recovery notice, drawn once per rendered lane: a lane that already shows this id draws nothing,
+ *  and a cleared or rebuilt lane draws it again. */
+export function noteOnce(lane: Lane, id: string, label: string, detail: string): void {
+  if (id && lane.segs.some((s) => s.kind === 'note' && (s as NoteData).noticeId === id)) return
+  note(lane, label, detail, { quiet: true })
+  const seg = lane.segs[lane.segs.length - 1]
+  if (id && seg && seg.kind === 'note') (seg as NoteData).noticeId = id
+}
+
 export function qa(lane: Lane, question: string, answer: string, opts?: { skipped?: boolean } | null): void {
   push(lane, {
     v: 0, id: nextId(), kind: 'qa',
@@ -2549,6 +2558,13 @@ export function history(
     if (m.role === 'assistant' && m.turn_ended) {
       sealTools()
       closeTurn(msOf(m.timestamp))
+      if (['interrupted_restart', 'resumed', 'parked_mutating', 'quarantined_poison'].includes(m.turn_ended.status || '')) {
+        /* The live frame carries the same id: whichever of history or the stream arrives
+           second draws nothing. */
+        noteOnce(lane, m.turn_ended.notice_id || '', m.text || m.turn_ended.status || '', m.turn_ended.reason || '')
+        stampNew()
+        return
+      }
       const stopped = m.turn_ended.status === 'cancelled'
       /* Same promise as the live stop, checked the same way: a replayed turn
          whose whole content is this marker has no output above to keep. */
