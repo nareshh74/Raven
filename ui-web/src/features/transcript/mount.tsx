@@ -174,6 +174,10 @@ export function note(label: string, detail: string,
   return store.note(mainLane(), label, detail, opts)
 }
 
+export function resumeNote(id: string, label: string, detail: string): void {
+  store.noteOnce(mainLane(), id, label, detail)
+}
+
 export function qa(question: string, answerText: string, opts?: { skipped?: boolean } | null): void {
   store.qa(mainLane(), question, answerText, opts)
 }

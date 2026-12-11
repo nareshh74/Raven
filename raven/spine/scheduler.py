@@ -665,7 +665,7 @@ class Scheduler:
             # Off-loop (e.g. a channel's ws thread running its own loop) would
             # build the lane on the wrong loop — fail loud, don't bridge silently.
             raise RuntimeError("submit must be called from the scheduler's event loop")
-        if self._draining or os.environ.get("RAVEN_GATEWAY_ROLE") in {"standby", "draining"}:
+        if self._draining or os.environ.get("RAVEN_GATEWAY_ROLE") in {"standby", "draining"} or os.environ.get("RAVEN_ADMISSION_SEALED") == "1":
             logger.info("submit rejected: scheduler draining (origin={})", req.origin)
             raise SchedulerDrainingError("scheduler is draining; new turns are not accepted")
         policy = self._effective_busy(req)

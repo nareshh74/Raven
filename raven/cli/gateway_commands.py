@@ -713,8 +713,10 @@ def register(app: typer.Typer) -> None:  # noqa: C901 (cc 87: pre-existing, abov
             warm_up_in_background()  # pragma: no cover
             start_trimmer()  # pragma: no cover
             health_server = None
+            generation_tasks: list[asyncio.Future] = []
             gw_teardown = None
             gw_scheduler = None
+            routed_submit = None
             heartbeat = None
             question_broker = None
             control = None
@@ -728,7 +730,7 @@ def register(app: typer.Typer) -> None:  # noqa: C901 (cc 87: pre-existing, abov
             plugin_stack.start_backend_detached(backend, logger=_logger)
 
             async def _bind_generation():
-                nonlocal gw_teardown, gw_scheduler, question_broker, page_mount, heartbeat
+                nonlocal gw_teardown, gw_scheduler, question_broker, page_mount, heartbeat, routed_submit
 
                 # Generation wiring: everything here binds to the live agent
                 # object and is torn down and re-run at a generation swap.
@@ -777,6 +779,7 @@ def register(app: typer.Typer) -> None:  # noqa: C901 (cc 87: pre-existing, abov
                 # the gateway spine. Its hub delivers to the IM channels and,
                 # while a page is mounted, to the page.
                 pro_submit = gw_scheduler.submit
+                routed_submit = pro_submit
                 pro_hub = gw_hub
                 pro_readback = gw_readback_texts
                 pro_channel = "cli"
@@ -1059,7 +1062,9 @@ def register(app: typer.Typer) -> None:  # noqa: C901 (cc 87: pre-existing, abov
             # teardown grace: a grace of 0 must not switch the storm guard off.
             swaps = SwapCoordinator(min_interval_s=_SWAP_MIN_INTERVAL_S)
 
-            async def _unbind_generation():
+            reload_marker_drain_failed = False
+
+            async def _unbind_generation(was_active: bool = True):
                 # The generation slice of the shutdown path, in the same
                 # order; the process-lifetime transports (channels, cron,
                 # sentinel, control plane, health) stay up through a swap.
@@ -1072,6 +1077,13 @@ def register(app: typer.Typer) -> None:  # noqa: C901 (cc 87: pre-existing, abov
                 # as the shutdown path: a result re-injection into a spine
                 # already gone would record as a failure rather than a stop.
                 # dispose() cancels again, which is an idempotent no-op.
+                from raven.gateway.session_resume import pause_session_resume, stop_session_recovery
+
+                from raven.gateway.lifecycle import seal_admission
+
+                if was_active:  # a standby reload keeps its role untouched
+                    seal_admission()  # the new generation admits nothing until its store is attached
+                await stop_session_recovery(agent)  # no new recovery; admitted turns keep their fence
                 await agent.subagents.cancel_all(reason="the gateway reloaded")
                 if page_mount is not None:
                     await page_mount.teardown()
@@ -1086,6 +1098,17 @@ def register(app: typer.Typer) -> None:  # noqa: C901 (cc 87: pre-existing, abov
                     await gw_teardown()
                     gw_teardown = None
                 await runtime.dispose()
+                # Turns are down: now revoke and drain marker I/O. A timeout never tears the
+                # gateway down and never lets a second store write beside the old one.
+                nonlocal reload_marker_drain_failed
+                try:
+                    await pause_session_resume(agent, epoch=lifecycle.epoch)
+                    agent._active_turn_store = None
+                except TimeoutError:
+                    reload_marker_drain_failed = True
+                    _logger.error("active-turn marker I/O did not drain at reload; recovery stays off")
+                else:
+                    reload_marker_drain_failed = False
 
             async def _request_swap() -> dict:
                 # The one guarded entry for every trigger. BUILD N+1 comes
@@ -1176,29 +1199,43 @@ def register(app: typer.Typer) -> None:  # noqa: C901 (cc 87: pre-existing, abov
                     swap = swaps.take()
                     if swap is None:
                         return
-                    await _unbind_generation()
-                    config, ec_config, provider, router, runtime = (
-                        swap.config,
-                        swap.ec_config,
-                        swap.provider,
-                        swap.router,
-                        swap.runtime,
-                    )
-                    agent = runtime.loop
-                    backend = runtime.backend
-                    plugin_stack.start_backend_detached(backend, logger=_logger)
-                    try:
-                        await _bind_generation()
-                    except Exception:
-                        # BUILD covered assembly, not wiring; a wiring failure
-                        # here is fatal for the process because generation N is
-                        # already disposed -- say so instead of exiting silently.
-                        _logger.exception(
-                            "generation swap failed while wiring generation {}; the gateway cannot continue",
-                            swaps.generation + 1,
+                    async with lifecycle._transition:  # reload never interleaves promote/demote; always released
+                        was_active = lifecycle.role == "active"
+                        await _unbind_generation(was_active)
+                        config, ec_config, provider, router, runtime = (
+                            swap.config,
+                            swap.ec_config,
+                            swap.provider,
+                            swap.router,
+                            swap.runtime,
                         )
-                        raise
-                    await heartbeat.start()
+                        agent = runtime.loop
+                        backend = runtime.backend
+                        plugin_stack.start_backend_detached(backend, logger=_logger)
+                        try:
+                            await _bind_generation()
+                        except Exception:
+                            # BUILD covered assembly, not wiring; a wiring failure
+                            # here is fatal for the process because generation N is
+                            # already disposed -- say so instead of exiting silently.
+                            _logger.exception(
+                                "generation swap failed while wiring generation {}; the gateway cannot continue",
+                                swaps.generation + 1,
+                            )
+                            raise
+                        await heartbeat.start()
+                        if was_active and reload_marker_drain_failed:
+                            _logger.error("retired marker I/O still draining after reload; admission stays sealed")
+                        elif was_active:
+                            try:
+                                await _resume_sessions(start=False)  # reloaded sessions.autoResume
+                            except Exception:
+                                _logger.exception("active-turn store not ready after reload; admission stays sealed")
+                            else:
+                                from raven.gateway.lifecycle import set_gateway_role as _reopen
+
+                                _reopen("active")
+                                _start_recovery()
                     _logger.info("generation {} wired; starting", swaps.generation + 1)
 
             # The control plane: process-lifetime, registered once. Nothing on
@@ -1298,6 +1335,7 @@ def register(app: typer.Typer) -> None:  # noqa: C901 (cc 87: pre-existing, abov
                 # A standby boot started none of these (claims were paused); each
                 # start() is a no-op when already running.
                 publish_control_endpoint(control_endpoint[0], control_endpoint[1], control_endpoint[2])
+                await _resume_sessions(start=False)  # store prepared before ingress can admit a turn
                 await channels.resume_ingress()
                 schedule_remote_resume(agent.subagents)
                 await cron.start()
@@ -1305,11 +1343,50 @@ def register(app: typer.Typer) -> None:  # noqa: C901 (cc 87: pre-existing, abov
                 if sentinel_runner is not None:
                     await sentinel_runner.start()
 
+            def _lane_busy(key: str) -> bool:
+                from raven.rpc.methods.turn import is_session_busy
+
+                page = getattr(getattr(page_mount, "scheduler", None), "has_inflight", None)
+                return bool(
+                    is_session_busy(key) or (gw_scheduler and gw_scheduler.has_inflight(key)) or (page and page(key))
+                )
+
+            async def _start_recovery_async() -> None:
+                _start_recovery()
+
+            def _start_recovery() -> None:
+                from raven.gateway.session_resume import start_session_recovery
+                from raven.rpc.methods.turn import is_session_busy
+
+                start_session_recovery(
+                    agent, routed_submit,
+                    is_lane_busy=_lane_busy,
+                )
+
+            async def _resume_sessions(start: bool = True) -> None:
+                from raven.gateway.session_resume import schedule_session_resume
+                from raven.rpc.methods.turn import is_session_busy
+
+                await schedule_session_resume(
+                    agent, routed_submit, lifecycle=lifecycle, config=ec_config,
+                    is_lane_busy=_lane_busy,
+                    publish=page_mount.emitter.emit if page_mount is not None else None,
+                    start=start,
+                )
+
             async def _detach() -> None:
                 from raven.agent.subagent.resume_remote import pause_remote_resume
 
                 await agent.subagents.detach_remote_runs()
                 await pause_remote_resume()
+                from raven.gateway.session_resume import stop_session_recovery
+
+                await stop_session_recovery(agent)
+
+            async def _drain_markers() -> None:
+                from raven.gateway.session_resume import pause_session_resume
+
+                await pause_session_resume(agent, epoch=lifecycle.epoch)
 
             def _snapshot() -> dict:
                 page_questions = page_mount.question_broker.pending_count() if page_mount is not None else 0
@@ -1329,9 +1406,14 @@ def register(app: typer.Typer) -> None:  # noqa: C901 (cc 87: pre-existing, abov
                 role=role, handle=_lock_handle, snapshot=_snapshot,
                 roots=lambda: [get_lane_dir()], quiesce=_quiesce, activate=_activate, detach=_detach,
                 deactivate=channels.pause_ingress,
-                release_ingress=channels.release_ingress,
+                release_ingress=channels.release_ingress, drain=_drain_markers,
+                on_active=_start_recovery_async,
             )
             set_gateway_role(role)
+            if role == "active":
+                from raven.gateway.lifecycle import seal_admission as _seal
+
+                _seal()  # sealed until the boot store is prepared and attached
             register_control_methods(
                 control_dispatcher,
                 lifecycle=lifecycle,
@@ -1397,6 +1479,10 @@ def register(app: typer.Typer) -> None:  # noqa: C901 (cc 87: pre-existing, abov
                         port,
                         exc,
                     )
+                await _resume_sessions(start=False)
+                if role == "active":
+                    set_gateway_role("active")  # unseal only now that the store is attached
+                    _start_recovery()
                 # SIGHUP = rebuild from config and swap at the next turn
                 # boundary. Unavailable on platforms without signal-handler
                 # support in the event loop; the gateway serves fine without.
@@ -1406,8 +1492,10 @@ def register(app: typer.Typer) -> None:  # noqa: C901 (cc 87: pre-existing, abov
                     asyncio.get_running_loop().add_signal_handler(_signal.SIGHUP, _on_sighup)
                 except (AttributeError, NotImplementedError, RuntimeError):
                     pass
+                generation = asyncio.ensure_future(_serve_generations())
+                generation_tasks.append(generation)
                 coros = [
-                    _serve_generations(),
+                    generation,
                     channels.start_all(),
                     _delayed_discover_trigger_drain(),
                 ]
@@ -1432,7 +1520,6 @@ def register(app: typer.Typer) -> None:  # noqa: C901 (cc 87: pre-existing, abov
                 if page_mount is not None and page_mount.gateway is not None:
                     page_mount.gateway.subsystems_ready = False
                     page_mount.gateway.readiness = None
-                lifecycle.close()
                 restore_signals()
                 # Before anything that waits: a cover still converting holds a
                 # LibreOffice child, and the thread waiting on it would hold the
@@ -1445,42 +1532,80 @@ def register(app: typer.Typer) -> None:  # noqa: C901 (cc 87: pre-existing, abov
                 # Stop the proactive producers before tearing down the scheduler
                 # they submit through: a cron timer firing during teardown would
                 # otherwise submit to an already-shut scheduler.
-                cron.stop()
-                if heartbeat is not None:
-                    heartbeat.stop()
-                if sentinel_runner is not None:
-                    await sentinel_runner.stop()
-                if question_broker is not None:
-                    question_broker.cancel_all()  # release any turn blocked on ask_user
-                if control is not None:
-                    await control.stop()
-                from raven.acp_client.client import begin_drain
-                from raven.acp_client.pool import close_pool
-                from raven.acp_client.remote import leave_agents_running
-                from raven.node.client import close_node_pool
+                from raven.gateway.session_resume import pause_session_resume
 
-                # Before anything tears a transport down: an ACP connection
-                # closed first fails every pending turn with a connection error,
-                # which records as a failure rather than as the stop it is. A
-                # CLI subagent's process group is detached from the gateway's
-                # own (start_new_session=True), so nothing else reaches it
-                # either. Draining first, because the pool close below kills
-                # every ACP server anyway and no cancelled turn is worth waiting
-                # on when its process is about to go.
-                # The agents on registered machines stay with their daemons:
-                # neither the cancel below nor the pool close reaches them, and
-                # the next gateway picks their runs up (remote_runs).
-                leave_agents_running()
-                begin_drain()
-                await agent.subagents.cancel_all(reason="the gateway stopped")
-                # The page's spine seals after the sub-agents are cancelled, the
-                # order the generation swap already keeps: a sub-agent whose
-                # conversation lives on the page announces into that spine, and
-                # sealed first it would refuse the result.
-                if page_mount is not None:
-                    await page_mount.teardown()
-                if gw_teardown is not None:
-                    await gw_teardown()
+                try:
+                    cron.stop()
+                    if heartbeat is not None:
+                        heartbeat.stop()
+                    if sentinel_runner is not None:
+                        await sentinel_runner.stop()
+                    if question_broker is not None:
+                        question_broker.cancel_all()  # release any turn blocked on ask_user
+                    if control is not None:
+                        try:
+                            await control.stop()
+                        except Exception:
+                            _logger.exception("control plane stop failed; continuing shutdown")
+                    from raven.acp_client.client import begin_drain
+                    from raven.acp_client.pool import close_pool
+                    from raven.acp_client.remote import leave_agents_running
+                    from raven.node.client import close_node_pool
+
+                    # Before anything tears a transport down: an ACP connection
+                    # closed first fails every pending turn with a connection error,
+                    # which records as a failure rather than as the stop it is. A
+                    # CLI subagent's process group is detached from the gateway's
+                    # own (start_new_session=True), so nothing else reaches it
+                    # either. Draining first, because the pool close below kills
+                    # every ACP server anyway and no cancelled turn is worth waiting
+                    # on when its process is about to go.
+                    # The agents on registered machines stay with their daemons:
+                    # neither the cancel below nor the pool close reaches them, and
+                    # the next gateway picks their runs up (remote_runs).
+                    leave_agents_running()
+                    from raven.gateway.session_resume import stop_session_recovery
+
+                    # An in-progress reload is cancelled and joined before any scheduler goes down
+                    # (a failed gather sibling leaves it running).
+                    for task in generation_tasks:
+                        task.cancel()
+                    if generation_tasks:
+                        await asyncio.gather(*generation_tasks, return_exceptions=True)
+                    try:
+                        await stop_session_recovery(agent)  # no new recovery; in-flight turns keep fenced writes
+                        begin_drain()
+                        await agent.subagents.cancel_all(reason="the gateway stopped")
+                    except Exception:
+                        _logger.exception("subagent cancellation failed; continuing shutdown")
+                    # The page's spine seals after the sub-agents are cancelled, the
+                    # order the generation swap already keeps: a sub-agent whose
+                    # conversation lives on the page announces into that spine, and
+                    # sealed first it would refuse the result.
+                    try:
+                        if page_mount is not None:
+                            await page_mount.teardown()
+                        if gw_teardown is not None:
+                            await gw_teardown()
+                    except Exception:
+                        _logger.exception("scheduler teardown failed; draining markers anyway")
+                finally:
+                    # A reload still running (CancelledError may have skipped the join above) is joined
+                    # before the drain takes the transition lock.
+                    for task in generation_tasks:
+                        if not task.done():
+                            task.cancel()
+                    if generation_tasks:
+                        await asyncio.gather(*generation_tasks, return_exceptions=True)
+                    # Turns are down: drain marker I/O, and only then release ownership.
+                    # A drain that fails keeps gateway.lock until the process exits.
+                    async with lifecycle._transition:
+                        try:
+                            await pause_session_resume(agent, epoch=lifecycle.epoch)
+                        except TimeoutError:
+                            _logger.error("active-turn marker I/O did not drain; retaining gateway.lock")
+                        else:
+                            lifecycle.close()
                 # ACP agents are launched with start_new_session, so they do not
                 # get this process's signals and outlive it unless the pool is
                 # closed. The ssh of each Raven node on a registered machine is

@@ -1336,7 +1336,12 @@ class AgentLoop(TurnPathMixin, WiringMixin, McpGlueMixin, OrganGlueMixin):
             binding = self._with_live_window(self.binding_for_session(session_of(session_key)))
             from raven.config.live import autopilot_mode, hold_for_this_turn
 
-            autopilot_session = self.sessions.get_or_create(req.parent_session or session_of(session_key))
+            _akey = req.parent_session or session_of(session_key)
+            _astore = getattr(self, "_active_turn_store", None)
+            autopilot_session = (
+                await _astore.load_session(self.sessions, _akey) if _astore is not None
+                else self.sessions.get_or_create(_akey)
+            )
             from raven.agent.autopilot import stored_mode, turn_guard_scope
 
             autopilot = stored_mode(autopilot_session.metadata) or autopilot_mode(self._live_config)

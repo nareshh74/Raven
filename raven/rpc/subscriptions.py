@@ -65,6 +65,11 @@ class SubscriptionEmitter:
         self._by_id: dict[str, Subscription] = {}
         # session_key -> events of the turn currently in flight, oldest first.
         self._replay: dict[str, list[dict[str, Any]]] = {}
+        # Recovery notices persist outside any turn, so a subscriber that read history just
+        # before the persist would miss them; a short tail is replayed, the client dedups by id.
+        self._resume_notices: dict[str, list[dict[str, Any]]] = {}
+        self._resume_done: dict[str, int] = {}  # turns completed since the buffered notices
+        self._resume_latest: dict[str, str] = {}  # newest notice id, kept after the buffer prunes
         self._startup_events: list[dict[str, Any]] = []
 
     def queue_startup_event(self, event: dict[str, Any]) -> None:
@@ -100,7 +105,13 @@ class SubscriptionEmitter:
             queue=asyncio.Queue(maxsize=QUEUE_CAPACITY),
             conn_state=connection.current_state(),
         )
-        for event in self._replay.get(session_key, ()):
+        seen_ids: set[str] = set()
+        for event in (*self._resume_notices.get(session_key, ()), *self._replay.get(session_key, ())):
+            nid = (event.get("payload") or {}).get("notice_id") if event.get("type") == "notice" else None
+            if nid:
+                if nid in seen_ids:
+                    continue
+                seen_ids.add(nid)
             try:
                 sub.queue.put_nowait(event)
             except asyncio.QueueFull:  # pragma: no cover - REPLAY_CAPACITY forbids it
@@ -114,6 +125,9 @@ class SubscriptionEmitter:
             for event in pending:
                 await self.emit(session_key, event)
         return sub.sub_id
+
+    def latest_resume_notice_id(self, session_key: str) -> str | None:
+        return self._resume_latest.get(session_key)
 
     def has_subscribers(self, session_key: str) -> bool:
         """True while a live watcher's subscription watches this session.
@@ -160,6 +174,25 @@ class SubscriptionEmitter:
         Recorded before it is dispatched, so a subscription registering during
         this call already finds it in the buffer.
         """
+        if (
+            event.get("type") == "notice"
+            and (event.get("payload") or {}).get("kind") == "session_resume"
+            and session_key not in self._replay  # an open turn's replay buffer already carries it
+        ):
+            tail = self._resume_notices.pop(session_key, [])[-7:]
+            self._resume_notices[session_key] = [*tail, event]
+            self._resume_done[session_key] = 0
+            while len(self._resume_notices) > 64:
+                evicted = next(iter(self._resume_notices))
+                self._resume_notices.pop(evicted)
+                self._resume_done.pop(evicted, None)
+        if event.get("type") == "notice" and (event.get("payload") or {}).get("kind") == "session_resume":
+            nid = (event.get("payload") or {}).get("notice_id")
+            if nid:
+                self._resume_latest.pop(session_key, None)
+                self._resume_latest[session_key] = nid
+                while len(self._resume_latest) > 64:
+                    self._resume_latest.pop(next(iter(self._resume_latest)))
         self._record(session_key, event)
         for sub in list(self._by_session.get(session_key, [])):
             if sub.closed:
@@ -172,6 +205,9 @@ class SubscriptionEmitter:
     async def close_session(self, session_key: str) -> None:
         """Close all subscriptions belonging to session_key."""
         self._replay.pop(session_key, None)
+        self._resume_notices.pop(session_key, None)
+        self._resume_done.pop(session_key, None)
+        self._resume_latest.pop(session_key, None)
         for sub in list(self._by_session.get(session_key, [])):
             await self.unregister(sub.sub_id)
 
@@ -188,6 +224,14 @@ class SubscriptionEmitter:
         that loses an event outright.
         """
         kind = event.get("type")
+        if kind in _TURN_OVER:
+            # The recovery turn's own completion keeps them (a late subscriber still needs them);
+            # a subsequent turn's completion supersedes them.
+            if session_key in self._resume_notices:
+                self._resume_done[session_key] = self._resume_done.get(session_key, 0) + 1
+                if self._resume_done[session_key] >= 2:
+                    self._resume_notices.pop(session_key, None)
+                    self._resume_done.pop(session_key, None)
         if kind in ("message.start", "turn.started"):
             # A new turn replaces the last one; nothing before it is live.
             # turn.started opens a runtime turn -- the client needs the same

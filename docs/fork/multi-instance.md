@@ -13,6 +13,14 @@ Live contract for concurrent Raven instances, lane isolation, and blue/green upg
 
 ## Core Runtime Contracts (Python)
 
+### Active Turn Recovery (`raven/gateway/session_resume.py`)
+
+Each active boot or promotion mints a fresh activation token, including retained-epoch SafeAbort rollback. Recovery starts asynchronously after readiness admission opens, under both that token and the lane ownership lock. Standby never scans. Demotion/detachment cancels recovery and drains outstanding marker I/O before lock release; a 5-second drain timeout refuses handoff.
+
+`active_turns/` is shared lane state, not slot configuration or drain-idle work. All marker I/O is off-loop and uses the existing NTFS-safe atomic replacement helper. Ephemeral `RAVEN_LANE_CLASS=ephemeral` or `RAVEN_STATE_MODE=fork-prod` lanes scrub copied markers and refuse recovery. `scrub_active_turns(lane_dir)` is the clone scrub hook; this branch has no `fork-prod` clone implementation in `raven-ctl`.
+
+Verification: `tests/integration/test_session_resume_smoke.py` exercises real lock handoff and retained-epoch SafeAbort recovery without a duplicate user prompt.
+
 ### Config Write Gate (`raven/config/write_gate.py`, `raven/config/readonly.py`)
 - `RAVEN_CONFIG_READONLY=1` or `RAVEN_GATEWAY_ROLE=standby` blocks all shared config/secret writes via `require_config_writable` (`ConfigReadOnlyError`).
 - `set_config_readonly(True | False | None)` overrides in-process without mutating env; `set_gateway_role("active" | "standby" | "draining")` updates both `RAVEN_GATEWAY_ROLE` and the write gate.

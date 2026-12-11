@@ -78,6 +78,75 @@ def _filed(path: Path) -> list[dict]:
 
 
 @pytest.mark.asyncio
+async def test_resumed_turn_reuses_the_saved_question_and_closes_marker(tmp_path):
+    from raven.gateway.session_resume import ActiveTurnStore
+
+    loop = _loop(tmp_path, _ScriptedProvider([_text("done")]))
+    session = loop.sessions.get_or_create("cli:c")
+    session.record({"role": "user", "content": "hi"})
+    loop.sessions.save(session)
+    store = ActiveTurnStore(tmp_path / "active_turns", activation_token="a", is_owner=lambda: True)
+    store.write_running(_req())
+    loop._active_turn_store = store
+    from dataclasses import replace
+
+    await loop._process_message(replace(_req(), text="", resume_continuation=True))
+    rows = _filed(loop.sessions.session_path("cli:c"))
+    assert sum(row.get("role") == "user" for row in rows) == 1
+    assert rows[-1]["content"] == "done"
+    assert store.scan() == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("gateway_stop", [False, True])
+async def test_gateway_stop_is_not_a_user_cancel(tmp_path, monkeypatch, gateway_stop):
+    import asyncio
+
+    from raven.gateway.session_resume import ActiveTurnStore
+
+    class Stop(_ScriptedProvider):
+        async def chat_with_retry(self, **kwargs):
+            raise asyncio.CancelledError
+
+    loop = _loop(tmp_path, Stop([]))
+    store = ActiveTurnStore(tmp_path / "active_turns", activation_token="a", is_owner=lambda: True)
+    loop._active_turn_store = store
+    monkeypatch.setattr("raven.acp_client.remote.leaving", lambda: gateway_stop)
+    with pytest.raises(asyncio.CancelledError):
+        await loop._process_message(_req())
+    rows = _filed(loop.sessions.session_path("cli:c"))
+    expected = "interrupted_restart" if gateway_stop else "cancelled"
+    assert rows[-1]["turn_ended"]["status"] == expected
+    assert ("gateway restart" in rows[-1]["content"]) == gateway_stop
+    assert bool(store.scan()) == gateway_stop
+    if gateway_stop:
+        assert store.scan()[0]["state"] == "interrupted_restart"
+
+
+@pytest.mark.asyncio
+async def test_marker_write_failure_prevents_the_entire_tool_batch(tmp_path, monkeypatch):
+    from raven.gateway.session_resume import ActiveTurnStore
+
+    loop = _loop(tmp_path, _ScriptedProvider([_tool_call("list_dir", {"path": "."}), _text("done")]))
+    store = ActiveTurnStore(tmp_path / "active_turns", activation_token="a", is_owner=lambda: True)
+    loop._active_turn_store = store
+    calls = []
+
+    def fail(key):
+        raise OSError("marker disk failure")
+
+    async def execute(*args, **kwargs):
+        calls.append(args)
+        return "unsafe execution"
+
+    monkeypatch.setattr(store, "mark_tool_dispatched", fail)
+    monkeypatch.setattr(loop.tools, "execute", execute)
+    with pytest.raises(OSError, match="marker disk failure"):
+        await loop._process_message(_req())
+    assert calls == []
+
+
+@pytest.mark.asyncio
 async def test_a_tool_round_is_on_disk_before_the_next_call(tmp_path):
     """The call and its result are filed while the turn is still running."""
     seen: list[tuple[int, int]] = []
@@ -1513,3 +1582,28 @@ def test_a_head_summary_does_not_cut_inside_a_replayed_wire_group(parent_role):
     assert split <= parent_at, "the cut starts inside the replayed group"
     assert messages[split].get("role") != "tool"
     assert not messages[split].get(WIRE_REPLAYED_MARK)
+
+
+def test_disabled_auto_resume_turn_ignores_a_broken_marker_dir(tmp_path):
+    """With no active-turn store (autoResume=false) a turn must not touch any marker path."""
+    import asyncio
+    from types import SimpleNamespace
+
+    from raven.gateway import session_resume as sr
+
+    blocker = tmp_path / "active_turns"
+    blocker.write_text("file, not a directory")
+    agent = SimpleNamespace(_active_turn_store=None)
+    cfg = SimpleNamespace(sessions=SimpleNamespace(auto_resume=False))
+    life = SimpleNamespace(handle=object(), activation_token="t", epoch=1)
+    import raven.home as home
+
+    orig, home.get_lane_dir = home.get_lane_dir, lambda: tmp_path
+    try:
+        asyncio.run(sr.schedule_session_resume(agent, lambda r: None, lifecycle=life, config=cfg,
+                                               is_lane_busy=lambda k: False))
+    finally:
+        home.get_lane_dir = orig
+    # The turn path guards every marker write on this attribute being a store.
+    assert getattr(agent, "_active_turn_store", None) is None
+    assert blocker.read_text() == "file, not a directory"

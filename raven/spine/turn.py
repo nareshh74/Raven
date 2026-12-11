@@ -40,8 +40,11 @@ class AnswerlessTurnError(Exception):
     that with -- and the lane copies it onto ``TurnFailed.full_detail``.
     """
 
-    def __init__(self, *args: object, full_detail: str | None = None, no_output: bool = False) -> None:
+    def __init__(self, *args: object, full_detail: str | None = None, no_output: bool = False,
+                 error_category: str | None = None) -> None:
         super().__init__(*args)
+        # The provider verdict (``ErrorClassification.category``) the failure was converted from.
+        self.error_category = error_category
         self.full_detail = full_detail
         # The last reply had no text, no tool call and nothing else to show (no reasoning, refusal or cut at the
         # output ceiling) once recovery was spent; with recovery off, no text at all, a refusal excepted, which
@@ -143,6 +146,7 @@ class TurnRequest:
     dispatch_link: tuple[str, str] | None = None
     report: TurnReport | None = None
     skill_input_resolution: Any | None = None
+    resume_continuation: bool = False
 
 
 # A lane is a serial domain, so an instance that is to answer while the main

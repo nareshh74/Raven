@@ -244,6 +244,8 @@ export interface NoteData {
   full: string
   quiet: boolean
   retry: (() => void) | null
+  /* A recovery notice's server id: the dedup key between replayed history and the live frame. */
+  noticeId?: string
   srcStart?: number
   srcEnd?: number
 }
@@ -454,7 +456,7 @@ export interface HistoryMessage {
   metadata?: Record<string, unknown>
   notice?: { kind?: string; detail?: string }
   origin?: string
-  turn_ended?: { status?: string; reason?: string; full_detail?: string }
+  turn_ended?: { status?: string; reason?: string; full_detail?: string; notice_id?: string }
   /* Present on a USER entry the runtime wrote: a delegated run's result coming
      back. The model reads `text`, a reader must not -- see the note on the
      delivery branch in history(). */

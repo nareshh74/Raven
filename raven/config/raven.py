@@ -1997,6 +1997,8 @@ class SessionTitleConfig(_Base):
 class SessionsConfig(_Base):
     """Session housekeeping the settings page controls."""
 
+    auto_resume: bool = Field(default=False, strict=True)
+
     auto_archive_after_days: int | None = None
     """``session.list`` archives an unpinned session whose last message is
     older than this many days. None turns the pass off."""
