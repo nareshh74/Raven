@@ -259,7 +259,7 @@ describe('the wiring between turn.send and the placeholder', () => {
   /* A fixed window after each call, not a lazy match: `[\s\S]{0,400}?\n` stops
      at the first newline, which is the call line itself and never the branch
      under it. */
-  const sends = [...liveText.matchAll(/\.call\('turn\.send'/g)].map((m) => liveText.slice(m.index, m.index + 320))
+  const sends = [...liveText.matchAll(/\.call\('turn\.send'/g)].map((m) => liveText.slice(m.index, m.index + 640))
 
   it('has a send site for the composer at all', () => {
     expect(sends.length).toBeGreaterThan(0)
