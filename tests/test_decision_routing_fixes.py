@@ -216,7 +216,7 @@ async def test_native_systemone_span_http_status(status, outcome, monkeypatch):
 def _dag(active, pinned=None, chosen="writer"):
     return SimpleNamespace(
         _active_decision_binding=(_binding if active else (lambda: None)),
-        _registry=SimpleNamespace(names=lambda: ["coder", "writer", "general"], roster_text=lambda: "r"),
+        _registry=SimpleNamespace(names=lambda: ["coder", "writer", "general"], descriptions=lambda: {}),
         _pinned_node_agent=lambda conv, inst: pinned if inst else None,
     )
 
@@ -225,7 +225,7 @@ def _dag(active, pinned=None, chosen="writer"):
 async def test_dag_auto_routing_nodes(monkeypatch):
     calls = []
 
-    async def pick(binding, task, roster, names, **k):
+    async def pick(binding, task, candidates, **k):
         calls.append(task)
         return "writer"
 

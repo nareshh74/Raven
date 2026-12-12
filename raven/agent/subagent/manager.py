@@ -698,15 +698,10 @@ class SubagentManager:
         live = self._live_config if self._live_config is not None else default_live()
         binding = await self._specialist_decision_binding(live)
         if binding is not None:
-            valid_names = [name for name, _ in menu]
-            if default and default not in valid_names:
-                valid_names.append(default)
-            choice = await select_specialist_with_decision_model(
-                binding,
-                task,
-                lines,
-                valid_names,
-            )
+            descriptions = dict(menu)
+            if default:
+                descriptions.setdefault(default, "Choose when no other specialist fits.")
+            choice = await select_specialist_with_decision_model(binding, task, list(descriptions.items()))
             if choice is not None:
                 return choice
         messages = [

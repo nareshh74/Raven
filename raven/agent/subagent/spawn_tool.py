@@ -409,13 +409,12 @@ class SpawnTool(Tool):
         enabled_names = [a.name for a in agents if a.name]
         if not enabled_names:
             return None, None, None
-        from raven.agent.subagent.backends import format_agent_listing
-
         pool_groups = getattr(self, "_pool_groups", None)
         groups = pool_groups(enabled_names) if pool_groups else {}
         assignment = await assign_specialist(
             binding, kind="spawn", call_id=call_id, requested=requested, task_text=task_text,
-            roster_text=format_agent_listing(agents), names=enabled_names, groups=groups, pinned=pinned,
+            names=enabled_names, groups=groups, pinned=pinned,
+            descriptions={agent.name: agent.description for agent in agents},
         )
         final, lease = assignment.dispatch(groups)
         if final is not None:

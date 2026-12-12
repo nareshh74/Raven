@@ -88,6 +88,9 @@ class _FakeRegistry:
     def roster_text(self) -> str:
         return "roster"
 
+    def descriptions(self) -> dict[str, str]:
+        return {name: "" for name in self._rows}
+
     def get(self, name: str) -> Any:
         return self._rows.get(name)
 
@@ -112,7 +115,7 @@ async def test_perf3_resolve_auto_subagents_parallel_and_ordered(monkeypatch: py
     }
     tool = _make_dag_tool(rows, {})
 
-    async def fake_select(_binding: Any, task_text: str, _roster: str, _names: list[str], **_kw: Any) -> str:
+    async def fake_select(_binding: Any, task_text: str, _candidates: list[tuple[str, str]], **_kw: Any) -> str:
         await asyncio.sleep(0.3)
         return "worker-a" if "even" in task_text else "worker-b"
 

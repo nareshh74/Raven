@@ -315,9 +315,10 @@ class NativeAdapter:
         else:
             question["criteria"] = criteria
             questions = {"q1": question}
-        data = await transport.post(
-            {"model": transport.wire_model, "input": query, "questions": questions}, request.deadline_monotonic,
-        )
+        payload = {"model": transport.wire_model, "questions": questions}
+        if self.protocol_id != "criteria_map_inline":
+            payload["input"] = query
+        data = await transport.post(payload, request.deadline_monotonic)
         answers = data["answers"]
         answer = answers["q1"] if isinstance(answers, dict) else next(a for a in answers if a.get("name") == "q1")
         choice = answer["choice"]

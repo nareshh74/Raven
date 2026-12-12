@@ -24,6 +24,25 @@ def binding(chat, model="alias"):
 
 
 @pytest.mark.asyncio
+async def test_specialist_descriptions_are_criteria_not_roster_query(monkeypatch):
+    captured = {}
+
+    async def decide(binding, query, candidates, *args):
+        captured.update(query=query, candidates=candidates)
+        return ["Coding Pool"]
+
+    monkeypatch.setattr(dm, "_decide", decide)
+    selected = await dm.select_specialist_with_decision_model(
+        object(), "Fix repo", [("Raven-General", "General work"), ("Coding Pool", "Code and technical docs")],
+    )
+    assert selected == "Coding Pool"
+    assert captured == {"query": "Fix repo", "candidates": [
+        ("Raven-General", "Raven-General: General work"),
+        ("Coding Pool", "Coding Pool: Code and technical docs"),
+    ]}
+
+
+@pytest.mark.asyncio
 async def test_circuit_opens_after_three_failures_and_is_scoped():
     calls = []
 
@@ -35,7 +54,7 @@ async def test_circuit_opens_after_three_failures_and_is_scoped():
     for _ in range(4):
         assert await dm.select_skills_with_decision_model(b, "task", [("a", "desc")]) is None
     assert len(calls) == 3
-    assert await dm.select_specialist_with_decision_model(b, "task", "roster", ["agent"]) is None
+    assert await dm.select_specialist_with_decision_model(b, "task", [("agent", "description")]) is None
     assert len(calls) == 4
     assert await dm.select_skills_with_decision_model(binding(broken, "another"), "task", [("a", "desc")]) is None
     assert len(calls) == 5
@@ -301,7 +320,9 @@ async def test_specialist_and_explicit_none():
     async def chat(*args, **kwargs):
         return SimpleNamespace(content='{"selected":["1"]}')
 
-    assert await dm.select_specialist_with_decision_model(binding(chat), "task", "roster", ["one", "two"]) == "two"
+    assert await dm.select_specialist_with_decision_model(
+        binding(chat), "task", [("one", "first description"), ("two", "second description")],
+    ) == "two"
 
     async def none(*args, **kwargs):
         return SimpleNamespace(content='{"selected":[]}')
