@@ -12,15 +12,11 @@
  * would go on passing after the shipped one changed.
  */
 
-import { beforeAll, describe, expect, it } from 'vitest'
+import { describe, expect, it } from 'vitest'
 
 import { fakeGateway, loadPart } from '../../../scripts/module-harness.mjs'
 
 import type { Sources } from '../sources'
-
-/* The harness loads this graph cold; the first test of the file paid that inside
-   its own 5 s budget and timed out under parallel workers. */
-beforeAll(async () => { await import('./runtime'); await import('./stages'); await import('./pipeline'); await import('./registry') }, 60_000)
 
 type Pipeline = typeof import('./pipeline')
 
@@ -151,20 +147,22 @@ describe('an approval sheet closing', () => {
     expect((await run('error')).toasts).toEqual(['gui.confirm.lapsed'])
   })
 
-  /* Three of the four reasons are a person: the frame carries the choice
-     itself. Telling someone what they just did is noise. One test per reason:
-     every run() rebuilds the module graph (loadPart resets modules), so a loop
-     over them spent four cold loads inside one 5 s budget. */
-  it.each(['allow', 'deny', 'deny_stop', 'cancelled'])('stays quiet for a close the reader caused: %s', async (reason) => {
-    expect((await run(reason)).toasts, reason).toEqual([])
+  it('stays quiet for a close the reader caused', async () => {
+    /* Three of the four reasons are a person: the frame carries the choice
+       itself. Telling someone what they just did is noise. */
+    for (const reason of ['allow', 'deny', 'deny_stop', 'cancelled']) {
+      expect((await run(reason)).toasts, reason).toEqual([])
+    }
   })
 
-  /* The notice is added beside the old behaviour, not in place of it: a sheet
-     left open over the composer is worse than an unexplained one. */
-  it.each(['timeout', 'allow'])('still closes the sheet and releases the turn, whatever the reason: %s', async (reason) => {
-    const seen = await run(reason)
-    expect(seen.closed, reason).toEqual(['a1'])
-    expect(seen.turns, reason).toEqual([['tui:one', 'resume']])
+  it('still closes the sheet and releases the turn, whatever the reason', async () => {
+    /* The notice is added beside the old behaviour, not in place of it: a sheet
+       left open over the composer is worse than an unexplained one. */
+    for (const reason of ['timeout', 'allow']) {
+      const seen = await run(reason)
+      expect(seen.closed, reason).toEqual(['a1'])
+      expect(seen.turns, reason).toEqual([['tui:one', 'resume']])
+    }
   })
 })
 

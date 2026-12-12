@@ -8,7 +8,7 @@
  * front of the reader, so it falls back to the queue that used to hold it.
  */
 
-import { afterEach, beforeAll, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it } from 'vitest'
 
 import { fakeGateway, loadPart, looseQuery } from '../../../scripts/module-harness.mjs'
 import * as turn from '../../features/composer/turn'
@@ -16,10 +16,6 @@ import { readMessage } from '../../lib/attachments'
 
 import type { QueuedMessage } from '../../features/composer/types'
 import type { Sources } from '../sources'
-
-/* The harness loads the runtime graph cold; the first test of the file paid that
-   inside its own 5 s budget and timed out under parallel workers. */
-beforeAll(async () => { await import('./runtime'); await import('./stages'); await import('./pipeline') }, 60_000)
 
 type Runtime = typeof import('./runtime')
 

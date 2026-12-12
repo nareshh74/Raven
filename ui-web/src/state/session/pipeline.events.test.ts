@@ -8,16 +8,12 @@
  */
 
 import { act } from '@testing-library/react'
-import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import { fakeGateway, loadPart, looseQuery } from '../../../scripts/module-harness.mjs'
 
 import type { HistoryMessage } from '../../features/transcript/types'
 import type { Sources } from '../sources'
-
-/* The harness loads the runtime graph cold; the first test of the file paid that
-   inside its own 5 s budget and timed out under parallel workers. */
-beforeAll(async () => { await import('./runtime'); await import('./stages'); await import('./pipeline') }, 60_000)
 
 type Pipeline = typeof import('./pipeline')
 

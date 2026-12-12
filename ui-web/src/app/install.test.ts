@@ -9,21 +9,12 @@
  */
 
 import { act } from 'react'
-import { beforeAll, describe, expect, it, vi } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 
 import { fakeGateway, loadPart, looseQuery } from '../../scripts/module-harness.mjs'
 
 import type { TaskRow } from '../features/tasks/types'
 import type { Sources } from '../state/sources'
-
-/* The harness loads this graph cold; the first test of the file paid that inside
-   its own 5 s budget and timed out under parallel workers. */
-beforeAll(async () => {
-  await import('./install')
-  await import('../test/pageRoot')
-  await import('../features/trajectory/poll')
-  await import('../features/workspace/source')
-}, 60_000)
 
 type Install = typeof import('./install')
 type Session = typeof import('../lib/session')

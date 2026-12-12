@@ -19,13 +19,9 @@
  * tell a call that was made from one that was only prepared.
  */
 
-import { beforeAll, describe, expect, it } from 'vitest'
+import { describe, expect, it } from 'vitest'
 
 import { fakeGateway, loadPart, looseQuery } from '../../../scripts/module-harness.mjs'
-
-/* The harness loads this graph cold; the first test of the file paid that inside
-   its own 5 s budget and timed out under parallel workers. */
-beforeAll(async () => { await import('./runtime'); await import('./registry'); await import('../../app/install') }, 60_000)
 
 type Runtime = typeof import('./runtime')
 type Registry = typeof import('./registry')

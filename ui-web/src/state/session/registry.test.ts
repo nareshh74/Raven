@@ -8,7 +8,7 @@
  * them wins.
  */
 
-import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import { fakeGateway, loadPart } from '../../../scripts/module-harness.mjs'
 /* The real reducer, so a case can say "busy and stoppable" rather than naming
@@ -17,11 +17,6 @@ import { reduce } from '../../features/composer/turn'
 
 import type { TurnEvent, TurnSnapshot } from '../../features/composer/turn'
 import type { SessRow } from '../../features/rail/types'
-
-/* The harness loads the whole app graph; the first test of the file used to pay
-   that cold transform inside its own 5 s budget (4.5 s alone, over 5 s under
-   parallel workers). Warmed here, where the hook has its own timeout. */
-beforeAll(async () => { await import('./registry'); await import('../../app/install') }, 60_000)
 
 type Registry = typeof import('./registry')
 type Wiring = typeof import('../../app/install')
