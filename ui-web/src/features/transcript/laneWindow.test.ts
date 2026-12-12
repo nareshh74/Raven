@@ -264,3 +264,17 @@ describe('widen never evicts protected visible rows', () => {
     expect(me(next)).toBeLessThanOrEqual(MAX_MOUNTED_TURNS)
   })
 })
+
+describe('widen keeps a protected leading fragment', () => {
+  it('bottom widening never advances past a protected row before the first opener', () => {
+    const lead = seg(1, 'answer')
+    const turns: Seg[] = Array.from({ length: 80 }, (_, i) => [seg(100 + i * 10, 'ask'), ...[1, 2, 3].map((n) => seg(100 + i * 10 + n, 'ask', { midTurn: true }))]).flat()
+    const segs: Seg[] = [lead, ...turns]
+    const w = { from: 0, to: segs[1 + 15 * 4]!.id }
+    const next = widenWin(segs, w, 'bottom', [lead.id])
+    expect(next.from).toBe(0)
+    const hi = endIndex(segs, next.to)
+    expect(hi).toBeGreaterThan(1)
+    expect(segs.slice(0, hi).filter((x) => x.kind === 'ask').length).toBeLessThanOrEqual(MAX_MOUNTED_TURNS)
+  })
+})

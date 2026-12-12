@@ -171,7 +171,10 @@ export function widenWin(segs: readonly Seg[], win: Win, side: 'top' | 'bottom',
   let k = -1
   for (let i = curStart; i < curEnd; i += 1) {
     while (k + 1 < all.length && all[k + 1]! <= i) k += 1
-    if (protSet.has(segs[i]!.id) && k >= fromK && k < toK) {
+    // Rows before the first opener (k = -1) are a leading fragment: pinning
+    // protMin at -1 keeps `from` at 0 so a protected one is never evicted.
+    if (protSet.has(segs[i]!.id) && k < 0 && !win.from) protMin = -1
+    else if (protSet.has(segs[i]!.id) && k >= fromK && k < toK) {
       protMin = Math.min(protMin, k)
       protMax = Math.max(protMax, k)
     }
@@ -188,7 +191,7 @@ export function widenWin(segs: readonly Seg[], win: Win, side: 'top' | 'bottom',
     while (meIn(nextFromK, nextToK) > MAX_MOUNTED_TURNS && nextFromK < fromK) nextFromK += 1
   } else {
     nextToK = Math.min(all.length, toK + WIDEN_TURNS)
-    while (meIn(nextFromK, nextToK) > MAX_MOUNTED_TURNS && nextFromK < Math.min(protMin, nextToK - 1)) nextFromK += 1
+    while (meIn(nextFromK, nextToK) > MAX_MOUNTED_TURNS && nextFromK < Math.min(protMin < 0 ? 0 : protMin, nextToK - 1)) nextFromK += 1
     while (meIn(nextFromK, nextToK) > MAX_MOUNTED_TURNS && nextToK > toK) nextToK -= 1
   }
   return {
