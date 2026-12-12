@@ -5,12 +5,14 @@ import { formatDuration } from '../../lib/duration'
 import * as hunks from '../../lib/hunks'
 import { readingImported } from '../../lib/imported'
 import { md, mdBlocks as blocksOf } from '../../lib/prose'
+import { rowSignature } from '../../state/session/earlier'
 import { ds, sources } from '../../state/sources'
 import { show as toast } from '../../state/toast'
 import { pane } from '../../state/wsPane'
 import * as dagNodes from '../dag/nodes'
 import * as deliveries from '../workspace/deliveries'
-import { mountedTurns, opens, revealWin, startIndex, TAIL_TURNS, tailFrom, TRIM_SLACK, widenWin } from './laneWindow'
+import { clampWin, mountedTurns, opens, revealWin, startIndex, TAIL_TURNS, tailFrom, TRIM_SLACK, widenWin } from './laneWindow'
+import * as tail from './tail'
 
 import type { SubagentRow } from '../../rpc/generated'
 import type { DeliveryRow } from '../workspace/types'
@@ -433,7 +435,7 @@ export function widenWindowDown(lane: Lane, protectedIds: readonly number[] = []
 /** Return the discarded source-row count, retaining a complete tail turn.
  *  Only valid when the window already reaches the real session tail (`winTo === 0`). */
 export function compactToTail(lane: Lane, keepRows = 400): number {
-  if (lane.winTo !== 0) return 0
+  if (lane.winTo !== 0 || lane.running || lane.pendStep !== null) return 0
   const count = lane.segs.reduce((n, seg) => Math.max(n, (seg.srcEnd ?? -1) + 1), 0)
   if (count <= 1500) return 0
   const boundary = Math.max(0, count - keepRows)
@@ -506,8 +508,9 @@ export function trimPrefix(lane: Lane, dropRowCount: number, maxSegs?: number): 
     }
   }
   lane.segs = kept
-  lane.winFrom = 0
-  lane.winTo = 0
+  const clamped = clampWin(lane.segs, { from: 0, to: 0 }, 'tail')
+  lane.winFrom = clamped.from
+  lane.winTo = clamped.to
   bumpList(lane)
   return { trimmed: true, aligned }
 }
@@ -521,8 +524,9 @@ export function trimOlder(lane: Lane, keepTurns = TAIL_TURNS, maxSegs?: number):
   }
   if (idx <= 0) return false
   lane.segs = lane.segs.slice(idx)
-  lane.winFrom = 0
-  lane.winTo = 0
+  const clamped = clampWin(lane.segs, { from: 0, to: 0 }, 'tail')
+  lane.winFrom = clamped.from
+  lane.winTo = clamped.to
   bumpList(lane)
   return true
 }
@@ -549,6 +553,11 @@ export function windowToTail(lane: Lane): void {
 
 function push(lane: Lane, seg: Seg): void {
   lane.segs.push(seg)
+  if (lane.main && opens(seg) && lane.winTo === 0) {
+    const clamped = clampWin(lane.segs, { from: lane.winFrom, to: 0 }, tail.isStuck() ? 'tail' : 'head')
+    lane.winFrom = clamped.from
+    lane.winTo = clamped.to
+  }
   poke(lane)
   bumpList(lane)
 }
@@ -2184,15 +2193,23 @@ export function prependHistory(lane: Lane, messages: HistoryMessage[]): void {
   }
   markRetainedSegs(prevSegs)
   lane.segs = [...scratch.segs, ...prevSegs]
-  if (prevWinFrom) {
-    lane.winFrom = prevWinFrom
-    lane.winTo = prevWinTo
-  } else {
+  let nextFrom = prevWinFrom
+  if (!nextFrom) {
     const firstPrev = prevSegs[0]
-    const firstPrevOpen = firstPrev && opens(firstPrev) ? firstPrev : null
-    lane.winFrom = firstPrevOpen ? firstPrevOpen.id : 0
-    lane.winTo = prevWinTo
+    if (firstPrev && opens(firstPrev)) {
+      nextFrom = firstPrev.id
+    } else {
+      let lastScratchOpen = 0
+      for (let i = scratch.segs.length - 1; i >= 0; i -= 1) {
+        const s = scratch.segs[i]!
+        if (opens(s)) { lastScratchOpen = s.id; break }
+      }
+      nextFrom = lastScratchOpen === scratch.segs[0]?.id ? 0 : lastScratchOpen
+    }
   }
+  const clamped = clampWin(lane.segs, { from: nextFrom, to: prevWinTo }, 'head')
+  lane.winFrom = clamped.from
+  lane.winTo = clamped.to
   bumpList(lane)
 }
 
@@ -2450,6 +2467,7 @@ export function history(
       for (let k = segLenBefore; k < lane.segs.length; k += 1) {
         const seg = lane.segs[k]!
         if (seg.srcStart === undefined) spanExtend(seg, i)
+        if (opens(seg) && seg.srcBoundary === undefined) seg.srcBoundary = rowSignature(m)
       }
     }
     if (m.role === 'user' && (m.origin || m.delegated)) {
@@ -2699,9 +2717,11 @@ export function history(
     if (oldOpenings.length) {
       const openings = lane.segs.filter(opens)
       const added = Math.max(0, openings.length - oldOpenings.length)
-      setWindow(lane, oldFrom < 0 && added === 0 ? 0 : openings[Math.max(0, oldFrom) + added]?.id || 0,
-        oldTo < 0 ? 0 : openings[oldTo + added]?.id || 0)
-    } else setWindow(lane, 0, 0)
+      const nextFrom = oldFrom < 0 && added === 0 ? 0 : openings[Math.max(0, oldFrom) + added]?.id || 0
+      const nextTo = oldTo < 0 ? 0 : openings[oldTo + added]?.id || 0
+      const clamped = clampWin(lane.segs, { from: nextFrom, to: nextTo }, 'head')
+      setWindow(lane, clamped.from, clamped.to)
+    } else setWindow(lane, tailFrom(lane.segs, TAIL_TURNS), 0)
     bumpList(lane)
   } else {
     if (preserveWindow && lane.main && prevDeliveries) mergeSeededDeliveries(prevDeliveries, deliveries.SESSION, prevSegs, lane.segs)

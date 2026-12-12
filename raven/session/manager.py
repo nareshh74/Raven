@@ -105,6 +105,8 @@ _CACHE_LIMIT = 64
 # Past this many distinct transcripts the LRU churns and a file still being
 # polled can be read again; a miss costs the scan, never a stale result.
 _SCAN_CACHE_LIMIT = 2048
+_PEEK_CACHE_LIMIT = 4
+_PEEK_CACHE_MAX_BYTES = 16 * 1024 * 1024
 
 
 def _message_text(content: Any, cap: int = 120) -> str:
@@ -1048,7 +1050,9 @@ class SessionManager:
         # served from memory and never enter it (nor are they evicted from _cache).
         self._tails: OrderedDict[str, tuple[int, TailView]] = OrderedDict()
         self._tails_lock = threading.Lock()  # peek_tail runs on worker threads
-        self._peek_cache: OrderedDict[str, tuple[tuple[int, int, int, int, int], Session]] = OrderedDict()
+        self._peek_cache: OrderedDict[str, tuple[tuple[int, int, int, int, int], int, Session]] = OrderedDict()
+        self._peek_bytes = 0
+        self._peek_loading: dict[str, set[object]] = {}
         self._peek_lock = threading.Lock()
         self.warm_recent = 10
         self.resume_tail = 50
@@ -2042,11 +2046,17 @@ class SessionManager:
         # belongs in what it writes, and the record on disk has the say on it.
         return {**base, **(last.get("metadata") or {}), **changed}
 
+    def _peek_evict_key(self, key: str) -> None:
+        removed = self._peek_cache.pop(key, None)
+        if removed is not None:
+            self._peek_bytes -= removed[1]
+
     def _drop_tail(self, key: str) -> None:
         with self._tails_lock:
             self._tails.pop(key, None)
         with self._peek_lock:
-            self._peek_cache.pop(key, None)
+            self._peek_evict_key(key)
+            self._peek_loading.pop(key, None)
 
     def invalidate(self, key: str) -> None:
         """Remove a session from the in-memory cache, and from the held map behind it."""
@@ -2101,7 +2111,7 @@ class SessionManager:
         return (stat.st_dev, stat.st_ino, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size)
 
     def peek(self, key: str) -> "Session | None":
-        """Return a live session or a stat-validated, four-entry disk-read LRU.
+        """Return a live session or a stat-validated, byte-bounded disk-read LRU.
 
         Callers that need read-only access to a session should use this instead
         of get_or_create, which would cache a fresh empty session for unknown keys.
@@ -2110,28 +2120,49 @@ class SessionManager:
         if cached is not None:
             return cached
         path = self.session_path(key)
+        try:
+            stamp = self._peek_stamp(path.stat())
+        except FileNotFoundError:
+            with self._peek_lock:
+                self._peek_evict_key(key)
+            return None
+        token = object()
         with self._peek_lock:
-            try:
-                stamp = self._peek_stamp(path.stat())
-            except FileNotFoundError:
-                self._peek_cache.pop(key, None)
-                return None
             hit = self._peek_cache.get(key)
             if hit is not None and hit[0] == stamp:
                 self._peek_cache.move_to_end(key)
-                return hit[1]
-            self._peek_cache.pop(key, None)
+                return hit[2]
+            self._peek_evict_key(key)
+            self._peek_loading.setdefault(key, set()).add(token)
+        try:
             session = self._load(key)
-            if session is not None:
-                try:
-                    after = self._peek_stamp(path.stat())
-                except FileNotFoundError:
-                    return session
-                if after == stamp:
-                    self._peek_cache[key] = (stamp, session)
-                    while len(self._peek_cache) > 4:
-                        self._peek_cache.popitem(last=False)
+            if session is None:
+                return None
+            try:
+                after = self._peek_stamp(path.stat())
+            except FileNotFoundError:
+                return session
+            if after != stamp:
+                return session
+            size_bytes = stamp[4]
+            with self._peek_lock:
+                tokens = self._peek_loading.get(key)
+                still_valid = tokens is not None and token in tokens
+                if still_valid and size_bytes <= _PEEK_CACHE_MAX_BYTES and self._live(key) is None:
+                    self._peek_evict_key(key)
+                    self._peek_cache[key] = (stamp, size_bytes, session)
+                    self._peek_bytes += size_bytes
+                    while len(self._peek_cache) > _PEEK_CACHE_LIMIT or self._peek_bytes > _PEEK_CACHE_MAX_BYTES:
+                        _, (_, evicted_bytes, _) = self._peek_cache.popitem(last=False)
+                        self._peek_bytes -= evicted_bytes
             return session
+        finally:
+            with self._peek_lock:
+                tokens = self._peek_loading.get(key)
+                if tokens is not None:
+                    tokens.discard(token)
+                    if not tokens:
+                        self._peek_loading.pop(key, None)
 
     def peek_metadata(self, key: str) -> dict[str, Any] | None:
         """Return a session's metadata dict without parsing the whole transcript.

@@ -777,12 +777,16 @@ async def session_resume(
     if imported.is_imported_key(session_key):
         return await _imported_resume(session_key, config)
     before, limit = params.get("before"), params.get("limit")
-    if session_key and isinstance(before, int) and before >= 0:
+    if session_key and isinstance(before, int) and not isinstance(before, bool) and before >= 0:
         mgr = manager_for(agent_loop, config)
         raw = await asyncio.to_thread(mgr.peek, session_key)
         if raw is None:
             raise SessionNotFoundError(f"no session {session_key!r}")
-        size = limit if isinstance(limit, int) and limit > 0 else (load_raven_config().sessions.resume_tail or 200)
+        size = (
+            limit
+            if isinstance(limit, int) and not isinstance(limit, bool) and limit > 0
+            else (load_raven_config().sessions.resume_tail or 200)
+        )
         total = len(raw.messages)
         end = min(before, total)
         lo = max(0, end - size)

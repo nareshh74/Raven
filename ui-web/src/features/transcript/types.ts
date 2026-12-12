@@ -216,6 +216,7 @@ export interface AskData {
   seen?: boolean
   srcStart?: number
   srcEnd?: number
+  srcBoundary?: string
 }
 
 export interface AnswerData {
@@ -307,6 +308,7 @@ export interface DeliveredData {
   shown: boolean
   srcStart?: number
   srcEnd?: number
+  srcBoundary?: string
 }
 
 export interface ArtsData {

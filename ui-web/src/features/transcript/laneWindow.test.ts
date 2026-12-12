@@ -2,7 +2,7 @@
  * turns and always cut at a segment that opens one. */
 import { describe, expect, it } from 'vitest'
 
-import { endIndex, MAX_MOUNTED_TURNS, mountedTurns, opens, revealWin, startIndex, tailFrom, widenFrom, widenTo, widenWin } from './laneWindow'
+import { clampWin, endIndex, MAX_MOUNTED_TURNS, mountedTurns, opens, revealWin, startIndex, tailFrom, widenFrom, widenTo, widenWin } from './laneWindow'
 
 import type { Seg } from './types'
 
@@ -177,6 +177,23 @@ describe('mountedTurns', () => {
       const next = widenWin(many, win, 'top')
       expect(next).toEqual({ from: 281, to: 0 })
       expect(widenWin(many, next, 'bottom')).toEqual(next)
+    })
+    it('enforces MAX_MOUNTED_TURNS on revealWin merges and clampWin', () => {
+      // Window holds turns 151..200 (50 turns); revealing turn 136 merges with start (65 turns) -> clamped to 60 at head.
+      const upMerge = revealWin(many, { from: 301, to: 0 }, 271, 20)
+      expect(mountedTurns(many, upMerge)).toBe(MAX_MOUNTED_TURNS)
+      expect(upMerge.from).toBe(271)
+      expect(upMerge.to).toBe(391)
+
+      // Window holds turns 11..70 (60 turns); revealing turn 71 merges with end (80 turns) -> clamped to 60 at tail.
+      const downMerge = revealWin(many, { from: 21, to: 141 }, 141, 20)
+      expect(mountedTurns(many, downMerge)).toBe(MAX_MOUNTED_TURNS)
+      expect(downMerge.to).toBe(181)
+      expect(downMerge.from).toBe(61)
+
+      // clampWin trims head or tail strictly to MAX_MOUNTED_TURNS.
+      expect(mountedTurns(many, clampWin(many, { from: 0, to: 0 }, 'tail'))).toBe(MAX_MOUNTED_TURNS)
+      expect(clampWin(many, { from: 0, to: 0 }, 'head')).toEqual({ from: 0, to: 121 })
     })
   })
 })

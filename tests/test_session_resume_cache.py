@@ -229,3 +229,86 @@ def test_peek_invalidates_on_managed_write_delete_and_same_size_rewrite(tmp_path
     assert m.delete(key) is True
     assert key not in m._peek_cache
     assert m.peek(key) is None
+
+
+def test_peek_cache_respects_byte_budget_and_skips_oversized(tmp_path, monkeypatch):
+    import raven.session.manager as sm_mod
+
+    m = SessionManager(tmp_path)
+    _write(m.session_path("tui:a"), 4)
+    _write(m.session_path("tui:b"), 4)
+    _write(m.session_path("tui:c"), 4)
+    _write(m.session_path("tui:huge"), 40)
+
+    small_size = m.session_path("tui:a").stat().st_size
+    huge_size = m.session_path("tui:huge").stat().st_size
+    cap = small_size * 2 + 16
+    assert huge_size > cap
+    monkeypatch.setattr(sm_mod, "_PEEK_CACHE_MAX_BYTES", cap)
+
+    loads: list[str] = []
+    original = m._load
+
+    def load(key):
+        loads.append(key)
+        return original(key)
+
+    monkeypatch.setattr(m, "_load", load)
+    assert m.peek("tui:a") is not None
+    assert m.peek("tui:b") is not None
+    assert set(m._peek_cache) == {"tui:a", "tui:b"}
+    assert m._peek_bytes == small_size * 2
+
+    # Third small entry exceeds the byte budget -> evicts LRU ("tui:a") even though entry count <= 4.
+    assert m.peek("tui:c") is not None
+    assert list(m._peek_cache) == ["tui:b", "tui:c"]
+    assert m._peek_bytes <= cap
+
+    # Oversized single transcript returns cleanly, is NOT cached, and does not evict existing valid entries.
+    huge = m.peek("tui:huge")
+    assert huge is not None and len(huge.messages) == 40
+    assert "tui:huge" not in m._peek_cache
+    assert list(m._peek_cache) == ["tui:b", "tui:c"]
+    assert m.peek("tui:huge") is not None
+    assert loads.count("tui:huge") == 2
+
+
+def test_peek_releases_lock_during_disk_load_and_respects_concurrent_invalidation(tmp_path, monkeypatch):
+    import threading
+
+    m = SessionManager(tmp_path)
+    _write(m.session_path("tui:a"), 6)
+    _write(m.session_path("tui:b"), 6)
+
+    entered_a = threading.Event()
+    release_a = threading.Event()
+    original = m._load
+
+    def blocking_load(key):
+        if key == "tui:a":
+            entered_a.set()
+            assert release_a.wait(timeout=5)
+        return original(key)
+
+    monkeypatch.setattr(m, "_load", blocking_load)
+
+    result_a: list = []
+    t_a = threading.Thread(target=lambda: result_a.append(m.peek("tui:a")))
+    t_a.start()
+    assert entered_a.wait(timeout=5)
+
+    # Another key's peek must NOT block on tui:a's disk load.
+    b_done = threading.Event()
+    t_b = threading.Thread(target=lambda: (m.peek("tui:b"), b_done.set()))
+    t_b.start()
+    assert b_done.wait(timeout=5)
+    t_b.join(timeout=5)
+    assert "tui:b" in m._peek_cache
+
+    # Concurrent invalidation of tui:a must NOT block and must prevent stale load from entering _peek_cache.
+    m.invalidate("tui:a")
+    release_a.set()
+    t_a.join(timeout=5)
+    assert result_a and len(result_a[0].messages) == 6
+    assert "tui:a" not in m._peek_cache
+    assert not m._peek_loading

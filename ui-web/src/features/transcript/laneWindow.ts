@@ -72,6 +72,37 @@ export function widenTo(segs: readonly Seg[], to: number, turns: number): number
   return at.length > turns ? segs[at[turns]!]!.id : 0
 }
 
+/** Clamp a window to at most `maxTurns` mounted turns, preserving either its
+ *  head or its tail boundary. */
+export function clampWin(
+  segs: readonly Seg[],
+  win: Win,
+  keep: 'head' | 'tail' = 'tail',
+  maxTurns = MAX_MOUNTED_TURNS,
+): Win {
+  const all = openings(segs)
+  if (all.length <= maxTurns) return win
+  const curStart = startIndex(segs, win.from)
+  const curEnd = endIndex(segs, win.to)
+  const rawFrom = all.findIndex((i) => i >= curStart)
+  const fromK = rawFrom < 0 ? all.length : rawFrom
+  const rawTo = all.findIndex((i) => i >= curEnd)
+  const toK = rawTo < 0 ? all.length : rawTo
+  if (toK - fromK <= maxTurns) return win
+  if (keep === 'head') {
+    const nextToK = Math.min(all.length, fromK + maxTurns)
+    return {
+      from: win.from,
+      to: nextToK >= all.length ? 0 : segs[all[nextToK]!]!.id,
+    }
+  }
+  const nextFromK = Math.max(0, toK - maxTurns)
+  return {
+    from: nextFromK <= 0 ? 0 : segs[all[nextFromK]!]!.id,
+    to: win.to,
+  }
+}
+
 /** The window that mounts segment `id`: unchanged when it already does. Else
  *  `turns` turns from the one holding it -- a segment before the first opening
  *  counts as the first turn's -- joined to the window when the two meet, so a
@@ -80,13 +111,18 @@ export function revealWin(segs: readonly Seg[], win: Win, id: number, turns: num
   const idx = segs.findIndex((seg) => seg.id === id)
   const start = startIndex(segs, win.from)
   const end = endIndex(segs, win.to)
-  if (idx < 0 || (idx >= start && idx < end)) return win
+  if (idx < 0 || (idx >= start && idx < end)) return clampWin(segs, win, 'tail')
   const at = openings(segs)
+  const span = Math.min(turns, MAX_MOUNTED_TURNS)
   const k = Math.max(0, at.filter((i) => i <= idx).length - 1)
   const from = at.length && at[k]! <= idx ? segs[at[k]!]!.id : 0
-  const to = k + turns < at.length ? segs[at[k + turns]!]!.id : 0
-  if (idx < start) return endIndex(segs, to) >= start ? { from, to: win.to } : { from, to }
-  return startIndex(segs, from) <= end ? { from: win.from, to } : { from, to }
+  const to = k + span < at.length ? segs[at[k + span]!]!.id : 0
+  if (idx < start) {
+    const next = endIndex(segs, to) >= start ? { from, to: win.to } : { from, to }
+    return clampWin(segs, next, 'head')
+  }
+  const next = startIndex(segs, from) <= end ? { from: win.from, to } : { from, to }
+  return clampWin(segs, next, 'tail')
 }
 
 /** How many turns the window mounts. */

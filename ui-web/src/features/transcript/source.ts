@@ -90,9 +90,9 @@ export function prependHistory(messages: HistoryMessage[], afterState?: () => vo
   tail.setStuck(false)
   try {
     flushSync(() => {
-      afterState?.()
       drawPrependHistory(messages)
     })
+    afterState?.()
   } finally { tail.setStuck(stuck) }
 }
 

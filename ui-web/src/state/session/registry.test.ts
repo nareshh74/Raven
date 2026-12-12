@@ -361,8 +361,8 @@ describe('the live session switch', () => {
         const pending = earlier.requestEarlier()
         await vi.advanceTimersByTimeAsync(150)
         expect(h.inFlight()).toEqual(['a'])
-        expect(h.asked('session.resume').at(-1)).toEqual({ session_id: 'a', before, limit: 100 })
-        await flushSettle('a', { session_id: 'a', messages: all.slice(oldest, before), oldest_index: oldest, total_messages: 350, has_more: true })
+        expect(h.asked('session.resume').at(-1)).toEqual({ session_id: 'a', before: before + 1, limit: 101 })
+        await flushSettle('a', { session_id: 'a', messages: all.slice(oldest, before + 1), oldest_index: oldest, total_messages: 350, has_more: true })
         await pending
         expect(earlier.snapshot().count).toBe(count)
         expect(earlier.cached('a')!.rows).toHaveLength(earlier.TAIL)

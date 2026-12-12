@@ -6181,12 +6181,13 @@ describe('transcript island, the lane window', () => {
   it('loads a single page on top-edge demand, not while idle at bottom', async () => {
     vi.useFakeTimers()
     const calls: unknown[] = []
+    const tailRows = turns(25)
     await fakeGateway((_method: string, params: unknown) => {
       calls.push(params)
-      return Promise.resolve({ session_id: 's1', messages: turns(5), oldest_index: 90, has_more: false })
+      return Promise.resolve({ session_id: 's1', messages: [...turns(5), tailRows[0]!], oldest_index: 90, has_more: false })
     })
     setCurrent('s1')
-    act(() => { mount.history(turns(25)); noteEarlier('s1', 50, true, turns(25) as never, 100) })
+    act(() => { mount.history(tailRows); noteEarlier('s1', 50, true, tailRows as never, 100) })
     size(5000, 500, 4000)
     await act(async () => { await vi.advanceTimersByTimeAsync(5000) })
     expect(calls).toEqual([])
@@ -6194,7 +6195,7 @@ describe('transcript island, the lane window', () => {
     act(() => { scroller().dispatchEvent(new Event('scroll')) })
     reach()
     await act(async () => { await Promise.resolve() })
-    expect(calls).toEqual([{ session_id: 's1', before: 100, limit: 100 }])
+    expect(calls).toEqual([{ session_id: 's1', before: 101, limit: 101 }])
     expect(cachedEarlier('s1')!.rows).toHaveLength(TAIL)
     expect(document.body.textContent).not.toContain('Background loading paused')
   })
@@ -6279,13 +6280,13 @@ describe('transcript island, the lane window', () => {
     // Completing B finishes cleanly and prepends B's older rows into the rendered transcript.
     await act(async () => {
       finishBPrefetch({
-        messages: [{ role: 'user', text: 'beta older' }, { role: 'assistant', text: 'beta older reply' }],
+        messages: [{ role: 'user', text: 'beta older' }, { role: 'assistant', text: 'beta older reply' }, bInit[0]!],
         oldest_index: 0,
         has_more: false,
       })
       await Promise.resolve()
     })
-    expect(bPrefetchCalls).toEqual([{ session_id: 's-b', before: 2, limit: 100 }])
+    expect(bPrefetchCalls).toEqual([{ session_id: 's-b', before: 3, limit: 101 }])
     expect(earlierSnapshot()).toMatchObject({ id: 's-b', has: false, busy: false })
     while (edge()) reach()
     const bTextsAfter = asks().map((el) => (el.querySelector('.msg.me')?.textContent || '').trim())
@@ -6293,13 +6294,14 @@ describe('transcript island, the lane window', () => {
     expect(bTextsAfter.some((txt) => txt.includes('stale-alpha'))).toBe(false)
   })
   it('shows inline retry only for a real failure at the history edge', async () => {
+    const tailRows = turns(5)
     const call = vi.fn().mockRejectedValueOnce(new Error('offline')).mockResolvedValue({
-      messages: [{ role: 'user', text: 'older question' }, { role: 'assistant', text: 'older answer' }],
+      messages: [{ role: 'user', text: 'older question' }, { role: 'assistant', text: 'older answer' }, tailRows[0]!],
       oldest_index: 0, has_more: false,
     })
     await fakeGateway(call)
     setCurrent('s1')
-    act(() => { mount.history(turns(5)); noteEarlier('s1', 10, true, turns(5) as never, 2) })
+    act(() => { mount.history(tailRows); noteEarlier('s1', 10, true, tailRows as never, 2) })
     reach()
     await act(async () => { await Promise.resolve() })
     expect(document.querySelector('.transcript-earlier-notice')?.textContent).toContain('earlier_failed')
@@ -6339,7 +6341,7 @@ describe('transcript island, the lane window', () => {
       { role: 'assistant' as const, text: 'older answer 2' },
     ]
     const initialWire = initial.map(({ role, text }) => ({ role, text }))
-    await fakeGateway(() => Promise.resolve({ messages: older, oldest_index: 0, has_more: false }))
+    await fakeGateway(() => Promise.resolve({ messages: [...older, initialWire[0]!], oldest_index: 0, has_more: false }))
     act(() => { noteEarlier('s1', initialWire.length, true, initialWire, older.length) })
     const origPrepend = store.prependHistory
     const prependSpy = vi.spyOn(store, 'prependHistory').mockImplementation((...args) => {
@@ -6367,7 +6369,7 @@ describe('transcript island, the lane window', () => {
       { role: 'user' as const, text: 'older before live' },
       { role: 'assistant' as const, text: 'older reply before live' },
     ]
-    await fakeGateway(() => Promise.resolve({ messages: older, oldest_index: 0, has_more: false }))
+    await fakeGateway(() => Promise.resolve({ messages: [...older, initial[0]!], oldest_index: 0, has_more: false }))
     act(() => {
       mount.history(initial)
       noteEarlier('s1', initial.length, true, initial, older.length)
@@ -6876,10 +6878,10 @@ describe('transcript island, the lane window', () => {
       const rpc: Array<{ session_id?: string; before?: number; limit?: number }> = []
       await fakeGateway((method: string, params: { session_id?: string; before?: number; limit?: number }) => {
         if (method === 'session.resume') rpc.push(params)
-        return Promise.resolve({ messages: older, oldest_index: 0, has_more: false })
+        return Promise.resolve({ messages: [...older, tail[0]!], oldest_index: 0, has_more: false })
       })
       await act(async () => { await loadEarlier() })
-      expect(rpc).toEqual([{ session_id: 's1', before: 4, limit: 100 }])
+      expect(rpc).toEqual([{ session_id: 's1', before: 5, limit: 101 }])
       expect(deliveriesSnapshot().filter((d) => d.name === 'older-card.md')).toHaveLength(1)
       while (edge()) reach()
       const cards = $$('#stage .atile .nm')
@@ -6915,10 +6917,10 @@ describe('transcript island, the lane window', () => {
       const rpc: Array<{ session_id?: string; before?: number; limit?: number }> = []
       await fakeGateway((method: string, params: { session_id?: string; before?: number; limit?: number }) => {
         if (method === 'session.resume') rpc.push(params)
-        return Promise.resolve({ messages: older, oldest_index: 0, has_more: false })
+        return Promise.resolve({ messages: [...older, tail[0]!], oldest_index: 0, has_more: false })
       })
       await act(async () => { await loadEarlier() })
-      expect(rpc).toEqual([{ session_id: 's1', before: older.length, limit: 100 }])
+      expect(rpc).toEqual([{ session_id: 's1', before: older.length + 1, limit: 101 }])
       expect(deliveriesSnapshot().filter((d) => d.name === 'before-cron.md')).toHaveLength(1)
       while (edge()) reach()
       const segs = mount.shownLane()!.segs
@@ -7001,7 +7003,7 @@ describe('transcript island, the lane window', () => {
     }) as typeof sc.scrollTo
 
     const olderOpener: HistoryMessage[] = [{ role: 'user', text: 'split turn opener question' }]
-    await fakeGateway(() => Promise.resolve({ messages: olderOpener, oldest_index: 1, has_more: false }))
+    await fakeGateway(() => Promise.resolve({ messages: [...olderOpener, splitTail[0]!], oldest_index: 1, has_more: false }))
     const origGetRect = HTMLElement.prototype.getBoundingClientRect
     const rectSpy = vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
       if (this.dataset?.segId === segId || this.classList?.contains('ai')) {
@@ -7355,5 +7357,232 @@ describe('transcript island, the lane window', () => {
     size(6000, 500, 150)
     act(() => { sc.dispatchEvent(new Event('scroll')) })
     expect(firstAsk()).not.toBe(firstBefore)
+  })
+
+  it('does not fire a duplicate next-page RPC after committing a prepended page', async () => {
+    setCurrent('s1')
+    const all = turns(150).map(({ role, text }) => ({ role, text }))
+    const calls: Array<{ before?: number; limit?: number }> = []
+    await fakeGateway((_m: string, p: { before?: number; limit?: number }) => {
+      calls.push(p)
+      const end = Math.min(p.before ?? all.length, all.length)
+      const lo = Math.max(0, end - (p.limit ?? 100))
+      return Promise.resolve({
+        session_id: 's1',
+        messages: all.slice(lo, end),
+        oldest_index: lo,
+        total_messages: all.length,
+        has_more: lo > 0,
+      })
+    })
+    const initial = all.slice(-50)
+    act(() => {
+      mount.history(initial)
+      noteEarlier('s1', initial.length, true, initial, 250)
+    })
+    const sc = scroller()
+    size(5000, 500, 4000)
+    size(5000, 500, 100)
+    act(() => { sc.dispatchEvent(new Event('scroll')) })
+    reach('top')
+    await act(async () => { await Promise.resolve(); await Promise.resolve() })
+    expect(calls).toEqual([{ session_id: 's1', before: 251, limit: 101 }])
+    expect(earlierSnapshot()).toMatchObject({ oldest: 150, count: 150, busy: false })
+  })
+
+  it('enforces the 60-turn hard cap on append, revealWindow, and repeated prepends', () => {
+    tail.setStuck(false)
+    for (let i = 1; i <= 75; i += 1) {
+      act(() => {
+        mount.ask(`live q ${i}`)
+        mount.answer(`live a ${i}`)
+      })
+    }
+    const lane = mount.shownLane()!
+    expect(asks().length).toBeLessThanOrEqual(60)
+    expect(firstAsk()).toBe('live q 1')
+    expect(lane.winTo).toBeGreaterThan(0)
+
+    // revealWindow jumping upward into a near-adjacent turn never exceeds 60 mounted turns.
+    act(() => {
+      mount.history(turns(120))
+      store.widenWindow(lane)
+      store.widenWindow(lane)
+    })
+    const targetId = lane.segs.filter((s) => s.kind === 'ask')[50]!.id
+    act(() => { store.revealWindow(lane, targetId) })
+    expect(asks().length).toBeLessThanOrEqual(60)
+
+    // Repeated prepends (including a split-turn prepend without an opener at prevSegs[0]) keep <= 60 turns mounted.
+    const splitTail: HistoryMessage[] = [
+      { role: 'assistant', text: 'split answer' },
+      ...turns(60).map(({ role, text }) => ({ role, text })),
+    ]
+    act(() => {
+      mount.history(splitTail)
+      store.prependHistory(lane, turns(50).map(({ role, text }) => ({ role, text: `old ${text}` })))
+      store.prependHistory(lane, turns(50).map(({ role, text }) => ({ role, text: `older ${text}` })))
+    })
+    expect(asks().length).toBeLessThanOrEqual(60)
+  })
+
+  it('skips compactToTail and trimWindow when direction-reversal widening reaches winTo = 0 on the same scroll tick', () => {
+    setCurrent('s1')
+    tail.setStuck(false)
+    const initial = turns(800).map(({ role, text }) => ({ role, text }))
+    act(() => {
+      mount.history(initial)
+      noteEarlier('s1', initial.length, true, initial, 100)
+    })
+    const lane = mount.shownLane()!
+    // Position window 15 turns short of the tail so widening down once reaches winTo = 0.
+    const opensList = lane.segs.filter((s) => s.kind === 'ask')
+    expect(opensList.length).toBe(800)
+    act(() => {
+      store.revealWindow(lane, opensList[745]!.id)
+      store.widenWindowDown(lane)
+    })
+    expect(lane.winTo).toBeGreaterThan(0)
+    const sc = scroller()
+    // Scroll upward first so lastDirection === 'top', then mark bottom sentinel intersecting.
+    size(6000, 500, 5500)
+    act(() => { sc.dispatchEvent(new Event('scroll')) })
+    size(6000, 500, 5400)
+    act(() => { sc.dispatchEvent(new Event('scroll')) })
+    const bottomIo = FakeObserver.made
+      .filter((o) => !o.gone && o.targets.some((t) => (t as HTMLElement).dataset.edge === 'bottom')).at(-1)!
+    act(() => {
+      bottomIo.cb(bottomIo.targets.map((target) => ({ target, isIntersecting: true }) as unknown as IntersectionObserverEntry), bottomIo as never)
+    })
+    // Simulate scrollHeight growing once React commits the newly appended bottom turns.
+    const origWidenDown = store.widenWindowDown
+    const widenSpy = vi.spyOn(store, 'widenWindowDown').mockImplementation((...args) => {
+      origWidenDown(...args)
+      size(9000, 500, 5499)
+    })
+    const compactSpy = vi.spyOn(store, 'compactToTail')
+    const trimSpy = vi.spyOn(store, 'trimWindow')
+    // Scroll down to stale gap < 4 on the OLD 6000px height: direction reverses to 'bottom' and widens to winTo = 0.
+    size(6000, 500, 5499)
+    act(() => { sc.dispatchEvent(new Event('scroll')) })
+    widenSpy.mockRestore()
+    expect(lane.winTo).toBe(0)
+    expect(compactSpy).not.toHaveBeenCalled()
+    expect(trimSpy).not.toHaveBeenCalled()
+    expect(earlierSnapshot().oldest).toBe(100)
+    compactSpy.mockRestore()
+    trimSpy.mockRestore()
+  })
+
+  it('routes pinRow scroll adjustments through tail.correctScroll without flipping scroll direction', () => {
+    act(() => {
+      mount.history([
+        ...turns(80),
+        { role: 'user', text: 'fold turn' },
+        { role: 'assistant', text: 'work', tool_calls: [{ id: 'p1', name: 'read', arguments: '{}' }] },
+        { role: 'tool', text: 'out', tool_call_id: 'p1', name: 'read' },
+        { role: 'assistant', text: 'fold done' },
+      ])
+    })
+    const sc = scroller()
+    size(6000, 500, 5000)
+    act(() => { sc.dispatchEvent(new Event('scroll')) })
+    // User scrolls upward so lastDirection === 'top'.
+    size(6000, 500, 1000)
+    act(() => { sc.dispatchEvent(new Event('scroll')) })
+
+    const foldBtn = sc.querySelector<HTMLButtonElement>('#stage .tfh')!
+    expect(foldBtn).toBeTruthy()
+    let btnTop = 200
+    const origRect = HTMLElement.prototype.getBoundingClientRect
+    const rectSpy = vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+      if (this === foldBtn) return { top: btnTop, bottom: btnTop + 24 } as DOMRect
+      return origRect.call(this)
+    })
+    const origToggle = store.toggleFold
+    const toggleSpy = vi.spyOn(store, 'toggleFold').mockImplementation((...args) => {
+      origToggle(...args)
+      btnTop += 180
+    })
+    const correctSpy = vi.spyOn(tail, 'correctScroll')
+    let appliedTop: number | null = null
+    const origScrollTo = sc.scrollTo
+    sc.scrollTo = ((opts?: ScrollToOptions | number) => {
+      if (typeof opts === 'object' && opts && typeof opts.top === 'number') {
+        appliedTop = opts.top
+        sc.scrollTop = opts.top
+      }
+    }) as typeof sc.scrollTo
+
+    act(() => { foldBtn.click() })
+    toggleSpy.mockRestore()
+    rectSpy.mockRestore()
+    sc.scrollTo = origScrollTo
+
+    expect(correctSpy).toHaveBeenCalledWith(sc, 1180)
+    expect(appliedTop).toBe(1180)
+    // Dispatching the resulting scroll event at higher scrollTop must be consumed as programmatic, NOT flipped to 'bottom'.
+    act(() => { sc.dispatchEvent(new Event('scroll')) })
+    const firstBefore = firstAsk()
+    const topIo = FakeObserver.made
+      .filter((o) => !o.gone && o.targets.some((t) => (t as HTMLElement).dataset.edge === 'top')).at(-1)!
+    act(() => {
+      topIo.cb(topIo.targets.map((target) => ({ target, isIntersecting: true }) as unknown as IntersectionObserverEntry), topIo as never)
+    })
+    expect(firstAsk()).not.toBe(firstBefore)
+    correctSpy.mockRestore()
+  })
+
+  it('anchors prepend scroll and protects the owning turn when a Products wrapper fills the viewport', async () => {
+    resetDeliveries()
+    setCurrent('s1')
+    const tailMsgs: HistoryMessage[] = [
+      { role: 'user', text: 'deliver tall products' },
+      { role: 'assistant', text: '', tool_calls: [{ id: 'art-1', name: 'deliver_files', arguments: '{}' }] },
+      { role: 'tool', text: 'delivered', tool_call_id: 'art-1', name: 'deliver_files', metadata: manifest(['big-report.md']) },
+      { role: 'assistant', text: 'see report' },
+    ]
+    act(() => {
+      mount.history(tailMsgs)
+      noteEarlier('s1', tailMsgs.length, true, tailMsgs as never, 2)
+    })
+    const sc = scroller()
+    size(4000, 500, 400)
+    sc.getBoundingClientRect = () => ({ top: 0, bottom: 500 }) as DOMRect
+    const artsEl = sc.querySelector<HTMLElement>('#stage .arts[data-seg-id]')!
+    expect(artsEl).toBeTruthy()
+    const artsSegId = artsEl.dataset.segId!
+    let artsOffset = 460
+    const origRect = HTMLElement.prototype.getBoundingClientRect
+    const rectSpy = vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+      if (this === sc) return { top: 0, bottom: 500 } as DOMRect
+      if (this.dataset?.segId === artsSegId) {
+        return { top: artsOffset - sc.scrollTop, bottom: artsOffset - sc.scrollTop + 480 } as DOMRect
+      }
+      // Every other row is offscreen above the viewport so ONLY the Products block is visible.
+      if (this.closest?.('#stage')) return { top: -300, bottom: -100 } as DOMRect
+      return origRect.call(this)
+    })
+    sc.scrollTo = ((opts?: ScrollToOptions | number) => {
+      if (typeof opts === 'object' && opts && typeof opts.top === 'number') sc.scrollTop = opts.top
+    }) as typeof sc.scrollTo
+    const topBefore = artsEl.getBoundingClientRect().top
+
+    const older: HistoryMessage[] = [
+      { role: 'user', text: 'earlier ask' },
+      { role: 'assistant', text: 'earlier reply' },
+    ]
+    await fakeGateway(() => Promise.resolve({ messages: [...older, tailMsgs[0]!], oldest_index: 0, has_more: false }))
+    const origPrepend = store.prependHistory
+    const prependSpy = vi.spyOn(store, 'prependHistory').mockImplementation((...args) => {
+      origPrepend(...args)
+      artsOffset += 260
+    })
+    await act(async () => { await loadEarlier() })
+    prependSpy.mockRestore()
+    rectSpy.mockRestore()
+
+    expect(sc.scrollTop).toBe(400 + 260)
+    expect(artsOffset - sc.scrollTop).toBe(topBefore)
   })
 })

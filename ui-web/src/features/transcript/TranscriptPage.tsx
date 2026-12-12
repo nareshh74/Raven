@@ -20,7 +20,7 @@ import * as lang from '../../state/lang'
 import * as lightbox from '../../state/lightbox'
 import { open as openChip } from '../../state/proseChips'
 import * as reveal from '../../state/reveal'
-import { cancel as cancelEarlier, compactHistory, currentGeneration as earlierGeneration, reloadHistory, requestEarlier, retryEarlier, snapshot as earlierSnapshot, subscribe as earlierSubscribe } from '../../state/session/earlier'
+import { canCompact, cancel as cancelEarlier, compactHistory, currentGeneration as earlierGeneration, reloadHistory, requestEarlier, retryEarlier, snapshot as earlierSnapshot, subscribe as earlierSubscribe } from '../../state/session/earlier'
 import { ds, sources } from '../../state/sources'
 import * as dag from '../dag/graph'
 import { getVersion as deliveriesVersion, humanSize, subscribe as deliveriesSubscribe } from '../workspace/deliveries'
@@ -141,10 +141,8 @@ function pinRow(el: HTMLElement | null, mutate: () => void): void {
   if (!el || !sc) { flushSync(mutate); return }
   const was = el.getBoundingClientRect().top
   flushSync(mutate)
-  const keep = sc.style.scrollBehavior
-  sc.style.scrollBehavior = 'auto'
-  sc.scrollTop += el.getBoundingClientRect().top - was
-  sc.style.scrollBehavior = keep
+  const shift = el.getBoundingClientRect().top - was
+  if (shift) tail.correctScroll(sc, sc.scrollTop + shift)
 }
 
 const onKeyToggle = (fn: () => void) => (e: KeyboardEvent): void => {
@@ -1746,7 +1744,7 @@ const ArtsView = memo(function ArtsView({ lane, seg }: { lane: Lane; seg: ArtsDa
   const shownDeliveries = seg.deliveriesOpen ? deliveries : deliveries.slice(0, DELIVERY_CAP)
   const deliveryRest = deliveries.length - shownDeliveries.length
   return (
-    <div className="arts">
+    <div className="arts" data-seg-id={seg.id}>
       {/* No heading over the files: each is a card of its own under the reply,
           and the cards are the list (Figma: Raven, the flattened layout). */}
       {deliveries.length ? <section className="asec deliveries" aria-label={t('gui.arts.delivered')}>
@@ -2001,12 +1999,22 @@ function WindowEdge({ side, at, onEdge, mutating }: {
   return <div ref={ref} className="transcript-edge" data-edge={side} aria-hidden="true" />
 }
 
+function compactLaneTail(lane: Lane): void {
+  if (!canCompact()) return
+  const dropped = store.compactToTail(lane)
+  if (dropped <= 0) return
+  const first = lane.segs[0]
+  const boundary = first && (first.kind === 'ask' || first.kind === 'sdlv') ? first.srcBoundary : undefined
+  compactHistory(dropped, boundary)
+}
+
 export function StageView({ lane }: { lane: Lane }): ReactElement {
   useSyncExternalStore((cb) => store.subscribe(lane, cb), () => lane.listV)
   const req = useSyncExternalStore((cb) => store.subscribe(lane, cb), () => lane.scrollReq)
   const from = lane.winFrom
   const anchor = useRef<Anchor | null>(null)
   const isWindowMutatingRef = useRef(false)
+  const pendingTailCheckRef = useRef(false)
   const nearTopRef = useRef(false)
   const nearBottomRef = useRef(false)
   const [nearTop, setNearTop] = useState(false)
@@ -2022,7 +2030,7 @@ export function StageView({ lane }: { lane: Lane }): ReactElement {
     if (!lane.main) return
     tail.down()
     if (tail.isStuck() && lane.winTo === 0) {
-      if (earlierSnapshot().oldest !== undefined && !earlierSnapshot().busy) compactHistory(store.compactToTail(lane))
+      compactLaneTail(lane)
       store.trimWindow(lane)
     }
   }, [lane, req])
@@ -2042,6 +2050,18 @@ export function StageView({ lane }: { lane: Lane }): ReactElement {
     isWindowMutatingRef.current = false
   }, [lane, from, lane.winTo, lane.listV])
   useEffect(() => {
+    if (!pendingTailCheckRef.current) return
+    pendingTailCheckRef.current = false
+    const scroll = document.getElementById('scroll')
+    if (!lane.main || !scroll) return
+    const gap = scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight
+    setAwayFromBottom(gap >= 4)
+    if (lane.winTo === 0 && gap < 4) {
+      compactLaneTail(lane)
+      store.trimWindow(lane)
+    }
+  }, [lane, from, lane.winTo, lane.listV])
+  useEffect(() => {
     const scroll = document.getElementById('scroll')
     if (!lane.main || !scroll) return
     let top = scroll.scrollTop
@@ -2053,14 +2073,20 @@ export function StageView({ lane }: { lane: Lane }): ReactElement {
       const prevDir = lastDirection.current
       if (scroll.scrollTop !== top) lastDirection.current = scroll.scrollTop < top ? 'top' : 'bottom'
       top = scroll.scrollTop
-      const gap = scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight
-      setAwayFromBottom(gap >= 4)
+      const prevFrom = lane.winFrom
+      const prevTo = lane.winTo
       if (lastDirection.current && lastDirection.current !== prevDir) {
         if (lastDirection.current === 'top' && nearTopRef.current) onEdgeRef.current('top', true)
         if (lastDirection.current === 'bottom' && nearBottomRef.current) onEdgeRef.current('bottom', true)
       }
+      if (isWindowMutatingRef.current || lane.winFrom !== prevFrom || lane.winTo !== prevTo) {
+        pendingTailCheckRef.current = true
+        return
+      }
+      const gap = scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight
+      setAwayFromBottom(gap >= 4)
       if (lane.winTo === 0 && gap < 4) {
-        if (earlierSnapshot().oldest !== undefined && !earlierSnapshot().busy) compactHistory(store.compactToTail(lane))
+        compactLaneTail(lane)
         store.trimWindow(lane)
       }
     }
@@ -2117,11 +2143,12 @@ export function StageView({ lane }: { lane: Lane }): ReactElement {
   }
   onEdgeRef.current = onEdge
   const jumpToLatest = (): void => {
+    pendingTailCheckRef.current = false
     lastDirection.current = 'bottom'
     setAwayFromBottom(false)
     tail.setStuck(true)
     store.windowToTail(lane)
-    if (lane.main && earlierSnapshot().oldest !== undefined && !earlierSnapshot().busy) compactHistory(store.compactToTail(lane))
+    if (lane.main) compactLaneTail(lane)
     store.trimWindow(lane)
     tail.down()
   }
