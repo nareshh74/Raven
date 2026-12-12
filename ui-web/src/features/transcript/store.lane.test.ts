@@ -6,6 +6,7 @@ import { beforeEach, describe, expect, it } from 'vitest'
 
 import { setTranslator } from '../../i18n/t'
 import { resetSources, setSources } from '../../state/sources'
+import { rowSignature } from '../../state/session/earlier'
 import {
   SESSION as deliveryScope,
   list as deliveriesList,
@@ -784,6 +785,20 @@ describe('the turn answer is not what the fold rule reads', () => {
     const [fold] = folds(lane)
     expect(fold?.open).toBe(false)
     expect(fold?.steps[0]?.say).toBe('')
+  })
+})
+
+describe('srcBoundary stamping', () => {
+  it('stamps rowSignature of the source row on opening segments', () => {
+    const lane = store.newLane('main:boundary', true)
+    const msgs: HistoryMessage[] = [
+      { role: 'user', text: 'q1' },
+      { role: 'assistant', text: 'a1' },
+      { role: 'user', text: 'q2' },
+    ]
+    store.history(lane, msgs)
+    const asks = lane.segs.filter((s) => s.kind === 'ask') as Array<{ srcBoundary?: string }>
+    expect(asks.map((s) => s.srcBoundary)).toEqual([rowSignature(msgs[0]!), rowSignature(msgs[2]!)])
   })
 })
 

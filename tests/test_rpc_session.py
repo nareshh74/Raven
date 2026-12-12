@@ -263,6 +263,10 @@ async def test_session_resume_paged_fast_path_keeps_required_info(tmp_path: Path
     first = await session_resume({"session_id": key, "before": 2, "limit": 4})
     assert (first["oldest_index"], first["has_more"]) == (0, False)
 
+    # bool is an int subclass: must not take the cursor fast path (which never enumerates info).
+    with pytest.raises(AssertionError, match="initial banner"):
+        await session_resume({"session_id": key, "before": True, "limit": True})
+
     # 1-row overlap request detects a same-length rewrite (1 dropped before suffix, 1 appended at end).
     overlap_before = await session_resume({"session_id": key, "before": 7, "limit": 5})
     assert [m["text"] for m in overlap_before["messages"]] == ["m2", "m3", "m4", "m5", "m6"]
