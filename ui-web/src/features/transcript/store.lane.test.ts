@@ -3330,3 +3330,23 @@ describe('windowed history bookkeeping', () => {
     expect(lane.segs.slice(Math.max(0, from)).filter((s) => s.kind === 'ask').length).toBeLessThanOrEqual(60)
   })
 })
+
+describe('prepended call args on a mounted call', () => {
+  it('redraws the call and keeps a saved result diff', () => {
+    const lane = store.newLane('main', true)
+    const diff = ['--- a', '+++ a', '@@ -1 +1 @@', '-x', '+y', ''].join('\n')
+    store.history(lane, [{ role: 'user', text: 'q' },
+      { role: 'tool', name: 'edit_file', tool_call_id: 'c9', text: 'ok', diff } as unknown as HistoryMessage])
+    const step = lane.segs.find((s) => s.kind === 'step' || s.kind === 'fold')!
+    const st = (step.kind === 'fold' ? step.steps[0] : step) as StepData
+    const c = st.calls[0]!
+    const hunk = c.hunk
+    expect(hunk).not.toBeNull()
+    const v = c.v
+    store.prependHistory(lane, [{ role: 'assistant', text: '',
+      tool_calls: [{ id: 'c9', name: 'edit_file', arguments: '{"path":"a","old_text":"p","new_text":"q"}' }] } as HistoryMessage])
+    expect(c.v).toBeGreaterThan(v)
+    expect(c.hunk).toBe(hunk)
+    expect(c.args).toMatchObject({ path: 'a' })
+  })
+})

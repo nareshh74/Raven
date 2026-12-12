@@ -7303,12 +7303,49 @@ describe('transcript island, the lane window', () => {
     expect(document.activeElement).toBe(scroller())
   })
 
+  it('suppresses the legacy back-to-bottom arrow while Jump to latest shows', () => {
+    const big = turns(800)
+    setCurrent('s1')
+    act(() => {
+      tail.setStuck(false)
+      mount.history(big)
+      noteEarlier('s1', big.length, true, big.slice(-TAIL) as never, 100)
+    })
+    const askIds = mount.shownLane()!.segs.filter((s) => s.kind === 'ask').map((s) => s.id)
+    act(() => { mount.reveal(askIds[10]!) })
+    expect(document.querySelector('[data-testid="jump-to-latest"]')).not.toBeNull()
+    expect(document.body.hasAttribute('data-jump-latest')).toBe(true)
+    act(() => { document.querySelector<HTMLButtonElement>('[data-testid="jump-to-latest"]')!.click() })
+    expect(document.body.hasAttribute('data-jump-latest')).toBe(false)
+  })
+
+  it('replay plus Jump to latest with injected asks keeps .turn.me within the tail budget', () => {
+    const msgs: any[] = []
+    for (let i = 0; i < 120; i += 1) msgs.push({ role: 'user', text: `q${i}` }, { role: 'user', text: `i${i}`, mid_turn: true }, { role: 'assistant', text: `a${i}` })
+    setCurrent('s1')
+    act(() => { tail.setStuck(true); mount.history(msgs as never) })
+    expect(document.querySelectorAll('#stage .turn.me').length).toBeLessThanOrEqual(20)
+  })
+
   it('never mounts more than 60 .turn.me nodes when a mid-turn ask lands at the tail', () => {
     setCurrent('s1')
     act(() => { tail.setStuck(true); mount.history(turns(60)) })
     const lane = mount.shownLane()!
     act(() => { store.askText(lane, 'injected', '', { midTurn: true }) })
     expect(document.querySelectorAll('#stage .turn.me').length).toBeLessThanOrEqual(60)
+  })
+
+  it('retries edge widening with visible-only protection when the padded buffer blocks progress', () => {
+    act(() => { mount.history(turns(120)) })
+    const sc = scroller()
+    size(6000, 500, 100)
+    act(() => { sc.dispatchEvent(new Event('scroll')) })
+    const calls: number[][] = []
+    const widenSpy = vi.spyOn(store, 'widenWindow').mockImplementation((_lane, ids = []) => { calls.push([...ids]) })
+    reach('top')
+    widenSpy.mockRestore()
+    expect(calls.length).toBe(2)
+    expect(calls[1]!.length).toBeLessThanOrEqual(calls[0]!.length)
   })
 
   it('does not let programmatic anchor scrollTo poison upward scroll direction or stall an intersecting top sentinel', () => {

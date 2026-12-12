@@ -326,3 +326,16 @@ def test_tail_with_interrupted_call_matches_repaired_coordinates(tmp_path):
     assert len(v.messages) == 4  # u1, call, synthetic result, u2
     assert v.total == 6 and v.oldest_index == 2  # stored start; cursor over repaired list agrees
     assert v.messages[0]["content"] == "u1"
+
+
+def test_tail_counts_interrupted_call_before_the_tail(tmp_path):
+    p = tmp_path / "a.jsonl"
+    call = {"id": "c1", "type": "function", "function": {"name": "x", "arguments": "{}"}}
+    rows = [{"role": "user", "content": "u0"}, {"role": "assistant", "content": "", "tool_calls": [call]},
+            {"role": "user", "content": "u1"}, {"role": "assistant", "content": "a1"}, {"role": "user", "content": "u2"}]
+    meta = {"_type": "metadata", "key": "tui:a", "metadata": {}}
+    p.write_text("\n".join(json.dumps(r) for r in rows + [meta]) + "\n", encoding="utf-8")
+    v = read_session_tail(p, 2)
+    repaired = 6  # five stored rows + one synthetic result after the call
+    assert v.total == repaired and v.oldest_index == repaired - 2
+    assert [m["content"] for m in v.messages] == ["a1", "u2"]

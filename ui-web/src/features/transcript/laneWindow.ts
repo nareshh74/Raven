@@ -51,10 +51,21 @@ function openings(segs: readonly Seg[]): number[] {
 }
 
 /** The window holding the last `turns` turns, or the whole lane when it
- *  holds no more than that. */
+ *  holds no more than that. Counted in mounted `.turn.me` nodes, but always
+ *  keeps the last opener so an oversized final turn still mounts. */
 export function tailFrom(segs: readonly Seg[], turns: number): number {
   const at = openings(segs)
-  return at.length > turns ? segs[at[at.length - turns]!]!.id : 0
+  if (at.length <= turns && mountedMe(segs, 0, segs.length) <= turns) return 0
+  let k = at.length - 1
+  while (k > 0 && mountedMe(segs, at[k - 1]!, segs.length) <= turns) k -= 1
+  return k <= 0 ? 0 : segs[at[k]!]!.id
+}
+
+/** `.turn.me` nodes in `[start, end)`. */
+export function mountedMe(segs: readonly Seg[], start: number, end: number): number {
+  let n = 0
+  for (let i = start; i < end; i += 1) if (isMe(segs[i]!)) n += 1
+  return n
 }
 
 /** The start `turns` turns earlier than `from`. */
@@ -98,14 +109,14 @@ export function clampWin(
   const toK = rawTo < 0 ? all.length : rawTo
   if (keep === 'head') {
     let nextToK = toK
-    while (nextToK > fromK && pm[nextToK < all.length ? all[nextToK]! : segs.length]! - pm[curStart]! > maxTurns) nextToK -= 1
+    while (nextToK > fromK + 1 && pm[nextToK < all.length ? all[nextToK]! : segs.length]! - pm[curStart]! > maxTurns) nextToK -= 1
     return {
       from: win.from,
       to: nextToK >= all.length ? 0 : segs[all[nextToK]!]!.id,
     }
   }
   let nextFromK = fromK
-  while (nextFromK < toK && pm[curEnd]! - pm[all[nextFromK]!]! > maxTurns) nextFromK += 1
+  while (nextFromK < toK - 1 && pm[curEnd]! - pm[all[nextFromK]!]! > maxTurns) nextFromK += 1
   return {
     from: nextFromK <= 0 ? 0 : segs[all[nextFromK]!]!.id,
     to: win.to,
@@ -150,8 +161,8 @@ export function widenWin(segs: readonly Seg[], win: Win, side: 'top' | 'bottom',
   const all = openings(segs)
   if (all.length <= MAX_MOUNTED_TURNS) {
     return side === 'top'
-      ? { from: widenFrom(segs, win.from, WIDEN_TURNS), to: win.to }
-      : { from: win.from, to: widenTo(segs, win.to, WIDEN_TURNS) }
+      ? clampWin(segs, { from: widenFrom(segs, win.from, WIDEN_TURNS), to: win.to }, 'head')
+      : clampWin(segs, { from: win.from, to: widenTo(segs, win.to, WIDEN_TURNS) }, 'tail')
   }
   const curStart = startIndex(segs, win.from)
   const curEnd = endIndex(segs, win.to)
@@ -203,8 +214,8 @@ export function widenWin(segs: readonly Seg[], win: Win, side: 'top' | 'bottom',
     nextFromK = Math.max(fromK, nextToK - MAX_MOUNTED_TURNS)
   }
 
-  return {
+  return clampWin(segs, {
     from: nextFromK <= 0 ? 0 : segs[all[nextFromK]!]!.id,
     to: nextToK >= all.length ? 0 : segs[all[nextToK]!]!.id,
-  }
+  }, side === 'top' ? 'head' : 'tail')
 }

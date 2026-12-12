@@ -11,7 +11,7 @@ import { show as toast } from '../../state/toast'
 import { pane } from '../../state/wsPane'
 import * as dagNodes from '../dag/nodes'
 import * as deliveries from '../workspace/deliveries'
-import { clampWin, isMe, mountedTurns, opens, revealWin, startIndex, TAIL_TURNS, tailFrom, TRIM_SLACK, widenWin } from './laneWindow'
+import { clampWin, isMe, mountedMe, opens, revealWin, startIndex, TAIL_TURNS, tailFrom, TRIM_SLACK, widenWin } from './laneWindow'
 import * as tail from './tail'
 
 import type { SubagentRow } from '../../rpc/generated'
@@ -460,7 +460,7 @@ export function compactToTail(lane: Lane, keepRows = 400): number {
    A window short of the tail has no tail to be at. */
 export function trimWindow(lane: Lane): void {
   if (lane.winTo) return
-  if (mountedTurns(lane.segs, { from: lane.winFrom, to: 0 }) > TAIL_TURNS + TRIM_SLACK) {
+  if (mountedMe(lane.segs, startIndex(lane.segs, lane.winFrom), lane.segs.length) > TAIL_TURNS + TRIM_SLACK) {
     setWindow(lane, tailFrom(lane.segs, TAIL_TURNS), 0)
   }
 }
@@ -2189,7 +2189,10 @@ function adoptPrependedCalls(segs: Seg[], messages: HistoryMessage[]): void {
       const id = actId(hit.name || c.name, raw)
       c.args = id.args
       c.label = actLabel(id.name, id.args, c.display)
-      if (c.kind === 'plain') c.hunk = hunkFor(id.name, id.args)
+      // A saved result diff outranks one derived from the arguments.
+      if (c.kind === 'plain' && c.hunk == null) c.hunk = hunkFor(id.name, id.args)
+      c.v += 1
+      st.v += 1
       low = low === null ? hit.row : Math.min(low, hit.row)
     }
     if (low !== null) spanExtend(st, low)

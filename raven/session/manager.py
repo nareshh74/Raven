@@ -886,6 +886,29 @@ class TailView:
         return self.oldest_index > 0
 
 
+def _dangling_call_count(lines: list[bytes]) -> int:
+    """How many tool calls in the file never got a result (each gets a synthetic row on load)."""
+    called: set[str] = set()
+    answered: set[str] = set()
+    for line in lines:
+        if b"tool_call" not in line:
+            continue
+        try:
+            row = json.loads(line.decode("utf-8-sig"))
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            continue
+        if not isinstance(row, dict) or row.get("_type"):
+            continue
+        if row.get("role") == "tool":
+            answered.add(str(row.get("tool_call_id") or ""))
+        elif row.get("role") == "assistant":
+            for c in row.get("tool_calls") or []:
+                cid = str(c.get("id") or "") if isinstance(c, dict) else ""
+                if cid:
+                    called.add(cid)
+    return len(called - answered)
+
+
 def read_session_tail(path: Path, limit: int) -> TailView | None:
     """The last ``limit`` message rows of the transcript at ``path`` and its newest metadata.
 
@@ -943,11 +966,10 @@ def read_session_tail(path: Path, limit: int) -> TailView | None:
                 rows[i].update({k: v for k, v in keys.items() if k in _TURN_META_KEYS})
     for row in rows:
         row.pop("_row_id", None)
-    stored = len(rows)
     rows = repair_dangling_tool_calls(rows, mark_synthetic=True)
-    # Same coordinates as the fully repaired list a cursor page indexes: synthetic
-    # results inserted in the tail grow the total, not shift the tail's start.
-    total += len(rows) - stored
+    # Same coordinates as the fully repaired list a cursor page indexes: a
+    # synthetic result anywhere in the file, before the tail or inside it, is a row.
+    total += _dangling_call_count(lines)
     return TailView(rows, metadata or {}, total, (st.st_mtime_ns, size), stored_key)
 
 

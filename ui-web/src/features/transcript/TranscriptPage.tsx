@@ -2173,6 +2173,13 @@ export function StageView({ lane }: { lane: Lane }): ReactElement {
   }, [lane, lane.listV, earlier.busy, earlier.failed, earlier.mismatch, earlier.has])
   const ownsEarlier = lane.main && earlier.id === currentSession()
   const showJumpLatest = lane.main && (lane.winTo > 0 || awayFromBottom)
+  // One bottom-jump affordance at a time: the legacy back-to-bottom arrow sits
+  // at the same offset as the pill, so it yields while the pill shows.
+  useEffect(() => {
+    if (!showJumpLatest) return
+    document.body.setAttribute('data-jump-latest', '')
+    return () => document.body.removeAttribute('data-jump-latest')
+  }, [showJumpLatest])
   return (
     <>
       {ownsEarlier && earlier.busy && nearTop ? (

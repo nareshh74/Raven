@@ -45,11 +45,12 @@ describe('startIndex and endIndex', () => {
 describe('tailFrom', () => {
   it('starts the window at the opening of the last N turns', () => {
     expect(tailFrom(SEGS, 2)).toBe(8)
-    expect(tailFrom(SEGS, 3)).toBe(5)
+    expect(tailFrom(SEGS, 3)).toBe(8) // the mid-turn ask is a mounted .turn.me too
+    expect(tailFrom(SEGS, 4)).toBe(5)
   })
 
   it('mounts the whole lane when it holds no more turns than the window', () => {
-    expect(tailFrom(SEGS, 4)).toBe(0)
+    expect(tailFrom(SEGS, 5)).toBe(0)
     expect(tailFrom(SEGS, 20)).toBe(0)
     expect(tailFrom([], 20)).toBe(0)
   })
@@ -214,5 +215,27 @@ describe('mid-turn asks and edge widening', () => {
     expect(blocked).toEqual({ from, to })
     const visible = widenWin(segs, { from, to }, 'top', everything.slice(0, 2))
     expect(visible.from).not.toBe(from)
+  })
+})
+
+describe('.turn.me budget across paths', () => {
+  const inj = (turns: number): Seg[] => Array.from({ length: turns }, (_, i) => [seg(i * 10 + 1, 'ask'), seg(i * 10 + 2, 'ask', { midTurn: true }), seg(i * 10 + 3, 'answer')]).flat()
+  const me = (segs: Seg[], w: { from: number; to: number }): number =>
+    segs.slice(startIndex(segs, w.from), endIndex(segs, w.to)).filter((x) => x.kind === 'ask').length
+  it('widening with injected asks stays within 60', () => {
+    const segs = inj(120)
+    const w = widenWin(segs, { from: segs[60 * 3]!.id, to: 0 }, 'top')
+    expect(me(segs, w)).toBeLessThanOrEqual(MAX_MOUNTED_TURNS)
+  })
+  it('the tail selection keeps injected asks within 20', () => {
+    const segs = inj(120)
+    expect(me(segs, { from: tailFrom(segs, 20), to: 0 })).toBeLessThanOrEqual(20)
+  })
+  it('a single turn holding more than 60 asks clamps without throwing', () => {
+    const segs: Seg[] = [seg(1, 'ask'), ...Array.from({ length: 80 }, (_, i) => seg(i + 2, 'ask', { midTurn: true })), seg(100, 'answer')]
+    expect(() => clampWin(segs, { from: 0, to: 0 }, 'tail')).not.toThrow()
+    expect(() => clampWin(segs, { from: 0, to: 0 }, 'head')).not.toThrow()
+    expect(() => widenWin(segs, { from: 0, to: 0 }, 'top')).not.toThrow()
+    expect(tailFrom(segs, 20)).toBe(0)
   })
 })
