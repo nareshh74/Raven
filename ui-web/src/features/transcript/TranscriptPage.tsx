@@ -2117,17 +2117,25 @@ export function StageView({ lane }: { lane: Lane }): ReactElement {
     if (!lastDirection.current && side === 'top' && scroll.scrollHeight > scroll.clientHeight + EDGE_MARGIN) return
     const rect = scroll.getBoundingClientRect()
     const protectedIds: number[] = []
+    const visibleIds: number[] = []
     anchor.current = null
     for (const row of scroll.querySelectorAll<HTMLElement>('#stage [data-seg-id], #stage [data-ask], #stage [data-delivered], #stage [data-answer]')) {
       const box = row.getBoundingClientRect()
       const id = Number(row.dataset.segId || row.dataset.ask || row.dataset.delivered || row.dataset.answer)
       if (box.bottom > rect.top - scroll.clientHeight && box.top < rect.bottom + scroll.clientHeight) protectedIds.push(id)
+      if (box.bottom > rect.top && box.top < rect.bottom) visibleIds.push(id)
       if (!anchor.current && box.bottom > rect.top && box.top < rect.bottom) anchor.current = { row, top: box.top }
     }
     const oldFrom = lane.winFrom; const oldTo = lane.winTo
     isWindowMutatingRef.current = true
-    if (side === 'top') store.widenWindow(lane, protectedIds)
-    else store.widenWindowDown(lane, protectedIds)
+    const widen = (ids: number[]): void => {
+      if (side === 'top') store.widenWindow(lane, ids)
+      else store.widenWindowDown(lane, ids)
+    }
+    widen(protectedIds)
+    // The padded offscreen buffer may pin a whole full window; the reader at an
+    // edge must still progress, so retry keeping only what is actually on screen.
+    if (oldFrom === lane.winFrom && oldTo === lane.winTo) widen(visibleIds)
     if (oldFrom === lane.winFrom && oldTo === lane.winTo) {
       isWindowMutatingRef.current = false
       anchor.current = null
@@ -2143,6 +2151,12 @@ export function StageView({ lane }: { lane: Lane }): ReactElement {
   }
   onEdgeRef.current = onEdge
   const jumpToLatest = (): void => {
+    // The button unmounts once the tail is shown; keep keyboard focus in the transcript.
+    const scroller = document.getElementById('scroll')
+    if (scroller && document.activeElement?.getAttribute('data-testid') === 'jump-to-latest') {
+      if (!scroller.hasAttribute('tabindex')) scroller.tabIndex = -1
+      scroller.focus({ preventScroll: true })
+    }
     pendingTailCheckRef.current = false
     lastDirection.current = 'bottom'
     setAwayFromBottom(false)

@@ -197,3 +197,22 @@ describe('mountedTurns', () => {
     })
   })
 })
+
+describe('mid-turn asks and edge widening', () => {
+  const many: Seg[] = Array.from({ length: 61 }, (_, i) => [seg(i * 10 + 1, 'ask'), seg(i * 10 + 2, 'ask', { midTurn: true })]).flat()
+  it('counts mid-turn asks in the mounted .turn.me budget', () => {
+    const win = clampWin(many, { from: 0, to: 0 }, 'tail')
+    const me = many.slice(startIndex(many, win.from)).filter((x) => x.kind === 'ask').length
+    expect(me).toBeLessThanOrEqual(MAX_MOUNTED_TURNS)
+  })
+  it('widens past a padded buffer that pins the whole window once only visible rows are protected', () => {
+    const segs: Seg[] = Array.from({ length: 200 }, (_, i) => [seg(i * 10 + 1, 'ask'), seg(i * 10 + 2, 'answer')]).flat()
+    const from = segs[100 * 2]!.id
+    const to = segs[160 * 2]!.id
+    const everything = segs.slice(100 * 2, 160 * 2).map((x) => x.id)
+    const blocked = widenWin(segs, { from, to }, 'top', everything)
+    expect(blocked).toEqual({ from, to })
+    const visible = widenWin(segs, { from, to }, 'top', everything.slice(0, 2))
+    expect(visible.from).not.toBe(from)
+  })
+})

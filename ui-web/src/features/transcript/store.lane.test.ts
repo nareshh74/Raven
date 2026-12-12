@@ -3293,3 +3293,40 @@ describe('explicit delivery fields during preserving replay', () => {
     expect(store.deliveriesOf(otherLane, 1)).toEqual(otherRows)
   })
 })
+
+describe('windowed history bookkeeping', () => {
+  const call = { id: 'c1', name: 'read_file', arguments: '{"path":"a.txt"}' }
+  it('compactToTail refuses a cut that would strand a tool step spanning back past it', () => {
+    const lane = store.newLane('main', true)
+    const msgs: HistoryMessage[] = []
+    for (let i = 0; i < 800; i += 1) msgs.push({ role: 'user', text: `q${i}` }, { role: 'assistant', text: `a${i}` })
+    msgs.push({ role: 'user', text: 'last' })
+    msgs.push({ role: 'assistant', text: '', tool_calls: [call] } as HistoryMessage)
+    msgs.push({ role: 'user', text: 'r', delegated: { kind: 'spawn', label: 'x', node_id: 'n', status: 'ok' } } as unknown as HistoryMessage)
+    msgs.push({ role: 'tool', name: 'read_file', tool_call_id: 'c1', text: 'ok' } as HistoryMessage)
+    store.history(lane, msgs)
+    const cut = store.compactToTail(lane, 2)
+    for (const s of lane.segs) if (s.srcStart !== undefined) expect(s.srcStart).toBeGreaterThanOrEqual(0)
+    expect(cut).toBe(0)
+  })
+  it('a call-only prepended page shifts retained spans and gives mounted results their arguments', () => {
+    const lane = store.newLane('main', true)
+    store.history(lane, [{ role: 'user', text: 'q' }, { role: 'tool', name: 'read_file', tool_call_id: 'c1', text: 'ok' } as HistoryMessage])
+    const step = lane.segs.find((s) => s.kind === 'step' || s.kind === 'fold')!
+    const before = step.srcEnd!
+    store.prependHistory(lane, [{ role: 'assistant', text: '', tool_calls: [call] } as HistoryMessage])
+    expect(step.srcEnd).toBe(before + 1)
+    const st = (step.kind === 'fold' ? step.steps[0] : step) as StepData
+    expect(st.calls[0]!.args).toEqual({ path: 'a.txt' })
+    expect(step.srcStart).toBe(0)
+  })
+  it('bulk history replay lands inside the 60-turn clamp', () => {
+    const lane = store.newLane('main', true)
+    const msgs: HistoryMessage[] = []
+    for (let i = 0; i < 300; i += 1) msgs.push({ role: 'user', text: `q${i}` }, { role: 'assistant', text: `a${i}` })
+    store.history(lane, msgs)
+    expect(lane.segs.filter((s) => s.kind === 'ask')).toHaveLength(300)
+    const from = lane.segs.findIndex((s) => s.id === lane.winFrom)
+    expect(lane.segs.slice(Math.max(0, from)).filter((s) => s.kind === 'ask').length).toBeLessThanOrEqual(60)
+  })
+})

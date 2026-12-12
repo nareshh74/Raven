@@ -312,3 +312,17 @@ def test_peek_releases_lock_during_disk_load_and_respects_concurrent_invalidatio
     assert result_a and len(result_a[0].messages) == 6
     assert "tui:a" not in m._peek_cache
     assert not m._peek_loading
+
+
+def test_tail_with_interrupted_call_matches_repaired_coordinates(tmp_path):
+    p = tmp_path / "a.jsonl"
+    rows = [{"role": "user", "content": "u0"}, {"role": "assistant", "content": "a0"},
+            {"role": "user", "content": "u1"},
+            {"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "x", "arguments": "{}"}}]},
+            {"role": "user", "content": "u2"}]
+    meta = {"_type": "metadata", "key": "tui:a", "metadata": {}}
+    p.write_text("\n".join(json.dumps(r) for r in rows + [meta]) + "\n", encoding="utf-8")
+    v = read_session_tail(p, 3)
+    assert len(v.messages) == 4  # u1, call, synthetic result, u2
+    assert v.total == 6 and v.oldest_index == 2  # stored start; cursor over repaired list agrees
+    assert v.messages[0]["content"] == "u1"

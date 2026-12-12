@@ -11,7 +11,7 @@ import { show as toast } from '../../state/toast'
 import { pane } from '../../state/wsPane'
 import * as dagNodes from '../dag/nodes'
 import * as deliveries from '../workspace/deliveries'
-import { clampWin, mountedTurns, opens, revealWin, startIndex, TAIL_TURNS, tailFrom, TRIM_SLACK, widenWin } from './laneWindow'
+import { clampWin, isMe, mountedTurns, opens, revealWin, startIndex, TAIL_TURNS, tailFrom, TRIM_SLACK, widenWin } from './laneWindow'
 import * as tail from './tail'
 
 import type { SubagentRow } from '../../rpc/generated'
@@ -439,7 +439,10 @@ export function compactToTail(lane: Lane, keepRows = 400): number {
   const count = lane.segs.reduce((n, seg) => Math.max(n, (seg.srcEnd ?? -1) + 1), 0)
   if (count <= 1500) return 0
   const boundary = Math.max(0, count - keepRows)
-  const idx = lane.segs.findIndex((seg) => opens(seg) && seg.srcStart !== undefined && seg.srcStart >= boundary)
+  // A cut is safe only where no retained segment reaches back before it (a tool
+  // step whose call precedes a notice keeps its srcStart below the opener's).
+  const idx = lane.segs.findIndex((seg, i) => opens(seg) && seg.srcStart !== undefined && seg.srcStart >= boundary
+    && lane.segs.slice(i).every((r) => r.srcStart === undefined || r.srcStart >= seg.srcStart!))
   if (idx <= 0) return 0
   const dropped = lane.segs[idx]!.srcStart!
   lane.segs = lane.segs.slice(idx)
@@ -551,9 +554,13 @@ export function windowToTail(lane: Lane): void {
 
 /* ── segment ops ───────────────────────────────────────────────────────── */
 
+let replaying = 0
+
 function push(lane: Lane, seg: Seg): void {
   lane.segs.push(seg)
-  if (lane.main && opens(seg) && lane.winTo === 0) {
+  // A bulk replay clamps once, where it picks its final window; every live
+  // append clamps, mid-turn questions included -- each is a mounted `.turn.me`.
+  if (!replaying && lane.main && isMe(seg) && lane.winTo === 0) {
     const clamped = clampWin(lane.segs, { from: lane.winFrom, to: 0 }, tail.isStuck() ? 'tail' : 'head')
     lane.winFrom = clamped.from
     lane.winTo = clamped.to
@@ -2161,6 +2168,44 @@ function mergeSeededDeliveries(
   return skipped
 }
 
+/* A page cut between an assistant's tool-call row and its result leaves the
+   mounted result step with no arguments. The call rows arriving above it give
+   them back, and pull the step's span up to the row that made the call. */
+function adoptPrependedCalls(segs: Seg[], messages: HistoryMessage[]): void {
+  const rows = new Map<string, { row: number; name: string; args: string }>()
+  messages.forEach((m, row) => {
+    if (m && m.role === 'assistant' && Array.isArray(m.tool_calls)) {
+      m.tool_calls.forEach((c) => rows.set(String(c.id || ''), { row, name: c.name || '', args: c.arguments || '{}' }))
+    }
+  })
+  if (!rows.size) return
+  const fix = (st: StepData): number | null => {
+    let low: number | null = null
+    for (const c of st.calls) {
+      const hit = c.callId ? rows.get(c.callId) : undefined
+      if (!hit) continue
+      let raw: unknown = {}
+      try { raw = JSON.parse(hit.args) || {} } catch { raw = {} }
+      const id = actId(hit.name || c.name, raw)
+      c.args = id.args
+      c.label = actLabel(id.name, id.args, c.display)
+      if (c.kind === 'plain') c.hunk = hunkFor(id.name, id.args)
+      low = low === null ? hit.row : Math.min(low, hit.row)
+    }
+    if (low !== null) spanExtend(st, low)
+    return low
+  }
+  for (const s of segs) {
+    if (s.kind === 'step') fix(s)
+    else if (s.kind === 'fold') {
+      for (const st of s.steps) {
+        const low = fix(st)
+        if (low !== null) spanExtend(s, low)
+      }
+    }
+  }
+}
+
 export function prependHistory(lane: Lane, messages: HistoryMessage[]): void {
   if (!messages.length) return
   const prevSegs = lane.segs
@@ -2184,13 +2229,15 @@ export function prependHistory(lane: Lane, messages: HistoryMessage[]): void {
     agentKey: lane.agentKey, agentDrawn: 0, agentHold: null, agentTurn: startTurn, agentShut: lane.agentShut, agentStart: 0, liveFold: 0, running: false, empty: '',
   }
   history(scratch, messages, [], false, true, startTurn, false)
-  if (!scratch.segs.length) return
-  markRetainedSegs(scratch.segs)
-  mergeSeededDeliveries(prevDeliveries, scope, prevSegs, [...scratch.segs, ...prevSegs])
+  // Retained rows move down by the page size whether or not the page drew anything.
   for (const s of prevSegs) {
     if (s.srcStart !== undefined) s.srcStart += messages.length
     if (s.srcEnd !== undefined) s.srcEnd += messages.length
   }
+  adoptPrependedCalls(prevSegs, messages)
+  if (!scratch.segs.length) { if (prevSegs.length) bumpList(lane); return }
+  markRetainedSegs(scratch.segs)
+  mergeSeededDeliveries(prevDeliveries, scope, prevSegs, [...scratch.segs, ...prevSegs])
   markRetainedSegs(prevSegs)
   lane.segs = [...scratch.segs, ...prevSegs]
   let nextFrom = prevWinFrom
@@ -2276,6 +2323,23 @@ function deliverySignatureMap(
 }
 
 export function history(
+  lane: Lane,
+  messages: HistoryMessage[],
+  after: HistoryMessage[] = [],
+  preserveWindow = false,
+  recordDeliveries = true,
+  initialTurn?: number,
+  resetScope = true,
+): boolean {
+  replaying += 1
+  try {
+    return replayHistory(lane, messages, after, preserveWindow, recordDeliveries, initialTurn, resetScope)
+  } finally {
+    replaying -= 1
+  }
+}
+
+function replayHistory(
   lane: Lane,
   messages: HistoryMessage[],
   after: HistoryMessage[] = [],
@@ -2654,7 +2718,7 @@ export function history(
       if (originRow !== undefined) spanExtend(toolRun.seg, originRow)
       const hit = calls.get(String(m.tool_call_id || '')) || { name: '', args: null }
       const parts = callParts(hit.name || m.name || 'tool')
-      const h = toolRun.tool(parts.name, hit.args || null, parts.display || null)
+      const h = toolRun.tool(parts.name, hit.args || null, parts.display || null, m.tool_call_id)
       /* Before `done`, which is when a spawn card first has anything to resolve:
          the server stamps the run's task id on the result row it wrote the
          sentence for, and it is the only thread a restored card has back to the

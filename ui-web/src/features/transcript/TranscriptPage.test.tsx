@@ -7284,6 +7284,33 @@ describe('transcript island, the lane window', () => {
     expect(earlierSnapshot().oldest).toBeGreaterThan(100)
   })
 
+  it('moves keyboard focus into the transcript when Jump to latest unmounts', () => {
+    const big = turns(800)
+    setCurrent('s1')
+    act(() => {
+      tail.setStuck(false)
+      mount.history(big)
+      noteEarlier('s1', big.length, true, big.slice(-TAIL) as never, 100)
+    })
+    const askIds = mount.shownLane()!.segs.filter((s) => s.kind === 'ask').map((s) => s.id)
+    act(() => { mount.reveal(askIds[10]!) })
+    const jumpBtn = document.querySelector<HTMLButtonElement>('[data-testid="jump-to-latest"]')!
+    jumpBtn.focus()
+    expect(document.activeElement).toBe(jumpBtn)
+    act(() => { jumpBtn.click() })
+    expect(document.querySelector('[data-testid="jump-to-latest"]')).toBeNull()
+    expect(document.activeElement).not.toBe(document.body)
+    expect(document.activeElement).toBe(scroller())
+  })
+
+  it('never mounts more than 60 .turn.me nodes when a mid-turn ask lands at the tail', () => {
+    setCurrent('s1')
+    act(() => { tail.setStuck(true); mount.history(turns(60)) })
+    const lane = mount.shownLane()!
+    act(() => { store.askText(lane, 'injected', '', { midTurn: true }) })
+    expect(document.querySelectorAll('#stage .turn.me').length).toBeLessThanOrEqual(60)
+  })
+
   it('does not let programmatic anchor scrollTo poison upward scroll direction or stall an intersecting top sentinel', () => {
     act(() => { mount.history(turns(120)) })
     const sc = scroller()

@@ -943,7 +943,12 @@ def read_session_tail(path: Path, limit: int) -> TailView | None:
                 rows[i].update({k: v for k, v in keys.items() if k in _TURN_META_KEYS})
     for row in rows:
         row.pop("_row_id", None)
-    return TailView(repair_dangling_tool_calls(rows, mark_synthetic=True), metadata or {}, total, (st.st_mtime_ns, size), stored_key)
+    stored = len(rows)
+    rows = repair_dangling_tool_calls(rows, mark_synthetic=True)
+    # Same coordinates as the fully repaired list a cursor page indexes: synthetic
+    # results inserted in the tail grow the total, not shift the tail's start.
+    total += len(rows) - stored
+    return TailView(rows, metadata or {}, total, (st.st_mtime_ns, size), stored_key)
 
 
 def _message_rows_moved(session: Session, last: dict[str, Any] | None, count: int) -> bool:

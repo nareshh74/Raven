@@ -229,3 +229,11 @@ describe('parked-only LRU', () => {
     expect(reconcile('s1', fresh, true, 950, 1000)).toEqual({ rows: fresh, has: true, oldest: 950 })
   })
 })
+
+describe('reconcile overlap proof', () => {
+  it('discards a cached prefix that is only adjacent to the fresh tail', () => {
+    note('s2', 10, true, rows(10, 0), 0)
+    const fresh = rows(5, 10)
+    expect(reconcile('s2', fresh, true, 10, 15).rows).toEqual(fresh)
+  })
+})

@@ -72,31 +72,40 @@ export function widenTo(segs: readonly Seg[], to: number, turns: number): number
   return at.length > turns ? segs[at[turns]!]!.id : 0
 }
 
-/** Clamp a window to at most `maxTurns` mounted turns, preserving either its
- *  head or its tail boundary. */
+/** A node the stage draws as `.turn.me`: a question (mid-turn ones included) or a
+ *  delegated result. Only `opens` segments may start a window; every one counts
+ *  toward the mounted budget. */
+export const isMe = (seg: Seg): boolean => seg.kind === 'ask' || seg.kind === 'sdlv'
+
+/** Clamp a window to at most `maxTurns` mounted `.turn.me` nodes, cutting only at
+ *  openings and preserving either its head or its tail boundary. */
 export function clampWin(
   segs: readonly Seg[],
   win: Win,
   keep: 'head' | 'tail' = 'tail',
   maxTurns = MAX_MOUNTED_TURNS,
 ): Win {
-  const all = openings(segs)
-  if (all.length <= maxTurns) return win
+  const pm: number[] = [0]
+  for (const seg of segs) pm.push(pm[pm.length - 1]! + (isMe(seg) ? 1 : 0))
+  if (pm[segs.length]! <= maxTurns) return win
   const curStart = startIndex(segs, win.from)
   const curEnd = endIndex(segs, win.to)
+  if (pm[curEnd]! - pm[curStart]! <= maxTurns) return win
+  const all = openings(segs)
   const rawFrom = all.findIndex((i) => i >= curStart)
   const fromK = rawFrom < 0 ? all.length : rawFrom
   const rawTo = all.findIndex((i) => i >= curEnd)
   const toK = rawTo < 0 ? all.length : rawTo
-  if (toK - fromK <= maxTurns) return win
   if (keep === 'head') {
-    const nextToK = Math.min(all.length, fromK + maxTurns)
+    let nextToK = toK
+    while (nextToK > fromK && pm[nextToK < all.length ? all[nextToK]! : segs.length]! - pm[curStart]! > maxTurns) nextToK -= 1
     return {
       from: win.from,
       to: nextToK >= all.length ? 0 : segs[all[nextToK]!]!.id,
     }
   }
-  const nextFromK = Math.max(0, toK - maxTurns)
+  let nextFromK = fromK
+  while (nextFromK < toK && pm[curEnd]! - pm[all[nextFromK]!]! > maxTurns) nextFromK += 1
   return {
     from: nextFromK <= 0 ? 0 : segs[all[nextFromK]!]!.id,
     to: win.to,

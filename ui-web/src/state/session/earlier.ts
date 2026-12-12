@@ -296,11 +296,13 @@ export function reconcile(
     prev.oldest !== undefined &&
     oldestIndex !== undefined &&
     prev.oldest < oldestIndex &&
-    prev.oldest + prev.rows.length >= oldestIndex
+    prev.oldest + prev.rows.length > oldestIndex
   ) {
     const prefixLen = oldestIndex - prev.oldest
-    const overlapMatches = prefixLen >= prev.rows.length || !freshRows.length
-      || rowSignature(prev.rows[prefixLen]!) === rowSignature(freshRows[0]!)
+    // Adjacent ranges share no row to verify against: only a matching shared row
+    // proves the cached prefix still belongs to this transcript.
+    const overlapMatches = freshRows.length > 0
+      && rowSignature(prev.rows[prefixLen]!) === rowSignature(freshRows[0]!)
     if (!overlapMatches) return { rows: freshRows, has: hasMore, oldest: oldestIndex }
     const merged = [...prev.rows.slice(0, prefixLen), ...freshRows]
     const mergedHas = prev.oldest > 0 || (totalMessages !== undefined && prev.oldest > 0)
