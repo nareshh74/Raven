@@ -339,3 +339,20 @@ def test_tail_counts_interrupted_call_before_the_tail(tmp_path):
     repaired = 6  # five stored rows + one synthetic result after the call
     assert v.total == repaired and v.oldest_index == repaired - 2
     assert [m["content"] for m in v.messages] == ["a1", "u2"]
+
+
+def test_tail_split_inside_interrupted_tool_batch_matches_full_repair(tmp_path):
+    from raven.session.manager import repair_dangling_tool_calls
+    p = tmp_path / "a.jsonl"
+    calls = [{"id": cid, "type": "function", "function": {"name": "x", "arguments": "{}"}} for cid in ("c1", "c2")]
+    rows = [{"role": "user", "content": "u0"}, {"role": "assistant", "content": "", "tool_calls": calls},
+            {"role": "tool", "tool_call_id": "c1", "name": "x", "content": "r1"},
+            {"role": "user", "content": "u1"}, {"role": "assistant", "content": "a1"}]
+    meta = {"_type": "metadata", "key": "tui:a", "metadata": {}}
+    p.write_text("\n".join(json.dumps(r) for r in rows + [meta]) + "\n", encoding="utf-8")
+    full = repair_dangling_tool_calls(rows, mark_synthetic=True)
+    v = read_session_tail(p, 3)  # would start on the saved c1 result
+    assert v.total == len(full)
+    assert v.messages == full[v.oldest_index:]
+    assert v.messages[0]["role"] == "assistant"
+    assert full[v.oldest_index + 1:][0] == v.messages[1]  # cursor before=oldest_index+1 overlaps row 1

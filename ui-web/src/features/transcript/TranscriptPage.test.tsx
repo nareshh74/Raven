@@ -7314,6 +7314,7 @@ describe('transcript island, the lane window', () => {
     const askIds = mount.shownLane()!.segs.filter((s) => s.kind === 'ask').map((s) => s.id)
     act(() => { mount.reveal(askIds[10]!) })
     expect(document.querySelector('[data-testid="jump-to-latest"]')).not.toBeNull()
+    // set in a layout effect: already applied when act() returns, no passive-effect lag
     expect(document.body.hasAttribute('data-jump-latest')).toBe(true)
     act(() => { document.querySelector<HTMLButtonElement>('[data-testid="jump-to-latest"]')!.click() })
     expect(document.body.hasAttribute('data-jump-latest')).toBe(false)

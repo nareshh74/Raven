@@ -2161,7 +2161,7 @@ export function StageView({ lane }: { lane: Lane }): ReactElement {
     lastDirection.current = 'bottom'
     setAwayFromBottom(false)
     tail.setStuck(true)
-    store.windowToTail(lane)
+    store.windowToTail(lane, true)
     if (lane.main) compactLaneTail(lane)
     store.trimWindow(lane)
     tail.down()
@@ -2175,7 +2175,7 @@ export function StageView({ lane }: { lane: Lane }): ReactElement {
   const showJumpLatest = lane.main && (lane.winTo > 0 || awayFromBottom)
   // One bottom-jump affordance at a time: the legacy back-to-bottom arrow sits
   // at the same offset as the pill, so it yields while the pill shows.
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!showJumpLatest) return
     document.body.setAttribute('data-jump-latest', '')
     return () => document.body.removeAttribute('data-jump-latest')

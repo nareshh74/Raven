@@ -86,7 +86,8 @@
 .transcript-earlier { display: block; margin: 4px auto 12px; padding: 6px 12px; border: 1px solid var(--line, currentColor); border-radius: 6px; background: none; color: inherit; font: inherit; cursor: pointer; }
 .transcript-earlier:disabled { opacity: 0.6; cursor: default; }
 .transcript-earlier:focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }
-body[data-jump-latest] #backpill { display: none; }
+body[data-jump-latest] #backpill,
+body:has([data-testid="jump-to-latest"]) #backpill { display: none; }
 .transcript-jump-latest {
   position: sticky; bottom: calc(var(--lift, 96px) + 12px); align-self: center; z-index: 5;
   margin-top: -40px; padding: 6px 14px; border-radius: 999px;

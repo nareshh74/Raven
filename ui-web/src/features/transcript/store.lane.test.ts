@@ -3350,3 +3350,17 @@ describe('prepended call args on a mounted call', () => {
     expect(c.args).toMatchObject({ path: 'a' })
   })
 })
+
+describe('windowToTail', () => {
+  it('tightens a tail-reaching window of 30 turns back to 20', () => {
+    const lane = store.newLane('main', true)
+    const msgs: HistoryMessage[] = []
+    for (let i = 0; i < 60; i += 1) msgs.push({ role: 'user', text: `q${i}` }, { role: 'assistant', text: `a${i}` })
+    store.history(lane, msgs)
+    const opens = lane.segs.filter((s) => s.kind === 'ask')
+    store.setWindow(lane, opens[30]!.id, 0) // already at the tail: winTo === 0
+    store.windowToTail(lane, true)
+    const from = lane.segs.findIndex((s) => s.id === lane.winFrom)
+    expect(lane.segs.slice(from).filter((s) => s.kind === 'ask').length).toBeLessThanOrEqual(20)
+  })
+})

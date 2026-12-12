@@ -935,8 +935,11 @@ def read_session_tail(path: Path, limit: int) -> TailView | None:
         head = line.lstrip(b"\xef\xbb\xbf \t\r")[:8]
         if head and not head.startswith(b'{"_type"'):
             total += 1
+    # A result at the cut whose call opens outside it pulls the cut back to the
+    # opener, so tail-local repair sees the whole batch as full repair does.
+    orphans: set[str] = set()
     for raw_line in reversed(lines):
-        if len(rows) >= limit and metadata is not None:
+        if len(rows) >= limit and metadata is not None and not orphans:
             break
         line = raw_line.strip()
         if not line:
@@ -954,8 +957,13 @@ def read_session_tail(path: Path, limit: int) -> TailView | None:
             if metadata is None:
                 metadata = row.get("metadata") or {}
                 stored_key = str(row.get("key") or "")
-        elif len(rows) < limit:
+        elif len(rows) < limit or orphans:
             rows.append(row)
+            if row.get("role") == "tool":
+                orphans.add(str(row.get("tool_call_id") or ""))
+            elif row.get("role") == "assistant":
+                for c in row.get("tool_calls") or []:
+                    orphans.discard(str(c.get("id") or "") if isinstance(c, dict) else "")
     rows.reverse()
     if patches:
         positions = {str(r.get("_row_id")): i for i, r in enumerate(rows) if r.get("_row_id")}

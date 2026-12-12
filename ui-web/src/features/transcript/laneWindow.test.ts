@@ -239,3 +239,28 @@ describe('.turn.me budget across paths', () => {
     expect(tailFrom(segs, 20)).toBe(0)
   })
 })
+
+describe('widen never evicts protected visible rows', () => {
+  const multi: Seg[] = Array.from({ length: 150 }, (_, i) => [seg(i * 10 + 1, 'ask'), ...[2, 3, 4].map((n) => seg(i * 10 + n, 'ask', { midTurn: true })), seg(i * 10 + 5, 'answer')]).flat()
+  const me = (w: { from: number; to: number }): number =>
+    multi.slice(startIndex(multi, w.from), endIndex(multi, w.to)).filter((x) => x.kind === 'ask').length
+  const ids = (w: { from: number; to: number }, n: number, off: number): number[] =>
+    multi.slice(startIndex(multi, w.from) + off, startIndex(multi, w.from) + off + n).map((x) => x.id)
+  it('top: keeps protected rows, stays within 60', () => {
+    const w = { from: multi[80 * 5]!.id, to: multi[95 * 5]!.id }
+    const prot = ids(w, 5, 0)
+    const next = widenWin(multi, w, 'top', prot)
+    const lo = startIndex(multi, next.from); const hi = endIndex(multi, next.to)
+    for (const id of prot) { const at = multi.findIndex((x) => x.id === id); expect(at >= lo && at < hi).toBe(true) }
+    expect(me(next)).toBeLessThanOrEqual(MAX_MOUNTED_TURNS)
+    expect(next.from).not.toBe(w.from)
+  })
+  it('bottom: keeps protected rows, stays within 60', () => {
+    const w = { from: multi[20 * 5]!.id, to: multi[35 * 5]!.id }
+    const prot = ids(w, 5, 0)
+    const next = widenWin(multi, w, 'bottom', prot)
+    const lo = startIndex(multi, next.from); const hi = endIndex(multi, next.to)
+    for (const id of prot) { const at = multi.findIndex((x) => x.id === id); expect(at >= lo && at < hi).toBe(true) }
+    expect(me(next)).toBeLessThanOrEqual(MAX_MOUNTED_TURNS)
+  })
+})

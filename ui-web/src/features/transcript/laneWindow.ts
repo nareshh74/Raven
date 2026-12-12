@@ -159,63 +159,40 @@ export function mountedTurns(segs: readonly Seg[], win: Win): number {
 export function widenWin(segs: readonly Seg[], win: Win, side: 'top' | 'bottom', protectedIds: readonly number[] = []): Win {
   if (side === 'top' ? !win.from : !win.to) return win
   const all = openings(segs)
-  if (all.length <= MAX_MOUNTED_TURNS) {
-    return side === 'top'
-      ? clampWin(segs, { from: widenFrom(segs, win.from, WIDEN_TURNS), to: win.to }, 'head')
-      : clampWin(segs, { from: win.from, to: widenTo(segs, win.to, WIDEN_TURNS) }, 'tail')
-  }
   const curStart = startIndex(segs, win.from)
   const curEnd = endIndex(segs, win.to)
   const curFromK = all.findIndex((i) => i >= curStart)
   const fromK = curFromK < 0 ? all.length : curFromK
   const curToK = all.findIndex((i) => i >= curEnd)
   const toK = curToK < 0 ? all.length : curToK
-
-  const turnOf = (idx: number): number => {
-    let k = -1
-    for (let t = 0; t < all.length; t += 1) {
-      if (all[t]! <= idx) k = t
-      else break
-    }
-    return k
-  }
-
+  const protSet = new Set(protectedIds)
   let protMin = Infinity
   let protMax = -1
-  if (protectedIds.length) {
-    const protSet = new Set(protectedIds)
-    for (let i = curStart; i < curEnd; i += 1) {
-      if (!protSet.has(segs[i]!.id)) continue
-      const k = turnOf(i)
-      if (k >= fromK && k < toK) {
-        if (k < protMin) protMin = k
-        if (k > protMax) protMax = k
-      }
+  let k = -1
+  for (let i = curStart; i < curEnd; i += 1) {
+    while (k + 1 < all.length && all[k + 1]! <= i) k += 1
+    if (protSet.has(segs[i]!.id) && k >= fromK && k < toK) {
+      protMin = Math.min(protMin, k)
+      protMax = Math.max(protMax, k)
     }
   }
-
+  const at = (j: number): number => (j >= all.length ? segs.length : all[j]!)
+  const meIn = (f: number, t: number): number => mountedMe(segs, at(f), at(t))
   let nextFromK = fromK
   let nextToK = toK
   if (side === 'top') {
-    const desiredFromK = Math.max(0, fromK - WIDEN_TURNS)
-    // Trim offscreen tail first, never past the last protected turn; if that
-    // cannot keep <= MAX_MOUNTED_TURNS, reduce the upward widening step.
-    const minToK = protMax >= 0 ? Math.min(all.length, protMax + 1) : 0
-    const boundedFromK = Math.max(desiredFromK, minToK - MAX_MOUNTED_TURNS)
-    nextFromK = Math.min(fromK, Math.max(0, boundedFromK))
-    nextToK = Math.min(toK, nextFromK + MAX_MOUNTED_TURNS)
+    nextFromK = Math.max(0, fromK - WIDEN_TURNS)
+    // Over the .turn.me cap: shed unprotected turns from the bottom first, then
+    // take back some of the widening; protected visible turns are never shed.
+    while (meIn(nextFromK, nextToK) > MAX_MOUNTED_TURNS && nextToK - 1 > Math.max(protMax, nextFromK)) nextToK -= 1
+    while (meIn(nextFromK, nextToK) > MAX_MOUNTED_TURNS && nextFromK < fromK) nextFromK += 1
   } else {
-    const desiredToK = Math.min(all.length, toK + WIDEN_TURNS)
-    // Trim offscreen head first, never past the first protected turn; if that
-    // cannot keep <= MAX_MOUNTED_TURNS, reduce the downward widening step.
-    const maxFromK = protMin < Infinity ? protMin : all.length
-    const boundedToK = Math.min(desiredToK, maxFromK + MAX_MOUNTED_TURNS)
-    nextToK = Math.max(toK, Math.min(all.length, boundedToK))
-    nextFromK = Math.max(fromK, nextToK - MAX_MOUNTED_TURNS)
+    nextToK = Math.min(all.length, toK + WIDEN_TURNS)
+    while (meIn(nextFromK, nextToK) > MAX_MOUNTED_TURNS && nextFromK < Math.min(protMin, nextToK - 1)) nextFromK += 1
+    while (meIn(nextFromK, nextToK) > MAX_MOUNTED_TURNS && nextToK > toK) nextToK -= 1
   }
-
-  return clampWin(segs, {
+  return {
     from: nextFromK <= 0 ? 0 : segs[all[nextFromK]!]!.id,
     to: nextToK >= all.length ? 0 : segs[all[nextToK]!]!.id,
-  }, side === 'top' ? 'head' : 'tail')
+  }
 }

@@ -546,8 +546,10 @@ export function revealWindow(lane: Lane, id: number): void {
 /* A window short of the tail, for a reader going to it: the newest turns are
    mounted in its place, and the view is asked to follow them down again once
    they are drawn, since the height it would scroll to now is the old window's. */
-export function windowToTail(lane: Lane): void {
-  if (!lane.winTo) return
+export function windowToTail(lane: Lane, tighten = false): void {
+  if (!lane.winTo && !tighten) return
+  // shortcut: tailFrom keeps at least the last logical turn, so an active turn
+  // holding more than the budget is never split mid-turn.
   poke(lane)
   setWindow(lane, tailFrom(lane.segs, TAIL_TURNS), 0)
 }
