@@ -30,6 +30,9 @@ const STORE = 'state/store.ts'
 /* Modules that export `subscribe` without the rest of the shape. Each holds
    something makeStore's one value and one `set` cannot express. */
 const SHAPE = {
+  'state/autopilot.ts':
+    'a WeakMap of per-SessionRuntime states rather than one module value, and '
+    + '_resetForTests clears subscribers',
   'state/page.ts':
     'its subscribers run AFTER the seven data-open writes and the four effects, '
     + 'which one notifying `set` cannot express; the two tabs read that order',
@@ -59,6 +62,8 @@ const SHAPE = {
 const LISTENERS = {
   ...SHAPE,
   'app/connection.ts': 'the connection state watchers, which are app wiring rather than a store',
+  'features/composer/turn.ts':
+    '`onIdle`: turn-return-to-idle callbacks, not a reactive store snapshot',
   'lib/session.ts': 'the session-key watchers, which carry no value of their own',
   'state/lang/store.ts':
     '`afterwards`: lang.onApplied, the group that runs after the rendered half '

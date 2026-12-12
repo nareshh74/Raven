@@ -330,7 +330,7 @@ const bundles = (calls: unknown[][]) =>
 afterEach(() => { vi.useRealTimers() })
 
 describe('the live session switch', () => {
-  it('reloads an LRU-evicted conversation and eagerly restores two earlier batches on revisit', async () => {
+  it('reloads a trimmed conversation and fetches earlier pages only on demand', async () => {
     const h = await harness({ rows: [{ id: 'a' }, { id: 'b' }, { id: 'c' }] })
     vi.useFakeTimers()
     const earlier = await import('./earlier')
@@ -350,7 +350,7 @@ describe('the live session switch', () => {
       }
       expect(earlier.cached('a')!.rows).toHaveLength(earlier.TAIL)
       expect(earlier.cached('a')!.has).toBe(true)
-      expect(earlier.cached('c')!.rows).toHaveLength(350)
+      expect(earlier.cached('c')!.rows).toHaveLength(earlier.TAIL)
       const opened = h.click({ id: 'a', title: 'Alpha' })
       expect(h.asked('session.resume').at(-1)).toEqual({ session_id: 'a' })
       const all = messages('a', 350)
@@ -358,27 +358,29 @@ describe('the live session switch', () => {
       await opened
       expect(bundles(h.calls).at(-1)).toEqual(all.slice(-50).map((row) => row.text))
       for (const [before, oldest, count] of [[300, 200, 150], [200, 100, 250]] as const) {
+        const pending = earlier.requestEarlier()
         await vi.advanceTimersByTimeAsync(150)
         expect(h.inFlight()).toEqual(['a'])
-        expect(h.asked('session.resume').at(-1)).toEqual({ session_id: 'a', before, limit: 100 })
-        await flushSettle('a', { session_id: 'a', messages: all.slice(oldest, before), oldest_index: oldest, total_messages: 350, has_more: true })
-        expect(earlier.cached('a')!.rows).toHaveLength(count)
+        expect(h.asked('session.resume').at(-1)).toEqual({ session_id: 'a', before: before + 1, limit: 101 })
+        await flushSettle('a', { session_id: 'a', messages: all.slice(oldest, before + 1), oldest_index: oldest, total_messages: 350, has_more: true })
+        await pending
+        expect(earlier.snapshot().count).toBe(count)
+        expect(earlier.cached('a')!.rows).toHaveLength(earlier.TAIL)
       }
-      expect(bundles(h.calls).at(-1)).toEqual(all.slice(-250).map((row) => row.text))
       expect(earlier.snapshot()).toMatchObject({ id: 'a', count: 250, oldest: 100, busy: false })
       // Revisiting a non-evicted conversation reconciles its cached prefix with the fresh tail.
       const revisitC = h.click({ id: 'c', title: 'Charlie' })
       const cAll = messages('c', 350)
       await flushSettle('c', { session_id: 'c', messages: cAll.slice(-50), oldest_index: 300, total_messages: 350, has_more: true, info: {} })
       await revisitC
-      expect(bundles(h.calls).at(-1)).toEqual(cAll.map((row) => row.text))
-      expect(earlier.snapshot()).toMatchObject({ id: 'c', count: 350, oldest: 0, has: false })
+      expect(bundles(h.calls).at(-1)).toEqual(cAll.slice(-50).map((row) => row.text))
+      expect(earlier.snapshot()).toMatchObject({ id: 'c', count: 50, oldest: 300, has: true })
     } finally {
       earlier._resetForTests()
       vi.useRealTimers()
     }
   })
-  it('tops up a 150-row retained prefix on reopen and skips extra fetches when >=200 earlier rows are retained', async () => {
+  it('reopens compact idle caches from the fresh tail without eager fetches', async () => {
     const h = await harness({ rows: [{ id: 'a' }, { id: 'b' }] })
     vi.useFakeTimers()
     const earlier = await import('./earlier')
@@ -405,21 +407,18 @@ describe('the live session switch', () => {
       const reopenA = h.click({ id: 'a', title: 'Alpha' })
       await flushSettle('a', { session_id: 'a', messages: aAll.slice(400, 500), oldest_index: 400, total_messages: 500, has_more: true, info: {} })
       await reopenA
-      expect(earlier.snapshot()).toMatchObject({ id: 'a', count: 250, oldest: 250, has: true })
+      expect(earlier.snapshot()).toMatchObject({ id: 'a', count: 100, oldest: 400, has: true })
       const aCallsBefore = h.asked('session.resume').length
       await vi.advanceTimersByTimeAsync(150)
-      expect(h.inFlight()).toEqual(['a'])
-      expect(h.asked('session.resume').at(-1)).toEqual({ session_id: 'a', before: 250, limit: 50 })
-      await flushSettle('a', { session_id: 'a', messages: aAll.slice(200, 250), oldest_index: 200, total_messages: 500, has_more: true })
-      expect(earlier.snapshot()).toMatchObject({ id: 'a', count: 300, oldest: 200, busy: false })
+      expect(h.inFlight()).toEqual([])
       await vi.advanceTimersByTimeAsync(500)
-      expect(h.asked('session.resume').length).toBe(aCallsBefore + 1)
+      expect(h.asked('session.resume').length).toBe(aCallsBefore)
 
       // Reopen b with 100 fresh tail [400..500) + 200 retained earlier rows [200..400) -> 0 extra fetches.
       const reopenB = h.click({ id: 'b', title: 'Beta' })
       await flushSettle('b', { session_id: 'b', messages: bAll.slice(400, 500), oldest_index: 400, total_messages: 500, has_more: true, info: {} })
       await reopenB
-      expect(earlier.snapshot()).toMatchObject({ id: 'b', count: 300, oldest: 200, has: true })
+      expect(earlier.snapshot()).toMatchObject({ id: 'b', count: 100, oldest: 400, has: true })
       const bCallsBefore = h.asked('session.resume').length
       await vi.advanceTimersByTimeAsync(500)
       expect(h.inFlight()).toEqual([])
@@ -429,7 +428,7 @@ describe('the live session switch', () => {
       vi.useRealTimers()
     }
   })
-  it('tops up a parked 150-row retained prefix on in-place resume and skips eager fetches when >=200 earlier rows are retained', async () => {
+  it('retains cursor metadata on in-place resume without eager fetches', async () => {
     const h = await harness({ rows: [{ id: 'a' }, { id: 'b' }, { id: 'c' }] })
     vi.useFakeTimers()
     const earlier = await import('./earlier')
@@ -456,8 +455,8 @@ describe('the live session switch', () => {
       const openA2 = h.click({ id: 'a', title: 'Alpha' })
       await flushSettle('a', { session_id: 'a', messages: aAll.slice(400, 500), oldest_index: 400, total_messages: 500, has_more: true, info: {} })
       await openA2
-      expect(earlier.snapshot()).toMatchObject({ id: 'a', count: 250, oldest: 250, has: true })
-      expect(earlier.cached('a')?.earlierRows).toBe(150)
+      expect(earlier.snapshot()).toMatchObject({ id: 'a', count: 100, oldest: 400, has: true })
+      expect(earlier.cached('a')?.rows).toHaveLength(50)
 
       h.env.parkedTurns.set('a', { nodes: [] })
       const leaveA = h.click({ id: 'c', title: 'Charlie' })
@@ -469,21 +468,18 @@ describe('the live session switch', () => {
       await h.click({ id: 'a', title: 'Alpha' })
       expect(h.calls).toContainEqual(['restoreTurn'])
       expect(h.asked('session.resume').length).toBe(aResumeBefore)
-      expect(earlier.snapshot()).toMatchObject({ id: 'a', count: 250, oldest: 250, has: true })
+      expect(earlier.snapshot()).toMatchObject({ id: 'a', count: 100, oldest: 400, has: true })
 
       await vi.advanceTimersByTimeAsync(150)
-      expect(h.inFlight()).toEqual(['a'])
-      expect(h.asked('session.resume').at(-1)).toEqual({ session_id: 'a', before: 250, limit: 50 })
-      await flushSettle('a', { session_id: 'a', messages: aAll.slice(200, 250), oldest_index: 200, total_messages: 500, has_more: true })
-      expect(earlier.snapshot()).toMatchObject({ id: 'a', count: 300, oldest: 200, busy: false })
+      expect(h.inFlight()).toEqual([])
       await vi.advanceTimersByTimeAsync(500)
-      expect(h.asked('session.resume').length).toBe(aResumeBefore + 1)
+      expect(h.asked('session.resume').length).toBe(aResumeBefore)
 
       const openB2 = h.click({ id: 'b', title: 'Beta' })
       await flushSettle('b', { session_id: 'b', messages: bAll.slice(400, 500), oldest_index: 400, total_messages: 500, has_more: true, info: {} })
       await openB2
-      expect(earlier.snapshot()).toMatchObject({ id: 'b', count: 300, oldest: 200, has: true })
-      expect(earlier.cached('b')?.earlierRows).toBe(200)
+      expect(earlier.snapshot()).toMatchObject({ id: 'b', count: 100, oldest: 400, has: true })
+      expect(earlier.cached('b')?.rows).toHaveLength(50)
 
       h.env.parkedTurns.set('b', { nodes: [] })
       const leaveB = h.click({ id: 'c', title: 'Charlie' })
@@ -493,7 +489,7 @@ describe('the live session switch', () => {
       const bResumeBefore = h.asked('session.resume').length
       await h.click({ id: 'b', title: 'Beta' })
       expect(h.asked('session.resume').length).toBe(bResumeBefore)
-      expect(earlier.snapshot()).toMatchObject({ id: 'b', count: 300, oldest: 200, has: true })
+      expect(earlier.snapshot()).toMatchObject({ id: 'b', count: 100, oldest: 400, has: true })
       await vi.advanceTimersByTimeAsync(500)
       expect(h.inFlight()).toEqual([])
       expect(h.asked('session.resume').length).toBe(bResumeBefore)

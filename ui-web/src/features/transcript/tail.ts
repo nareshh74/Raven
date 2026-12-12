@@ -8,6 +8,43 @@ export function setStuck(on: boolean): void {
   stuck = on
 }
 
+const corrections = new WeakMap<HTMLElement, number>()
+
+export function correctScroll(box: HTMLElement, top: number): void {
+  const clamped = Math.max(0, Math.min(top, box.scrollHeight - box.clientHeight))
+  if (clamped === box.scrollTop) return
+  corrections.set(box, clamped)
+  box.scrollTo({ top: clamped, behavior: 'instant' })
+}
+
+export function consumeCorrection(box: HTMLElement): boolean {
+  const expected = corrections.get(box)
+  corrections.delete(box)
+  return expected !== undefined && Math.abs(box.scrollTop - expected) <= 1
+}
+
+export function preserveAnchor(update: () => void): void {
+  const box = document.getElementById('scroll')
+  if (!box) { update(); return }
+  const height = box.scrollHeight
+  const top = box.scrollTop
+  const bounds = box.getBoundingClientRect()
+  const visible = (el: HTMLElement): boolean => {
+    const rect = el.getBoundingClientRect()
+    return rect.bottom > bounds.top && rect.top < bounds.bottom
+  }
+  const anchor = [...box.querySelectorAll<HTMLElement>('#stage [data-seg-id], #stage [data-ask], #stage [data-delivered], #stage [data-answer]')].find(visible)
+    ?? [...box.querySelectorAll<HTMLElement>('#stage .turn')].find(visible)
+  const anchorTop = anchor?.getBoundingClientRect().top
+  const attr = ['data-seg-id', 'data-ask', 'data-delivered', 'data-answer'].find((name) => anchor?.hasAttribute(name))
+  const value = attr && anchor?.getAttribute(attr)
+  update()
+  const target = anchor?.isConnected ? anchor : value == null ? null
+    : [...box.querySelectorAll(`#stage [${attr}]`)].find((el) => el.getAttribute(attr!) === value)
+  const shift = target && anchorTop !== undefined ? target.getBoundingClientRect().top - anchorTop : box.scrollHeight - height
+  if (shift) correctScroll(box, top + shift)
+}
+
 /* Whether the end of a scroll box is the conversation's end. A Lane Window
    that stops short of the tail ends at a turn, so the box's own bottom is only
    the window's: reaching it must not turn tail-follow on. One predicate for

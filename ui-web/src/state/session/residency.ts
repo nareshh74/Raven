@@ -51,6 +51,7 @@ const laneHost = (): HTMLElement | null => {
    content. */
 export function park(): void {
   const rt = viewRuntime()
+  rt.parkedDone = false
   release()
   /* The queue is the reader's typing, not turn state: it travels with the
      conversation whether or not a turn is running. */
@@ -79,6 +80,7 @@ export function park(): void {
    means, handed in rather than imported, so that where a conversation's things
    live stays free of the event vocabulary. */
 export function resume(rt: SessionRuntime, apply?: (ev: unknown) => void): void {
+  rt.parkedDone = false
   adoptRuntime(rt)
   const stage = $('#stage')
   if (rt.host && stage) { stage.appendChild(rt.host); dropHost(rt.host); rt.host = null }

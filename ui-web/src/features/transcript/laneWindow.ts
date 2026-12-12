@@ -18,6 +18,7 @@ import type { AskData, DeliveredData, Seg } from './types'
 export const TAIL_TURNS = 20
 export const WIDEN_TURNS = 20
 export const TRIM_SLACK = 20
+export const MAX_MOUNTED_TURNS = 60
 
 /* `to` is exclusive: the opening of the first turn left out. */
 export interface Win { from: number; to: number }
@@ -50,10 +51,21 @@ function openings(segs: readonly Seg[]): number[] {
 }
 
 /** The window holding the last `turns` turns, or the whole lane when it
- *  holds no more than that. */
+ *  holds no more than that. Counted in mounted `.turn.me` nodes, but always
+ *  keeps the last opener so an oversized final turn still mounts. */
 export function tailFrom(segs: readonly Seg[], turns: number): number {
   const at = openings(segs)
-  return at.length > turns ? segs[at[at.length - turns]!]!.id : 0
+  if (at.length <= turns && mountedMe(segs, 0, segs.length) <= turns) return 0
+  let k = at.length - 1
+  while (k > 0 && mountedMe(segs, at[k - 1]!, segs.length) <= turns) k -= 1
+  return k <= 0 ? 0 : segs[at[k]!]!.id
+}
+
+/** `.turn.me` nodes in `[start, end)`. */
+export function mountedMe(segs: readonly Seg[], start: number, end: number): number {
+  let n = 0
+  for (let i = start; i < end; i += 1) if (isMe(segs[i]!)) n += 1
+  return n
 }
 
 /** The start `turns` turns earlier than `from`. */
@@ -71,6 +83,46 @@ export function widenTo(segs: readonly Seg[], to: number, turns: number): number
   return at.length > turns ? segs[at[turns]!]!.id : 0
 }
 
+/** A node the stage draws as `.turn.me`: a question (mid-turn ones included) or a
+ *  delegated result. Only `opens` segments may start a window; every one counts
+ *  toward the mounted budget. */
+export const isMe = (seg: Seg): boolean => seg.kind === 'ask' || seg.kind === 'sdlv'
+
+/** Clamp a window to at most `maxTurns` mounted `.turn.me` nodes, cutting only at
+ *  openings and preserving either its head or its tail boundary. */
+export function clampWin(
+  segs: readonly Seg[],
+  win: Win,
+  keep: 'head' | 'tail' = 'tail',
+  maxTurns = MAX_MOUNTED_TURNS,
+): Win {
+  const pm: number[] = [0]
+  for (const seg of segs) pm.push(pm[pm.length - 1]! + (isMe(seg) ? 1 : 0))
+  if (pm[segs.length]! <= maxTurns) return win
+  const curStart = startIndex(segs, win.from)
+  const curEnd = endIndex(segs, win.to)
+  if (pm[curEnd]! - pm[curStart]! <= maxTurns) return win
+  const all = openings(segs)
+  const rawFrom = all.findIndex((i) => i >= curStart)
+  const fromK = rawFrom < 0 ? all.length : rawFrom
+  const rawTo = all.findIndex((i) => i >= curEnd)
+  const toK = rawTo < 0 ? all.length : rawTo
+  if (keep === 'head') {
+    let nextToK = toK
+    while (nextToK > fromK + 1 && pm[nextToK < all.length ? all[nextToK]! : segs.length]! - pm[curStart]! > maxTurns) nextToK -= 1
+    return {
+      from: win.from,
+      to: nextToK >= all.length ? 0 : segs[all[nextToK]!]!.id,
+    }
+  }
+  let nextFromK = fromK
+  while (nextFromK < toK - 1 && pm[curEnd]! - pm[all[nextFromK]!]! > maxTurns) nextFromK += 1
+  return {
+    from: nextFromK <= 0 ? 0 : segs[all[nextFromK]!]!.id,
+    to: win.to,
+  }
+}
+
 /** The window that mounts segment `id`: unchanged when it already does. Else
  *  `turns` turns from the one holding it -- a segment before the first opening
  *  counts as the first turn's -- joined to the window when the two meet, so a
@@ -79,13 +131,18 @@ export function revealWin(segs: readonly Seg[], win: Win, id: number, turns: num
   const idx = segs.findIndex((seg) => seg.id === id)
   const start = startIndex(segs, win.from)
   const end = endIndex(segs, win.to)
-  if (idx < 0 || (idx >= start && idx < end)) return win
+  if (idx < 0 || (idx >= start && idx < end)) return clampWin(segs, win, 'tail')
   const at = openings(segs)
+  const span = Math.min(turns, MAX_MOUNTED_TURNS)
   const k = Math.max(0, at.filter((i) => i <= idx).length - 1)
   const from = at.length && at[k]! <= idx ? segs[at[k]!]!.id : 0
-  const to = k + turns < at.length ? segs[at[k + turns]!]!.id : 0
-  if (idx < start) return endIndex(segs, to) >= start ? { from, to: win.to } : { from, to }
-  return startIndex(segs, from) <= end ? { from: win.from, to } : { from, to }
+  const to = k + span < at.length ? segs[at[k + span]!]!.id : 0
+  if (idx < start) {
+    const next = endIndex(segs, to) >= start ? { from, to: win.to } : { from, to }
+    return clampWin(segs, next, 'head')
+  }
+  const next = startIndex(segs, from) <= end ? { from: win.from, to } : { from, to }
+  return clampWin(segs, next, 'tail')
 }
 
 /** How many turns the window mounts. */
@@ -93,4 +150,52 @@ export function mountedTurns(segs: readonly Seg[], win: Win): number {
   const start = startIndex(segs, win.from)
   const end = endIndex(segs, win.to)
   return openings(segs).filter((i) => i >= start && i < end).length
+}
+
+/** Widen toward demand and trim the opposite edge under a strict MAX_MOUNTED_TURNS
+ *  hard cap. Protected ids may name any segment in a turn, not only its opener;
+ *  visible protected turns are kept by shrinking the widening step rather than
+ *  exceeding MAX_MOUNTED_TURNS. */
+export function widenWin(segs: readonly Seg[], win: Win, side: 'top' | 'bottom', protectedIds: readonly number[] = []): Win {
+  if (side === 'top' ? !win.from : !win.to) return win
+  const all = openings(segs)
+  const curStart = startIndex(segs, win.from)
+  const curEnd = endIndex(segs, win.to)
+  const curFromK = all.findIndex((i) => i >= curStart)
+  const fromK = curFromK < 0 ? all.length : curFromK
+  const curToK = all.findIndex((i) => i >= curEnd)
+  const toK = curToK < 0 ? all.length : curToK
+  const protSet = new Set(protectedIds)
+  let protMin = Infinity
+  let protMax = -1
+  let k = -1
+  for (let i = curStart; i < curEnd; i += 1) {
+    while (k + 1 < all.length && all[k + 1]! <= i) k += 1
+    // Rows before the first opener (k = -1) are a leading fragment: pinning
+    // protMin at -1 keeps `from` at 0 so a protected one is never evicted.
+    if (protSet.has(segs[i]!.id) && k < 0 && !win.from) protMin = -1
+    else if (protSet.has(segs[i]!.id) && k >= fromK && k < toK) {
+      protMin = Math.min(protMin, k)
+      protMax = Math.max(protMax, k)
+    }
+  }
+  const at = (j: number): number => (j >= all.length ? segs.length : all[j]!)
+  const meIn = (f: number, t: number): number => mountedMe(segs, at(f), at(t))
+  let nextFromK = fromK
+  let nextToK = toK
+  if (side === 'top') {
+    nextFromK = Math.max(0, fromK - WIDEN_TURNS)
+    // Over the .turn.me cap: shed unprotected turns from the bottom first, then
+    // take back some of the widening; protected visible turns are never shed.
+    while (meIn(nextFromK, nextToK) > MAX_MOUNTED_TURNS && nextToK - 1 > Math.max(protMax, nextFromK)) nextToK -= 1
+    while (meIn(nextFromK, nextToK) > MAX_MOUNTED_TURNS && nextFromK < fromK) nextFromK += 1
+  } else {
+    nextToK = Math.min(all.length, toK + WIDEN_TURNS)
+    while (meIn(nextFromK, nextToK) > MAX_MOUNTED_TURNS && nextFromK < Math.min(protMin < 0 ? 0 : protMin, nextToK - 1)) nextFromK += 1
+    while (meIn(nextFromK, nextToK) > MAX_MOUNTED_TURNS && nextToK > toK) nextToK -= 1
+  }
+  return {
+    from: nextFromK <= 0 ? 0 : segs[all[nextFromK]!]!.id,
+    to: nextToK >= all.length ? 0 : segs[all[nextToK]!]!.id,
+  }
 }

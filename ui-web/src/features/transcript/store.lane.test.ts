@@ -6,6 +6,7 @@ import { beforeEach, describe, expect, it } from 'vitest'
 
 import { setTranslator } from '../../i18n/t'
 import { resetSources, setSources } from '../../state/sources'
+import { rowSignature } from '../../state/session/earlier'
 import {
   SESSION as deliveryScope,
   list as deliveriesList,
@@ -831,6 +832,20 @@ describe('the turn answer is not what the fold rule reads', () => {
     const [fold] = folds(lane)
     expect(fold?.open).toBe(false)
     expect(fold?.steps[0]?.say).toBe('')
+  })
+})
+
+describe('srcBoundary stamping', () => {
+  it('stamps rowSignature of the source row on opening segments', () => {
+    const lane = store.newLane('main:boundary', true)
+    const msgs: HistoryMessage[] = [
+      { role: 'user', text: 'q1' },
+      { role: 'assistant', text: 'a1' },
+      { role: 'user', text: 'q2' },
+    ]
+    store.history(lane, msgs)
+    const asks = lane.segs.filter((s) => s.kind === 'ask') as Array<{ srcBoundary?: string }>
+    expect(asks.map((s) => s.srcBoundary)).toEqual([rowSignature(msgs[0]!), rowSignature(msgs[2]!)])
   })
 })
 
@@ -3323,5 +3338,76 @@ describe('explicit delivery fields during preserving replay', () => {
     expect(store.deliveriesOf(lane, 1)).toEqual([])
     expect(store.deliveriesOf(lane, 2)).toMatchObject([{ ...report, ...defaults, turn: 2, call: '' }])
     expect(store.deliveriesOf(otherLane, 1)).toEqual(otherRows)
+  })
+})
+
+describe('windowed history bookkeeping', () => {
+  const call = { id: 'c1', name: 'read_file', arguments: '{"path":"a.txt"}' }
+  it('compactToTail refuses a cut that would strand a tool step spanning back past it', () => {
+    const lane = store.newLane('main', true)
+    const msgs: HistoryMessage[] = []
+    for (let i = 0; i < 800; i += 1) msgs.push({ role: 'user', text: `q${i}` }, { role: 'assistant', text: `a${i}` })
+    msgs.push({ role: 'user', text: 'last' })
+    msgs.push({ role: 'assistant', text: '', tool_calls: [call] } as HistoryMessage)
+    msgs.push({ role: 'user', text: 'r', delegated: { kind: 'spawn', label: 'x', node_id: 'n', status: 'ok' } } as unknown as HistoryMessage)
+    msgs.push({ role: 'tool', name: 'read_file', tool_call_id: 'c1', text: 'ok' } as HistoryMessage)
+    store.history(lane, msgs)
+    const cut = store.compactToTail(lane, 2)
+    for (const s of lane.segs) if (s.srcStart !== undefined) expect(s.srcStart).toBeGreaterThanOrEqual(0)
+    expect(cut).toBe(0)
+  })
+  it('a call-only prepended page shifts retained spans and gives mounted results their arguments', () => {
+    const lane = store.newLane('main', true)
+    store.history(lane, [{ role: 'user', text: 'q' }, { role: 'tool', name: 'read_file', tool_call_id: 'c1', text: 'ok' } as HistoryMessage])
+    const step = lane.segs.find((s) => s.kind === 'step' || s.kind === 'fold')!
+    const before = step.srcEnd!
+    store.prependHistory(lane, [{ role: 'assistant', text: '', tool_calls: [call] } as HistoryMessage])
+    expect(step.srcEnd).toBe(before + 1)
+    const st = (step.kind === 'fold' ? step.steps[0] : step) as StepData
+    expect(st.calls[0]!.args).toEqual({ path: 'a.txt' })
+    expect(step.srcStart).toBe(0)
+  })
+  it('bulk history replay lands inside the 60-turn clamp', () => {
+    const lane = store.newLane('main', true)
+    const msgs: HistoryMessage[] = []
+    for (let i = 0; i < 300; i += 1) msgs.push({ role: 'user', text: `q${i}` }, { role: 'assistant', text: `a${i}` })
+    store.history(lane, msgs)
+    expect(lane.segs.filter((s) => s.kind === 'ask')).toHaveLength(300)
+    const from = lane.segs.findIndex((s) => s.id === lane.winFrom)
+    expect(lane.segs.slice(Math.max(0, from)).filter((s) => s.kind === 'ask').length).toBeLessThanOrEqual(60)
+  })
+})
+
+describe('prepended call args on a mounted call', () => {
+  it('redraws the call and keeps a saved result diff', () => {
+    const lane = store.newLane('main', true)
+    const diff = ['--- a', '+++ a', '@@ -1 +1 @@', '-x', '+y', ''].join('\n')
+    store.history(lane, [{ role: 'user', text: 'q' },
+      { role: 'tool', name: 'edit_file', tool_call_id: 'c9', text: 'ok', diff } as unknown as HistoryMessage])
+    const step = lane.segs.find((s) => s.kind === 'step' || s.kind === 'fold')!
+    const st = (step.kind === 'fold' ? step.steps[0] : step) as StepData
+    const c = st.calls[0]!
+    const hunk = c.hunk
+    expect(hunk).not.toBeNull()
+    const v = c.v
+    store.prependHistory(lane, [{ role: 'assistant', text: '',
+      tool_calls: [{ id: 'c9', name: 'edit_file', arguments: '{"path":"a","old_text":"p","new_text":"q"}' }] } as HistoryMessage])
+    expect(c.v).toBeGreaterThan(v)
+    expect(c.hunk).toBe(hunk)
+    expect(c.args).toMatchObject({ path: 'a' })
+  })
+})
+
+describe('windowToTail', () => {
+  it('tightens a tail-reaching window of 30 turns back to 20', () => {
+    const lane = store.newLane('main', true)
+    const msgs: HistoryMessage[] = []
+    for (let i = 0; i < 60; i += 1) msgs.push({ role: 'user', text: `q${i}` }, { role: 'assistant', text: `a${i}` })
+    store.history(lane, msgs)
+    const opens = lane.segs.filter((s) => s.kind === 'ask')
+    store.setWindow(lane, opens[30]!.id, 0) // already at the tail: winTo === 0
+    store.windowToTail(lane, true)
+    const from = lane.segs.findIndex((s) => s.id === lane.winFrom)
+    expect(lane.segs.slice(from).filter((s) => s.kind === 'ask').length).toBeLessThanOrEqual(20)
   })
 })

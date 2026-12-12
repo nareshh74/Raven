@@ -243,6 +243,44 @@ async def test_session_resume_serves_the_tail_and_pages_back(tmp_path: Path, mon
     assert plain["has_more"] is True and plain["total_messages"] >= 10
 
 
+async def test_session_resume_paged_fast_path_keeps_required_info(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from raven.rpc.models import SessionResumeResult
+
+    cfg = load_config()
+    cfg.agents.defaults.workspace = str(tmp_path)
+    monkeypatch.setattr(session_module, "load_config", lambda: cfg)
+    key = "tui:paged_fast_path"
+    _write_session(tmp_path, key, [{"role": "user", "content": f"m{i}"} for i in range(10)])
+
+    async def expensive_info(*args, **kwargs):
+        raise AssertionError("paged scrollback must not enumerate the initial banner")
+
+    monkeypatch.setattr(session_module, "_default_session_info", expensive_info)
+    page = await session_resume({"session_id": key, "before": 6, "limit": 4})
+    SessionResumeResult.model_validate(page)
+    assert [m["text"] for m in page["messages"]] == ["m2", "m3", "m4", "m5"]
+    assert (page["oldest_index"], page["has_more"]) == (2, True)
+    first = await session_resume({"session_id": key, "before": 2, "limit": 4})
+    assert (first["oldest_index"], first["has_more"]) == (0, False)
+
+    # bool is an int subclass: must not take the cursor fast path (which never enumerates info).
+    with pytest.raises(AssertionError, match="initial banner"):
+        await session_resume({"session_id": key, "before": True, "limit": True})
+
+    # 1-row overlap request detects a same-length rewrite (1 dropped before suffix, 1 appended at end).
+    overlap_before = await session_resume({"session_id": key, "before": 7, "limit": 5})
+    assert [m["text"] for m in overlap_before["messages"]] == ["m2", "m3", "m4", "m5", "m6"]
+    rewritten = [{"role": "user", "content": f"m{i}"} for i in range(10) if i != 1]
+    rewritten.append({"role": "user", "content": "m10"})
+    SessionManager(tmp_path).delete(key)
+    _write_session(tmp_path, key, rewritten)
+    overlap_after = await session_resume({"session_id": key, "before": 7, "limit": 5})
+    assert overlap_after["total_messages"] == 10
+    assert overlap_after["oldest_index"] == 2
+    assert overlap_after["messages"][-1]["text"] == "m7"
+    assert overlap_after["messages"][-1]["text"] != overlap_before["messages"][-1]["text"]
+
+
 def _loop_with_resolver(tmp_path: Path, *, explicit: Path | None = None) -> SimpleNamespace:
     """A stand-in loop that answers ``peek_session_workdir`` the way the real one
     does: through a ``WorkdirResolver`` built the way ``raven serve`` builds it."""

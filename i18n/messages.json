@@ -8722,10 +8722,20 @@
       "zh": "正在加载更早的消息…"
     },
     "gui.transcript.earlier_failed": {
-      "en": "Earlier messages could not be loaded. Use Load earlier messages to retry."
+      "en": "Couldn't load earlier messages."
     },
-    "gui.transcript.earlier_paused": {
-      "en": "Background loading paused. Use Load earlier messages to continue."
+    "gui.transcript.earlier_mismatch": {
+      "en": "Couldn't continue scrollback."
+    },
+    "gui.transcript.retry": {
+      "en": "Retry"
+    },
+    "gui.transcript.reload_history": {
+      "en": "Reload history"
+    },
+    "gui.transcript.jump_latest": {
+      "en": "Jump to latest",
+      "zh": "跳转到最新消息"
     },
     "gui.transcript.load_earlier": {
       "en": "Load earlier messages",

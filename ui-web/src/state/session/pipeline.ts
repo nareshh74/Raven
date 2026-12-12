@@ -94,8 +94,10 @@ export function stream(frame: unknown): void {
   /* Holding a turn off screen: the frames are kept and replayed on the way
      back in, because nothing else has them. */
   if (rt.events) {
+    if (!ev.payload?.target && (ev.type === 'message.start' || ev.type === 'turn.started')) rt.parkedDone = false
     if (rt.events.length < BACKLOG_CAP) rt.events.push(ev)
-    if (ev.type === 'message.complete' || ev.type === 'error') {
+    if (!ev.payload?.target && (ev.type === 'message.complete' || ev.type === 'error')) {
+      rt.parkedDone = true
       const s = sess(rt.key)
       // This branch only ever runs for a conversation the reader is NOT looking
       // at, so a clean finish is news: hold the row on 'done' until they open

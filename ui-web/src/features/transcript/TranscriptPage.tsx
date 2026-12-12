@@ -20,7 +20,7 @@ import * as lang from '../../state/lang'
 import * as lightbox from '../../state/lightbox'
 import { open as openChip } from '../../state/proseChips'
 import * as reveal from '../../state/reveal'
-import { cached, cancel as cancelEarlier, currentGeneration as earlierGeneration, loadEarlier, needsPrefetch, snapshot as earlierSnapshot, subscribe as earlierSubscribe, viewed } from '../../state/session/earlier'
+import { canCompact, cancel as cancelEarlier, compactHistory, currentGeneration as earlierGeneration, reloadHistory, requestEarlier, retryEarlier, snapshot as earlierSnapshot, subscribe as earlierSubscribe } from '../../state/session/earlier'
 import { ds, sources } from '../../state/sources'
 import * as dag from '../dag/graph'
 import { getVersion as deliveriesVersion, humanSize, subscribe as deliveriesSubscribe } from '../workspace/deliveries'
@@ -28,7 +28,7 @@ import {
   fileKind, fileURL, openDelivery as wsOpenDelivery, openPath as wsOpenPath, thumbURL, versioned,
 } from '../workspace/store'
 import * as citations from './citations'
-import { endIndex, opens, startIndex } from './laneWindow'
+import { endIndex, opens, startIndex, WIDEN_TURNS } from './laneWindow'
 import { ProseBlocks } from './ProseBlocks'
 import * as store from './store'
 import * as tail from './tail'
@@ -141,10 +141,8 @@ function pinRow(el: HTMLElement | null, mutate: () => void): void {
   if (!el || !sc) { flushSync(mutate); return }
   const was = el.getBoundingClientRect().top
   flushSync(mutate)
-  const keep = sc.style.scrollBehavior
-  sc.style.scrollBehavior = 'auto'
-  sc.scrollTop += el.getBoundingClientRect().top - was
-  sc.style.scrollBehavior = keep
+  const shift = el.getBoundingClientRect().top - was
+  if (shift) tail.correctScroll(sc, sc.scrollTop + shift)
 }
 
 const onKeyToggle = (fn: () => void) => (e: KeyboardEvent): void => {
@@ -1746,7 +1744,7 @@ const ArtsView = memo(function ArtsView({ lane, seg }: { lane: Lane; seg: ArtsDa
   const shownDeliveries = seg.deliveriesOpen ? deliveries : deliveries.slice(0, DELIVERY_CAP)
   const deliveryRest = deliveries.length - shownDeliveries.length
   return (
-    <div className="arts">
+    <div className="arts" data-seg-id={seg.id}>
       {/* No heading over the files: each is a card of its own under the reply,
           and the cards are the list (Figma: Raven, the flattened layout). */}
       {deliveries.length ? <section className="asec deliveries" aria-label={t('gui.arts.delivered')}>
@@ -1982,8 +1980,9 @@ interface Anchor { row: Element; top: number }
    below move nothing. A fresh observer per window, because an observer reports
    only changes and an edge still within the margin after a widening would
    otherwise never report again. */
-function WindowEdge({ lane, side, at, anchor }: {
-  lane: Lane; side: 'top' | 'bottom'; at: number; anchor: { current: Anchor | null }
+function WindowEdge({ side, at, onEdge, mutating }: {
+  side: 'top' | 'bottom'; at: string; onEdge: (side: 'top' | 'bottom', near: boolean) => void
+  mutating: { current: boolean }
 }): ReactElement {
   const ref = useRef<HTMLDivElement | null>(null)
   useEffect(() => {
@@ -1991,20 +1990,22 @@ function WindowEdge({ lane, side, at, anchor }: {
     const scroll = document.getElementById('scroll')
     if (!edge || !scroll || typeof IntersectionObserver === 'undefined') return
     const io = new IntersectionObserver((entries) => {
-      if (!entries.some((entry) => entry.isIntersecting)) return
-      io.disconnect()
-      if (side === 'bottom') {
-        store.widenWindowDown(lane)
-        return
-      }
-      const row = edge.nextElementSibling
-      anchor.current = row ? { row, top: row.getBoundingClientRect().top } : null
-      store.widenWindow(lane)
+      if (mutating.current) return
+      onEdge(side, entries.some((entry) => entry.isIntersecting))
     }, { root: scroll, rootMargin: side === 'top' ? `${EDGE_MARGIN}px 0px 0px 0px` : `0px 0px ${EDGE_MARGIN}px 0px` })
     io.observe(edge)
     return () => io.disconnect()
-  }, [lane, side, at, anchor])
+  }, [side, at, onEdge, mutating])
   return <div ref={ref} className="transcript-edge" data-edge={side} aria-hidden="true" />
+}
+
+function compactLaneTail(lane: Lane): void {
+  if (!canCompact()) return
+  const dropped = store.compactToTail(lane)
+  if (dropped <= 0) return
+  const first = lane.segs[0]
+  const boundary = first && (first.kind === 'ask' || first.kind === 'sdlv') ? first.srcBoundary : undefined
+  compactHistory(dropped, boundary)
 }
 
 export function StageView({ lane }: { lane: Lane }): ReactElement {
@@ -2012,13 +2013,26 @@ export function StageView({ lane }: { lane: Lane }): ReactElement {
   const req = useSyncExternalStore((cb) => store.subscribe(lane, cb), () => lane.scrollReq)
   const from = lane.winFrom
   const anchor = useRef<Anchor | null>(null)
+  const isWindowMutatingRef = useRef(false)
+  const pendingTailCheckRef = useRef(false)
+  const nearTopRef = useRef(false)
+  const nearBottomRef = useRef(false)
+  const [nearTop, setNearTop] = useState(false)
+  const [awayFromBottom, setAwayFromBottom] = useState(false)
+  const lastDirection = useRef<'top' | 'bottom' | null>(null)
+  const underflowFilled = useRef(false)
+  const onEdgeRef = useRef<(side: 'top' | 'bottom', near: boolean) => void>(() => {})
+  const earlier = useSyncExternalStore(earlierSubscribe, earlierSnapshot)
   /* Tail-follow after the commit, so the new height is the one measured. A
      reader following the tail reads nothing above it, so a window grown that
      far goes back to the tail's here. */
   useEffect(() => {
     if (!lane.main) return
     tail.down()
-    if (tail.isStuck()) store.trimWindow(lane)
+    if (tail.isStuck() && lane.winTo === 0) {
+      compactLaneTail(lane)
+      store.trimWindow(lane)
+    }
   }, [lane, req])
   /* Before paint, so the turns mounted above the reader never show them a jump.
      Measured off the row rather than the scroll height: a browser that anchors
@@ -2029,97 +2043,172 @@ export function StageView({ lane }: { lane: Lane }): ReactElement {
     const held = anchor.current
     anchor.current = null
     const scroll = document.getElementById('scroll')
-    if (!held || !scroll || !held.row.isConnected) return
-    const shift = held.row.getBoundingClientRect().top - held.top
-    if (shift) scroll.scrollTo({ top: scroll.scrollTop + shift, behavior: 'instant' })
-  }, [lane, from])
+    if (held && scroll && held.row.isConnected) {
+      const shift = held.row.getBoundingClientRect().top - held.top
+      if (shift) tail.correctScroll(scroll, scroll.scrollTop + shift)
+    }
+    isWindowMutatingRef.current = false
+  }, [lane, from, lane.winTo, lane.listV])
+  useEffect(() => {
+    if (!pendingTailCheckRef.current) return
+    pendingTailCheckRef.current = false
+    const scroll = document.getElementById('scroll')
+    if (!lane.main || !scroll) return
+    const gap = scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight
+    setAwayFromBottom(gap >= 4)
+    if (lane.winTo === 0 && gap < 4) {
+      compactLaneTail(lane)
+      store.trimWindow(lane)
+    }
+  }, [lane, from, lane.winTo, lane.listV])
   useEffect(() => {
     const scroll = document.getElementById('scroll')
     if (!lane.main || !scroll) return
+    let top = scroll.scrollTop
     const atEnd = (): void => {
-      if (scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight < 4) store.trimWindow(lane)
+      if (tail.consumeCorrection(scroll) || isWindowMutatingRef.current) {
+        top = scroll.scrollTop
+        return
+      }
+      const prevDir = lastDirection.current
+      if (scroll.scrollTop !== top) lastDirection.current = scroll.scrollTop < top ? 'top' : 'bottom'
+      top = scroll.scrollTop
+      const prevFrom = lane.winFrom
+      const prevTo = lane.winTo
+      if (lastDirection.current && lastDirection.current !== prevDir) {
+        if (lastDirection.current === 'top' && nearTopRef.current) onEdgeRef.current('top', true)
+        if (lastDirection.current === 'bottom' && nearBottomRef.current) onEdgeRef.current('bottom', true)
+      }
+      if (isWindowMutatingRef.current || lane.winFrom !== prevFrom || lane.winTo !== prevTo) {
+        pendingTailCheckRef.current = true
+        return
+      }
+      const gap = scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight
+      setAwayFromBottom(gap >= 4)
+      if (lane.winTo === 0 && gap < 4) {
+        compactLaneTail(lane)
+        store.trimWindow(lane)
+      }
     }
     scroll.addEventListener('scroll', atEnd, { passive: true })
     return () => scroll.removeEventListener('scroll', atEnd)
   }, [lane])
   const start = startIndex(lane.segs, from)
   const end = endIndex(lane.segs, lane.winTo)
-  const earlier = useSyncExternalStore(earlierSubscribe, earlierSnapshot)
   useEffect(() => {
     if (!lane.main || !earlier.id || earlier.id !== currentSession()) return
     const id = earlier.id
     const gen = earlierGeneration()
     return () => { cancelEarlier(id, gen) }
   }, [lane, earlier.id])
-  useEffect(() => {
-    const scroll = document.getElementById('scroll')
-    if (!lane.main || !scroll || earlier.id !== currentSession()) return
-    const openings = lane.segs.filter(opens)
-    const offsets = cached(earlier.id)?.rows.flatMap((row, i) =>
-      row.role === 'user' && !row.mid_turn && (row.origin || row.delegated || (row.text && row.text.trim())) ? [i] : []) || []
-    const track = (): void => {
-      const top = scroll.getBoundingClientRect().top
-      const rows = scroll.querySelectorAll<HTMLElement>('[data-ask], [data-delivered]')
-      let index = -1
-      let firstAt = -1
-      let firstMatchedRow: HTMLElement | null = null
-      for (const row of rows) {
-        const id = Number(row.dataset.ask || row.dataset.delivered)
-        const at = openings.findIndex((seg) => seg.id === id)
-        if (at < 0) continue
-        if (firstAt < 0) {
-          firstAt = at
-          firstMatchedRow = row
-        }
-        const rect = row.getBoundingClientRect()
-        if (rect.top <= top + 1) {
-          index = at
-        } else {
-          break
-        }
-      }
-      if (index < 0 && firstAt >= 0) {
-        const firstTop = firstMatchedRow ? firstMatchedRow.getBoundingClientRect().top : top
-        if (firstTop > top + 1) {
-          const offsetBeforeFirst = offsets[firstAt] ?? 0
-          viewed(earlier.id, firstAt === 0 ? 0 : Math.max(0, offsetBeforeFirst - 1))
-          return
-        }
-        index = firstAt
-      }
-      const offset = index >= 0 ? offsets[index] : undefined
-      if (offset !== undefined) {
-        viewed(earlier.id, offset)
-        return
-      }
-      if (earlier.count > 0) viewed(earlier.id, 0)
+  const onEdge = (side: 'top' | 'bottom', near: boolean): void => {
+    if (side === 'top') {
+      nearTopRef.current = near
+      setNearTop(near)
+    } else {
+      nearBottomRef.current = near
     }
-    track()
-    scroll.addEventListener('scroll', track, { passive: true })
-    return () => scroll.removeEventListener('scroll', track)
-  }, [lane, lane.listV, earlier.id, earlier.count])
-  const showManualFallback = lane.main && earlier.has && earlier.id === currentSession()
-    && !earlier.busy && (earlier.failed || earlier.paused || (start === 0 && !needsPrefetch()))
+    if (!near || isWindowMutatingRef.current) return
+    const scroll = document.getElementById('scroll')
+    if (!scroll) return
+    // The opposite edge may enter the margin after a trim; only the reader
+    // changing direction can widen it back.
+    if (lastDirection.current && lastDirection.current !== side) return
+    if (!lastDirection.current && side === 'top' && scroll.scrollHeight > scroll.clientHeight + EDGE_MARGIN) return
+    const rect = scroll.getBoundingClientRect()
+    const protectedIds: number[] = []
+    const visibleIds: number[] = []
+    anchor.current = null
+    for (const row of scroll.querySelectorAll<HTMLElement>('#stage [data-seg-id], #stage [data-ask], #stage [data-delivered], #stage [data-answer]')) {
+      const box = row.getBoundingClientRect()
+      const id = Number(row.dataset.segId || row.dataset.ask || row.dataset.delivered || row.dataset.answer)
+      if (box.bottom > rect.top - scroll.clientHeight && box.top < rect.bottom + scroll.clientHeight) protectedIds.push(id)
+      if (box.bottom > rect.top && box.top < rect.bottom) visibleIds.push(id)
+      if (!anchor.current && box.bottom > rect.top && box.top < rect.bottom) anchor.current = { row, top: box.top }
+    }
+    const oldFrom = lane.winFrom; const oldTo = lane.winTo
+    isWindowMutatingRef.current = true
+    const widen = (ids: number[]): void => {
+      if (side === 'top') store.widenWindow(lane, ids)
+      else store.widenWindowDown(lane, ids)
+    }
+    widen(protectedIds)
+    // The padded offscreen buffer may pin a whole full window; the reader at an
+    // edge must still progress, so retry keeping only what is actually on screen.
+    if (oldFrom === lane.winFrom && oldTo === lane.winTo) widen(visibleIds)
+    if (oldFrom === lane.winFrom && oldTo === lane.winTo) {
+      isWindowMutatingRef.current = false
+      anchor.current = null
+    } else lastDirection.current = side
+    const remaining = lane.segs.slice(0, startIndex(lane.segs, lane.winFrom)).filter(opens).length
+    if (side !== 'top' || !lane.main || remaining > WIDEN_TURNS || earlier.id !== currentSession()) return
+    const underflow = scroll.scrollHeight <= scroll.clientHeight + EDGE_MARGIN
+    if (!lastDirection.current && underflow) {
+      if (underflowFilled.current) return
+      underflowFilled.current = true
+    } else if (!lastDirection.current) return
+    void requestEarlier()
+  }
+  onEdgeRef.current = onEdge
+  const jumpToLatest = (): void => {
+    // The button unmounts once the tail is shown; keep keyboard focus in the transcript.
+    const scroller = document.getElementById('scroll')
+    if (scroller && document.activeElement?.getAttribute('data-testid') === 'jump-to-latest') {
+      if (!scroller.hasAttribute('tabindex')) scroller.tabIndex = -1
+      scroller.focus({ preventScroll: true })
+    }
+    pendingTailCheckRef.current = false
+    lastDirection.current = 'bottom'
+    setAwayFromBottom(false)
+    tail.setStuck(true)
+    store.windowToTail(lane, true)
+    if (lane.main) compactLaneTail(lane)
+    store.trimWindow(lane)
+    tail.down()
+  }
+  useEffect(() => {
+    if (!nearTopRef.current || !lane.main || earlier.busy || earlier.failed || earlier.mismatch || !earlier.has) return
+    const remaining = lane.segs.slice(0, startIndex(lane.segs, lane.winFrom)).filter(opens).length
+    if (lastDirection.current === 'top' && remaining <= WIDEN_TURNS) void requestEarlier()
+  }, [lane, lane.listV, earlier.busy, earlier.failed, earlier.mismatch, earlier.has])
+  const ownsEarlier = lane.main && earlier.id === currentSession()
+  const showJumpLatest = lane.main && (lane.winTo > 0 || awayFromBottom)
+  // One bottom-jump affordance at a time: the legacy back-to-bottom arrow sits
+  // at the same offset as the pill, so it yields while the pill shows.
+  useLayoutEffect(() => {
+    if (!showJumpLatest) return
+    document.body.setAttribute('data-jump-latest', '')
+    return () => document.body.removeAttribute('data-jump-latest')
+  }, [showJumpLatest])
   return (
     <>
-      {lane.main && earlier.has && earlier.id === currentSession() && earlier.busy ? (
+      {ownsEarlier && earlier.busy && nearTop ? (
         <div className="transcript-earlier-status" role="status" aria-live="polite">
           {t('gui.transcript.loading_earlier')}
         </div>
       ) : null}
-      {lane.main && earlier.has && earlier.id === currentSession() && !earlier.busy && (earlier.failed || earlier.paused) ? (
+      {ownsEarlier && !earlier.busy && nearTop && (earlier.failed || (earlier.mismatch && start === 0)) ? (
         <div className="transcript-earlier-notice" role="status" aria-live="polite">
-          {t(earlier.failed ? 'gui.transcript.earlier_failed' : 'gui.transcript.earlier_paused')}
+          {t(earlier.failed ? 'gui.transcript.earlier_failed' : 'gui.transcript.earlier_mismatch')}
+          <button type="button" className="transcript-earlier" onClick={() => { void (earlier.mismatch ? reloadHistory() : retryEarlier()) }}>
+            {t(earlier.mismatch ? 'gui.transcript.reload_history' : 'gui.transcript.retry')}
+          </button>
         </div>
       ) : null}
-      {showManualFallback ? (
-        <button type="button" className="transcript-earlier" onClick={() => { void loadEarlier() }}>
-          {t('gui.transcript.load_earlier')}
+      {start > 0 || (ownsEarlier && earlier.has) ? <WindowEdge side="top" at={`${from}:${lane.listV}:${earlier.busy}`} onEdge={onEdge} mutating={isWindowMutatingRef} /> : null}
+      {stageRows(lane, start, end)}
+      {end < lane.segs.length ? <WindowEdge side="bottom" at={`${lane.winTo}:${lane.listV}`} onEdge={onEdge} mutating={isWindowMutatingRef} /> : null}
+      {showJumpLatest ? (
+        <button
+          type="button"
+          className="transcript-jump-latest"
+          data-testid="jump-to-latest"
+          aria-label={t('gui.transcript.jump_latest')}
+          onClick={jumpToLatest}
+        >
+          {t('gui.transcript.jump_latest')}
         </button>
       ) : null}
-      {start > 0 ? <WindowEdge lane={lane} side="top" at={from} anchor={anchor} /> : null}
-      {stageRows(lane, start, end)}
-      {end < lane.segs.length ? <WindowEdge lane={lane} side="bottom" at={lane.winTo} anchor={anchor} /> : null}
     </>
   )
 }

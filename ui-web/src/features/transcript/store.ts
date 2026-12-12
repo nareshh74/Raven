@@ -5,12 +5,14 @@ import { formatDuration } from '../../lib/duration'
 import * as hunks from '../../lib/hunks'
 import { readingImported } from '../../lib/imported'
 import { md, mdBlocks as blocksOf } from '../../lib/prose'
+import { rowSignature } from '../../state/session/earlier'
 import { ds, sources } from '../../state/sources'
 import { show as toast } from '../../state/toast'
 import { pane } from '../../state/wsPane'
 import * as dagNodes from '../dag/nodes'
 import * as deliveries from '../workspace/deliveries'
-import { mountedTurns, opens, revealWin, startIndex, TAIL_TURNS, tailFrom, TRIM_SLACK, WIDEN_TURNS, widenFrom, widenTo } from './laneWindow'
+import { clampWin, isMe, mountedMe, opens, revealWin, startIndex, TAIL_TURNS, tailFrom, TRIM_SLACK, widenWin } from './laneWindow'
+import * as tail from './tail'
 
 import type { SubagentRow } from '../../rpc/generated'
 import type { DeliveryRow } from '../workspace/types'
@@ -420,19 +422,45 @@ export function setWindow(lane: Lane, from: number, to: number): void {
   bumpList(lane)
 }
 
-export function widenWindow(lane: Lane): void {
-  setWindow(lane, widenFrom(lane.segs, lane.winFrom, WIDEN_TURNS), lane.winTo)
+export function widenWindow(lane: Lane, protectedIds: readonly number[] = []): void {
+  const win = widenWin(lane.segs, { from: lane.winFrom, to: lane.winTo }, 'top', protectedIds)
+  setWindow(lane, win.from, win.to)
 }
 
-export function widenWindowDown(lane: Lane): void {
-  setWindow(lane, lane.winFrom, widenTo(lane.segs, lane.winTo, WIDEN_TURNS))
+export function widenWindowDown(lane: Lane, protectedIds: readonly number[] = []): void {
+  const win = widenWin(lane.segs, { from: lane.winFrom, to: lane.winTo }, 'bottom', protectedIds)
+  setWindow(lane, win.from, win.to)
+}
+
+/** Return the discarded source-row count, retaining a complete tail turn.
+ *  Only valid when the window already reaches the real session tail (`winTo === 0`). */
+export function compactToTail(lane: Lane, keepRows = 400): number {
+  if (lane.winTo !== 0 || lane.running || lane.pendStep !== null) return 0
+  const count = lane.segs.reduce((n, seg) => Math.max(n, (seg.srcEnd ?? -1) + 1), 0)
+  if (count <= 1500) return 0
+  const boundary = Math.max(0, count - keepRows)
+  // A cut is safe only where no retained segment reaches back before it (a tool
+  // step whose call precedes a notice keeps its srcStart below the opener's).
+  const idx = lane.segs.findIndex((seg, i) => opens(seg) && seg.srcStart !== undefined && seg.srcStart >= boundary
+    && lane.segs.slice(i).every((r) => r.srcStart === undefined || r.srcStart >= seg.srcStart!))
+  if (idx <= 0) return 0
+  const dropped = lane.segs[idx]!.srcStart!
+  lane.segs = lane.segs.slice(idx)
+  for (const seg of lane.segs) {
+    if (seg.srcStart !== undefined) seg.srcStart -= dropped
+    if (seg.srcEnd !== undefined) seg.srcEnd -= dropped
+  }
+  lane.winFrom = tailFrom(lane.segs, TAIL_TURNS)
+  lane.winTo = 0
+  bumpList(lane)
+  return dropped
 }
 
 /* Only for a reader at the tail: what goes is above anything they are reading.
    A window short of the tail has no tail to be at. */
 export function trimWindow(lane: Lane): void {
   if (lane.winTo) return
-  if (mountedTurns(lane.segs, { from: lane.winFrom, to: 0 }) > TAIL_TURNS + TRIM_SLACK) {
+  if (mountedMe(lane.segs, startIndex(lane.segs, lane.winFrom), lane.segs.length) > TAIL_TURNS + TRIM_SLACK) {
     setWindow(lane, tailFrom(lane.segs, TAIL_TURNS), 0)
   }
 }
@@ -483,8 +511,9 @@ export function trimPrefix(lane: Lane, dropRowCount: number, maxSegs?: number): 
     }
   }
   lane.segs = kept
-  lane.winFrom = 0
-  lane.winTo = 0
+  const clamped = clampWin(lane.segs, { from: 0, to: 0 }, 'tail')
+  lane.winFrom = clamped.from
+  lane.winTo = clamped.to
   bumpList(lane)
   return { trimmed: true, aligned }
 }
@@ -498,8 +527,9 @@ export function trimOlder(lane: Lane, keepTurns = TAIL_TURNS, maxSegs?: number):
   }
   if (idx <= 0) return false
   lane.segs = lane.segs.slice(idx)
-  lane.winFrom = 0
-  lane.winTo = 0
+  const clamped = clampWin(lane.segs, { from: 0, to: 0 }, 'tail')
+  lane.winFrom = clamped.from
+  lane.winTo = clamped.to
   bumpList(lane)
   return true
 }
@@ -516,16 +546,27 @@ export function revealWindow(lane: Lane, id: number): void {
 /* A window short of the tail, for a reader going to it: the newest turns are
    mounted in its place, and the view is asked to follow them down again once
    they are drawn, since the height it would scroll to now is the old window's. */
-export function windowToTail(lane: Lane): void {
-  if (!lane.winTo) return
+export function windowToTail(lane: Lane, tighten = false): void {
+  if (!lane.winTo && !tighten) return
+  // shortcut: tailFrom keeps at least the last logical turn, so an active turn
+  // holding more than the budget is never split mid-turn.
   poke(lane)
   setWindow(lane, tailFrom(lane.segs, TAIL_TURNS), 0)
 }
 
 /* ── segment ops ───────────────────────────────────────────────────────── */
 
+let replaying = 0
+
 function push(lane: Lane, seg: Seg): void {
   lane.segs.push(seg)
+  // A bulk replay clamps once, where it picks its final window; every live
+  // append clamps, mid-turn questions included -- each is a mounted `.turn.me`.
+  if (!replaying && lane.main && isMe(seg) && lane.winTo === 0) {
+    const clamped = clampWin(lane.segs, { from: lane.winFrom, to: 0 }, tail.isStuck() ? 'tail' : 'head')
+    lane.winFrom = clamped.from
+    lane.winTo = clamped.to
+  }
   poke(lane)
   bumpList(lane)
 }
@@ -2138,6 +2179,47 @@ function mergeSeededDeliveries(
   return skipped
 }
 
+/* A page cut between an assistant's tool-call row and its result leaves the
+   mounted result step with no arguments. The call rows arriving above it give
+   them back, and pull the step's span up to the row that made the call. */
+function adoptPrependedCalls(segs: Seg[], messages: HistoryMessage[]): void {
+  const rows = new Map<string, { row: number; name: string; args: string }>()
+  messages.forEach((m, row) => {
+    if (m && m.role === 'assistant' && Array.isArray(m.tool_calls)) {
+      m.tool_calls.forEach((c) => rows.set(String(c.id || ''), { row, name: c.name || '', args: c.arguments || '{}' }))
+    }
+  })
+  if (!rows.size) return
+  const fix = (st: StepData): number | null => {
+    let low: number | null = null
+    for (const c of st.calls) {
+      const hit = c.callId ? rows.get(c.callId) : undefined
+      if (!hit) continue
+      let raw: unknown = {}
+      try { raw = JSON.parse(hit.args) || {} } catch { raw = {} }
+      const id = actId(hit.name || c.name, raw)
+      c.args = id.args
+      c.label = actLabel(id.name, id.args, c.display)
+      // A saved result diff outranks one derived from the arguments.
+      if (c.kind === 'plain' && c.hunk == null) c.hunk = hunkFor(id.name, id.args)
+      c.v += 1
+      st.v += 1
+      low = low === null ? hit.row : Math.min(low, hit.row)
+    }
+    if (low !== null) spanExtend(st, low)
+    return low
+  }
+  for (const s of segs) {
+    if (s.kind === 'step') fix(s)
+    else if (s.kind === 'fold') {
+      for (const st of s.steps) {
+        const low = fix(st)
+        if (low !== null) spanExtend(s, low)
+      }
+    }
+  }
+}
+
 export function prependHistory(lane: Lane, messages: HistoryMessage[]): void {
   if (!messages.length) return
   const prevSegs = lane.segs
@@ -2161,24 +2243,34 @@ export function prependHistory(lane: Lane, messages: HistoryMessage[]): void {
     agentKey: lane.agentKey, agentDrawn: 0, agentHold: null, agentTurn: startTurn, agentShut: lane.agentShut, agentStart: 0, liveFold: 0, running: false, empty: '',
   }
   history(scratch, messages, [], false, true, startTurn, false)
-  if (!scratch.segs.length) return
-  markRetainedSegs(scratch.segs)
-  mergeSeededDeliveries(prevDeliveries, scope, prevSegs, [...scratch.segs, ...prevSegs])
+  // Retained rows move down by the page size whether or not the page drew anything.
   for (const s of prevSegs) {
     if (s.srcStart !== undefined) s.srcStart += messages.length
     if (s.srcEnd !== undefined) s.srcEnd += messages.length
   }
+  adoptPrependedCalls(prevSegs, messages)
+  if (!scratch.segs.length) { if (prevSegs.length) bumpList(lane); return }
+  markRetainedSegs(scratch.segs)
+  mergeSeededDeliveries(prevDeliveries, scope, prevSegs, [...scratch.segs, ...prevSegs])
   markRetainedSegs(prevSegs)
   lane.segs = [...scratch.segs, ...prevSegs]
-  if (prevWinFrom) {
-    lane.winFrom = prevWinFrom
-    lane.winTo = prevWinTo
-  } else {
+  let nextFrom = prevWinFrom
+  if (!nextFrom) {
     const firstPrev = prevSegs[0]
-    const firstPrevOpen = firstPrev && opens(firstPrev) ? firstPrev : null
-    lane.winFrom = firstPrevOpen ? firstPrevOpen.id : 0
-    lane.winTo = prevWinTo
+    if (firstPrev && opens(firstPrev)) {
+      nextFrom = firstPrev.id
+    } else {
+      let lastScratchOpen = 0
+      for (let i = scratch.segs.length - 1; i >= 0; i -= 1) {
+        const s = scratch.segs[i]!
+        if (opens(s)) { lastScratchOpen = s.id; break }
+      }
+      nextFrom = lastScratchOpen === scratch.segs[0]?.id ? 0 : lastScratchOpen
+    }
   }
+  const clamped = clampWin(lane.segs, { from: nextFrom, to: prevWinTo }, 'head')
+  lane.winFrom = clamped.from
+  lane.winTo = clamped.to
   bumpList(lane)
 }
 
@@ -2245,6 +2337,23 @@ function deliverySignatureMap(
 }
 
 export function history(
+  lane: Lane,
+  messages: HistoryMessage[],
+  after: HistoryMessage[] = [],
+  preserveWindow = false,
+  recordDeliveries = true,
+  initialTurn?: number,
+  resetScope = true,
+): boolean {
+  replaying += 1
+  try {
+    return replayHistory(lane, messages, after, preserveWindow, recordDeliveries, initialTurn, resetScope)
+  } finally {
+    replaying -= 1
+  }
+}
+
+function replayHistory(
   lane: Lane,
   messages: HistoryMessage[],
   after: HistoryMessage[] = [],
@@ -2436,6 +2545,7 @@ export function history(
       for (let k = segLenBefore; k < lane.segs.length; k += 1) {
         const seg = lane.segs[k]!
         if (seg.srcStart === undefined) spanExtend(seg, i)
+        if (opens(seg) && seg.srcBoundary === undefined) seg.srcBoundary = rowSignature(m)
       }
     }
     if (m.role === 'user' && (m.origin || m.delegated)) {
@@ -2629,7 +2739,7 @@ export function history(
       if (originRow !== undefined) spanExtend(toolRun.seg, originRow)
       const hit = calls.get(String(m.tool_call_id || '')) || { name: '', args: null }
       const parts = callParts(hit.name || m.name || 'tool')
-      const h = toolRun.tool(parts.name, hit.args || null, parts.display || null)
+      const h = toolRun.tool(parts.name, hit.args || null, parts.display || null, m.tool_call_id)
       /* Before `done`, which is when a spawn card first has anything to resolve:
          the server stamps the run's task id on the result row it wrote the
          sentence for, and it is the only thread a restored card has back to the
@@ -2692,9 +2802,11 @@ export function history(
     if (oldOpenings.length) {
       const openings = lane.segs.filter(opens)
       const added = Math.max(0, openings.length - oldOpenings.length)
-      setWindow(lane, oldFrom < 0 && added === 0 ? 0 : openings[Math.max(0, oldFrom) + added]?.id || 0,
-        oldTo < 0 ? 0 : openings[oldTo + added]?.id || 0)
-    } else setWindow(lane, 0, 0)
+      const nextFrom = oldFrom < 0 && added === 0 ? 0 : openings[Math.max(0, oldFrom) + added]?.id || 0
+      const nextTo = oldTo < 0 ? 0 : openings[oldTo + added]?.id || 0
+      const clamped = clampWin(lane.segs, { from: nextFrom, to: nextTo }, 'head')
+      setWindow(lane, clamped.from, clamped.to)
+    } else setWindow(lane, tailFrom(lane.segs, TAIL_TURNS), 0)
     bumpList(lane)
   } else {
     if (preserveWindow && lane.main && prevDeliveries) mergeSeededDeliveries(prevDeliveries, deliveries.SESSION, prevSegs, lane.segs)

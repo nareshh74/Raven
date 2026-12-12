@@ -52,7 +52,7 @@ describe('settings root', () => {
     land!()
     await act(async () => { await opening })
     expect(document.querySelector('.settings-wait')).toBeNull()
-    expect(document.querySelectorAll('.settings-gen').length).toBe(2)
+    expect(document.querySelectorAll('.settings-gen').length).toBe(5)
     expect(document.querySelector('.settings-gen .settings-wbar')).toBeNull()
   })
 

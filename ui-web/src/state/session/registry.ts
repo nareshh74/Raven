@@ -21,7 +21,7 @@ import { plainTitle } from '../../features/rail/title'
 import { leaveDeletedSession } from '../../features/rail/wire'
 import { loadPermMode } from '../../features/settings/source'
 import { hostSegCount, killStatus, releaseLanes, status as transcriptStatus, stopStream, trimHost, trimHostPrefix } from '../../features/transcript/mount'
-import { renderHistory } from '../../features/transcript/source'
+import { historyVersion, prependHistory, preserveAnchor, renderHistory } from '../../features/transcript/source'
 import { wsOnHistory } from '../../features/workspace/record'
 import { wsSetRoot } from '../../features/workspace/source'
 import { loadDeliveries } from '../../features/workspace/store'
@@ -30,6 +30,7 @@ import { $ } from '../../lib/dom'
 import { isImportedKey } from '../../lib/imported'
 import { current as sessionCurrent, setCurrent as sessionSet } from '../../lib/session'
 import { gateway } from '../../rpc/gateway'
+import { connectRuntime as connectAutopilotRuntime } from '../autopilot'
 import { draw as drawBanner } from '../banner'
 import { clear as clearCtx } from '../ctxWindow'
 import { load as loadEffort } from '../effort'
@@ -40,7 +41,7 @@ import { clearStaged as clearStagedWorkdir } from '../workdir'
 import { reset as wsReset, setOpen as setWs } from '../ws'
 import { noteRow, pitch, readOnly, unpitch } from './conversation'
 import { applyUsage } from './ctxReport'
-import { cached, clearCursor, LOOKAHEAD, note as noteEarlier, onEvict, reconcile as reconcileEarlier, registerEvictionGuard as registerEarlierEvictionGuard, registerParkedIds as registerEarlierParkedIds, registerWeight as registerEarlierWeight, TAIL as EARLIER_TAIL, touch as touchEarlier } from './earlier'
+import { cached, clearCursor, connectHistoryView, leave as leaveEarlier, note as noteEarlier, onEvict, reconcile as reconcileEarlier, registerEvictionGuard as registerEarlierEvictionGuard, registerParkedIds as registerEarlierParkedIds, registerWeight as registerEarlierWeight, resumeEarlierDemand, TAIL as EARLIER_TAIL, touch as touchEarlier } from './earlier'
 import { drop as dropHeldHost, dropAll as dropHeldHosts } from './hosts'
 import { park, resume as resumeInPlace } from './residency'
 import { refreshDag, resume as resumeConversation } from './resume'
@@ -53,7 +54,12 @@ import type { SessRow } from '../../features/rail/types'
 const byKey = new Map<string, SessionRuntime>()
 const bySub = new Map<string, SessionRuntime>()
 
+connectAutopilotRuntime(viewRuntime)
+connectHistoryView({ busy: () => turn.busy(), version: historyVersion, render: renderHistory, prepend: prependHistory, preserveAnchor })
+turn.onIdle?.(resumeEarlierDemand)
+
 function hasInFlightTurn(rt: SessionRuntime): boolean {
+  if (rt.parkedDone) return false
   return (rt.events?.length ?? 0) > 0
     || rt.phase.phase !== 'idle' || rt.st !== null || rt.open.size > 0 || rt.holding
 }
@@ -359,6 +365,7 @@ export async function switchTo(s: SessRow, turnOver = false): Promise<void> {
      it asks for it, so it cannot tell a switch from the reconnect's reopen. */
   const leaving = activeRt
   park()
+  if (leaving?.key && !leaving.events && !hasInFlightTurn(leaving)) leaveEarlier(leaving.key)
   parkDraft(); loadDraft(s.id)
   const rt = ensure(s.id)
   adoptRuntime(rt)
@@ -420,7 +427,7 @@ export async function switchTo(s: SessRow, turnOver = false): Promise<void> {
     touchEarlier(s.id)
     const retained = cached(s.id)
     if (retained) {
-      noteEarlier(s.id, retained.rows.length, retained.has, retained.rows, retained.rows.length ? retained.oldest : undefined, LOOKAHEAD, retained.earlierRows ?? 0)
+      noteEarlier(s.id, retained.count, retained.has, retained.rows, retained.oldest)
     }
     /* Unconditional, where this used to claim the recorded subscription itself
        and fall back to subscribing when there was none: `subscribe` already
@@ -502,8 +509,7 @@ export async function switchTo(s: SessRow, turnOver = false): Promise<void> {
     const dagRuns = merged.rows
       .map((m) => (m && m.dag_run_id) || '')
       .filter((id): id is string => !!id)
-    const retainedEarlierRows = Math.max(0, merged.rows.length - fresh.length)
-    noteEarlier(s.id, merged.rows.length, merged.has, merged.rows, merged.oldest, LOOKAHEAD, retainedEarlierRows)
+    noteEarlier(s.id, merged.rows.length, merged.has, merged.rows, merged.oldest)
     if (merged.rows.length) {
       renderHistory(merged.rows)
       /* Rebuild what the panel can from the replay. Stored messages keep the
