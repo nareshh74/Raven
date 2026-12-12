@@ -40,7 +40,7 @@ def rows(tmp_path, monkeypatch):
 
 
 def _decide(monkeypatch, pick=None, reason=None, exc=None):
-    async def fake(binding, task, roster, names, info=None, **_):
+    async def fake(binding, task, candidates, info=None, **_):
         if info is not None:
             info.update(model="m1", latency_ms=1.0, confidence=0.9, fallback_reason=reason)
         if exc:
@@ -52,7 +52,7 @@ def _decide(monkeypatch, pick=None, reason=None, exc=None):
 
 async def _assign(requested, task="Plan a trip", names=NAMES, groups=None):
     assigned = await asg.assign_specialist(
-        Mock(), kind="spawn", call_id="c1", requested=requested, task_text=task, roster_text="r",
+        Mock(), kind="spawn", call_id="c1", requested=requested, task_text=task,
         names=names, groups=groups,
     )
     target, _ = assigned.dispatch(groups or {})
@@ -166,7 +166,7 @@ async def test_spawn_explicit_agent_bypasses_model(monkeypatch, rows, tmp_path):
 async def test_dag_nodes_call_model_and_fall_back(monkeypatch, rows):
     calls = []
 
-    async def fake(binding, task, roster, names, info=None, **_):
+    async def fake(binding, task, candidates, info=None, **_):
         calls.append(task)
         if "fail" in task:
             if info is not None:
@@ -177,7 +177,7 @@ async def test_dag_nodes_call_model_and_fall_back(monkeypatch, rows):
     monkeypatch.setattr(asg, "select_specialist_with_decision_model", fake)
     dag = SimpleNamespace(
         _active_decision_binding=lambda: Mock(),
-        _registry=SimpleNamespace(names=lambda: NAMES, roster_text=lambda: "r"),
+        _registry=SimpleNamespace(names=lambda: NAMES, descriptions=lambda: {}),
         _pinned_node_agent=lambda conv, inst: "DSH" if inst else None,
     )
     nodes = [

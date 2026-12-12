@@ -71,15 +71,24 @@ async def test_native_wire_dialects():
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
         transport = DecisionTransportContext(client, "https://gateway.invalid/v1", {}, "/classify", "alias")
-        request = DecisionRequest("skills", "query", "select", (DecisionCandidate("0", "actual", "description"),), 1, True, time.monotonic() + 2)
+        request = DecisionRequest("specialists", "Fix this repo", "select", (
+            DecisionCandidate("0", "actual", "Coding Pool: Code fixes, not read-only reviews"),
+        ), 1, True, time.monotonic() + 2)
         binding = ModelBinding(SimpleNamespace(), "opaque/alias")
         for dialect in ("criteria_map", "criteria_map_inline", "choices_array"):
             result = await get_decision_adapter(dialect).decide(binding, request, transport)
             assert result.selected_ids == ("0",)
-    assert isinstance(bodies[0]["questions"], dict)
-    assert "query" in bodies[1]["questions"]["q1"]["instructions"]
-    assert isinstance(bodies[2]["questions"], list)
-    assert bodies[2]["questions"][0]["choices"][0]["value"] == "0"
+    for body in bodies:
+        assert json.dumps(body).count("Fix this repo") == 1
+    assert "Fix this repo" in bodies[0]["input"]
+    assert "Fix this repo" in bodies[1]["questions"]["q1"]["instructions"]
+    assert "input" not in bodies[1]
+    assert "Fix this repo" in bodies[2]["input"]
+    for body in bodies[:2]:
+        assert "Coding Pool: Code fixes, not read-only reviews" in body["questions"]["q1"]["criteria"]["0"]
+    choice = bodies[2]["questions"][0]["choices"][0]
+    assert choice["value"] == "0"
+    assert "Coding Pool: Code fixes, not read-only reviews" in choice["description"]
     assert "actual" not in json.dumps(bodies)
 
 

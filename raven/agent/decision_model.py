@@ -6,7 +6,7 @@ import asyncio
 import json
 import re
 import time
-from collections.abc import Iterable, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Literal
 
@@ -273,15 +273,15 @@ async def select_skills_with_decision_model(
 
 
 async def select_specialist_with_decision_model(
-    binding: ModelBinding, task: str, roster_text: str, valid_names: Iterable[str], *,
+    binding: ModelBinding, task: str, candidates: Sequence[tuple[str, str]], *,
     timeout: float = 4.0, live_config: LiveConfig | None = None, info: dict | None = None,
 ) -> str | None:
-    names = list(dict.fromkeys(n for n in valid_names if isinstance(n, str) and n))
-    if not names:
+    descriptions = {name: desc for name, desc in candidates if isinstance(name, str) and name}
+    if not descriptions:
         return None
-    # The roster stays untrusted query context; only allowlisted indices can be returned.
     selected = await _decide(
-        binding, task + "\nSpecialist roster:\n" + roster_text,
-        [(name, name) for name in names], "specialists", 1, timeout, live_config, info,
+        binding, task,
+        [(name, f"{name}: {desc}" if desc else name) for name, desc in descriptions.items()],
+        "specialists", 1, timeout, live_config, info,
     )
     return selected[0] if selected else None

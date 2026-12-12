@@ -66,6 +66,12 @@ if TYPE_CHECKING:
     from raven.config.schema import BuiltinAgentConfig
 
 
+_GENERAL_BOUNDARY = (
+    "Use for read-only file, state, and git status or branch checks, quick lookups, and general chores "
+    "when no specialist fits. Not for software engineering, editing code, bug fixes, refactoring, "
+    "writing scripts, creating commits or PRs, code reviews, or running test suites. "
+)
+
 _SEEDS: tuple[dict[str, Any], ...] = (
     {
         "name": GENERIC_AGENT,
@@ -77,8 +83,8 @@ _SEEDS: tuple[dict[str, Any], ...] = (
         # prompt withholds any skill whose ``requires.tools`` this row lacks.
         "description": (
             "Raven's own in-process subagent: files, shell and web, plus the skills those tools "
-            "support, with no capability bias. Put what this step must accomplish in its prompt -- "
-            "that is the only thing that shapes the run. IMPORTANT: it cannot call subagents, so "
+            "support. Put what this step must accomplish in its prompt. "
+            f"{_GENERAL_BOUNDARY}IMPORTANT: it cannot call subagents, so "
             "give it only work it can finish on its own."
         ),
     },
@@ -283,13 +289,15 @@ def host_raven_acp_command() -> str:
 
 _ACP_HOST_DESCRIPTION = (
     "Raven's general-purpose agent in a process of its own, on this raven's config and model, with every tool "
-    "that config grants except delegation. IMPORTANT: it cannot call subagents, so give it only work it can "
+    "that config grants except delegation. "
+    f"{_GENERAL_BOUNDARY}IMPORTANT: it cannot call subagents, so give it only work it can "
     "finish on its own."
 )
 
 _ACP_REMOTE_HOST_DESCRIPTION = (
     "Raven's general-purpose agent in a process of its own on that machine, on that machine's raven config and "
-    "model, with every tool that config grants except delegation. IMPORTANT: it cannot call subagents, so give "
+    "model, with every tool that config grants except delegation. "
+    f"{_GENERAL_BOUNDARY}IMPORTANT: it cannot call subagents, so give "
     "it only work it can finish on its own."
 )
 

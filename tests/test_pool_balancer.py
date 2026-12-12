@@ -19,11 +19,47 @@ def test_five_then_six_fanout_spreads_groups():
     assert len(set(picks)) == 6
 
 
-def test_uneven_load_prefers_idle_group():
+def test_uneven_load_prefers_idle_harness():
     b = CodingPoolBalancer()
     b.reserve_pinned("Claude Code", "gh"); b.reserve_pinned("Claude Code", "gh")
     b.reserve_pinned("DSH", "vp")
-    assert b.reserve({"Codex": "gh", "DSH": "vp"})[0].harness == "DSH"
+    assert b.reserve({"Codex": "gh", "DSH": "vp"})[0].harness == "Codex"
+
+
+def test_fairness_with_tied_clock_and_persisted_state(monkeypatch, tmp_path):
+    from collections import Counter
+
+    monkeypatch.setattr(pb.time, "time_ns", lambda: 100)
+    groups = {"Claude Code": "github", "Codex": "github", "Hermes Agent": "github",
+              "GitHub Copilot": "copilot", "DSH": "versatile", "Raven-Code": "ghe"}
+    path = tmp_path / "state.json"
+    b = CodingPoolBalancer(path)
+    counts = Counter()
+    for i in range(120):
+        if i == 60:
+            b = CodingPoolBalancer(path)
+        lease, _ = b.reserve(groups)
+        counts[lease.harness] += 1
+        b.release(lease)
+    assert counts == {name: 20 for name in groups}
+    leases = [b.reserve(groups)[0] for _ in range(6)]
+    assert len({lease.harness for lease in leases}) == 6
+    assert len({lease.group for lease in leases[:4]}) == 4
+
+
+def test_pinned_recency_does_not_starve_other_harnesses():
+    groups = {"Claude Code": "github", "Codex": "github", "Hermes Agent": "github"}
+    b = CodingPoolBalancer()
+    picks = []
+    for _ in range(30):
+        before = b.snapshot()["last_group_ns"].copy()
+        pinned, _ = b.reserve_pinned("Claude Code", "github")
+        assert b.snapshot()["last_group_ns"] == before
+        b.release(pinned)
+        lease, _ = b.reserve(groups)
+        picks.append(lease.harness)
+        b.release(lease)
+    assert {"Codex", "Hermes Agent"} <= set(picks)
 
 
 def test_pinned_takes_lease_and_flags_cooldown():
@@ -91,6 +127,8 @@ def test_classify_outcome():
     out = classify_outcome(E())
     assert out.kind == OutcomeKind.GROUP_LIMIT and out.retry_after_s == 7
     assert classify_outcome(RuntimeError("tests failed: got 429 in output")).kind == OutcomeKind.TASK_FAIL
+    assert classify_outcome(RuntimeError("429 tests failed in provider module")).kind == OutcomeKind.TASK_FAIL
+    assert classify_outcome(AssertionError("test expected Unauthorized")).kind == OutcomeKind.TASK_FAIL
     assert classify_outcome(ConnectionError()).kind == OutcomeKind.HARNESS_FAULT
 
 
@@ -108,6 +146,59 @@ def test_acp_infra_errors_are_harness_faults():
         snap = b.snapshot()
         assert 0 < snap["harness_cool"][lease.harness] - time.time() <= 25
         assert not snap["group_cool"]
+
+
+@pytest.mark.parametrize(("code", "message", "data", "kind", "auth"), [
+    (429, "Internal error", None, OutcomeKind.GROUP_LIMIT, False),
+    (402, "Payment required", None, OutcomeKind.GROUP_LIMIT, False),
+    (401, "Internal error", None, OutcomeKind.HARNESS_FAULT, True),
+    (502, "Internal error", None, OutcomeKind.HARNESS_FAULT, False),
+    (-32603, "Gateway connection failed", None, OutcomeKind.HARNESS_FAULT, False),
+    (-32603, "Internal error", {"details": "not connected to any AI provider"}, OutcomeKind.HARNESS_FAULT, False),
+    (-32603, "Internal error", {"message": "unexpected status 401 Unauthorized"}, OutcomeKind.HARNESS_FAULT, True),
+    (-32603, "Internal error", {"details": {"code": 429}}, OutcomeKind.GROUP_LIMIT, False),
+    (-32603, "Internal error", {"details": {"code": "insufficient_quota"}}, OutcomeKind.GROUP_LIMIT, False),
+    (-32000, "Task failed", {"reason": "Provider rate limit reached"}, OutcomeKind.GROUP_LIMIT, False),
+    (-32000, "Task failed", {"error_code": "Quota exceeded"}, OutcomeKind.GROUP_LIMIT, False),
+    (-32000, "Task failed", {"type": "Invalid API key"}, OutcomeKind.HARNESS_FAULT, True),
+    (-32000, "Task failed", {"details": {"status": "billing"}}, OutcomeKind.GROUP_LIMIT, False),
+    (-32000, "Task failed", {"code": 502, "message": "quota exceeded"}, OutcomeKind.GROUP_LIMIT, False),
+    (-32603, "Provider rate limit reached", None, OutcomeKind.GROUP_LIMIT, False),
+    (-32603, "Internal error", {"details": {"code": 504}}, OutcomeKind.HARNESS_FAULT, False),
+    (-32000, "Task failed", {"details": "429 tests failed in provider module"}, OutcomeKind.TASK_FAIL, False),
+    (-32099, "turn_failed", None, OutcomeKind.HARNESS_FAULT, False),
+    ("-32099", "turn_failed", None, OutcomeKind.HARNESS_FAULT, False),
+    (-32603, "Internal error", None, OutcomeKind.HARNESS_FAULT, False),
+    (-32603, "Internal error", {"details": "502 Bad Gateway"}, OutcomeKind.HARNESS_FAULT, False),
+    (-32000, "500 Internal Server Error", None, OutcomeKind.HARNESS_FAULT, False),
+    (-32000, "502 Bad Gateway", None, OutcomeKind.HARNESS_FAULT, False),
+    (-32000, "503 Service Unavailable", None, OutcomeKind.HARNESS_FAULT, False),
+    (-32000, "504 Gateway Timeout", None, OutcomeKind.HARNESS_FAULT, False),
+    (-32000, "529 Overloaded", None, OutcomeKind.HARNESS_FAULT, False),
+    (-32000, "failure", {"http_status": 529}, OutcomeKind.HARNESS_FAULT, False),
+    (-32603, "Internal error", {"details": {"status": 401, "http_status": 429}}, OutcomeKind.GROUP_LIMIT, False),
+    (-32603, "Internal error", {"details": {"status": 401, "http_status": 502}}, OutcomeKind.HARNESS_FAULT, True),
+    (-32000, "Task failed", {"message": "test expected Unauthorized"}, OutcomeKind.TASK_FAIL, False),
+    (-32000, "rate limit tests failed", None, OutcomeKind.TASK_FAIL, False),
+    (-32000, "Task failed", {"details": "test expected invalid API key and quota exceeded"}, OutcomeKind.TASK_FAIL, False),
+])
+def test_acp_remote_error_classification(code, message, data, kind, auth):
+    from raven.acp_client.protocol import AcpRemoteError
+
+    try:
+        try:
+            raise AcpRemoteError("request", code, message, data)
+        except AcpRemoteError as exc:
+            raise RuntimeError("wrapper") from exc
+    except RuntimeError as exc:
+        outcome = classify_outcome(exc)
+    assert outcome.kind == kind and outcome.is_auth_fault == auth
+    b = CodingPoolBalancer()
+    lease, _ = b.reserve({"A": "g"})
+    b.release(lease, outcome)
+    snapshot = b.snapshot()
+    assert ("g" in snapshot["group_cool"]) == (kind == OutcomeKind.GROUP_LIMIT)
+    assert ("A" in snapshot["harness_cool"]) == (kind == OutcomeKind.HARNESS_FAULT)
 
 
 def _schema_enum(spawn_stub, dag_stub):
@@ -152,7 +243,7 @@ def test_pool_name_reserved():
 
 def _run(requested, groups, binding=None):
     return asyncio.run(assignment.assign_specialist(
-        binding, kind="spawn", call_id="c", requested=requested, task_text="t", roster_text="",
+        binding, kind="spawn", call_id="c", requested=requested, task_text="t",
         names=[*G, "Raven-Research"], groups=groups))
 
 
@@ -197,8 +288,7 @@ def test_classify_canonical_llm_error_categories():
 
 
 @pytest.mark.asyncio
-async def test_stage1_collapses_pool_members_from_format_agent_listing(monkeypatch, tmp_path):
-    from raven.agent.subagent.backends import AgentMeta, format_agent_listing
+async def test_stage1_collapses_pool_members_into_one_described_candidate(monkeypatch, tmp_path):
 
     monkeypatch.setattr(assignment, "_telemetry_path", lambda: tmp_path / "u.jsonl")
     monkeypatch.setenv("RAVEN_HOME", str(tmp_path))
@@ -206,28 +296,20 @@ async def test_stage1_collapses_pool_members_from_format_agent_listing(monkeypat
 
     captured = {}
 
-    async def fake_select(binding, task, roster_text, candidates, info=None, **_):
-        captured["roster_text"] = roster_text
-        captured["candidates"] = list(candidates)
+    async def fake_select(binding, task, candidates, info=None):
+        captured.update(task=task, candidates=candidates)
         return CODING_POOL_NAME
 
     monkeypatch.setattr(assignment, "select_specialist_with_decision_model", fake_select)
-    metas = [
-        AgentMeta("Claude Code", "claude desc", True, True),
-        AgentMeta("Codex", "codex desc", True, True),
-        AgentMeta("Raven-Research", "research desc", False, True),
-    ]
-    roster = format_agent_listing(metas)
+    descriptions = {"Claude Code": "claude desc", "Codex": "codex desc", "Raven-Research": "research desc"}
     a = await assignment.assign_specialist(
         object(), kind="spawn", call_id="c1", requested="auto", task_text="fix bug",
-        roster_text=roster, names=[m.name for m in metas],
+        names=list(descriptions),
         groups={"Claude Code": "gh", "Codex": "gh"},
+        descriptions=descriptions,
     )
-    assert captured["candidates"] == ["Raven-Research", CODING_POOL_NAME]
-    assert "Claude Code" not in captured["roster_text"]
-    assert "Codex" not in captured["roster_text"]
-    assert CODING_POOL_NAME in captured["roster_text"]
-    assert "Raven-Research" in captured["roster_text"]
+    assert captured["task"] == "fix bug"
+    assert captured["candidates"] == [("Raven-Research", "research desc"), (CODING_POOL_NAME, CODING_POOL_DESCRIPTION)]
     assert a.target == CODING_POOL_NAME
 
 
@@ -351,7 +433,7 @@ async def test_dag_resolver_abort_cancels_siblings_and_leaks_zero_leases(monkeyp
     pb.reset_coding_pool_balancer()
     cancelled = asyncio.Event()
 
-    async def fake_select(binding, task, roster, names, info=None, **_):
+    async def fake_select(binding, task, candidates, info=None, **_):
         if "boom" in task:
             raise asyncio.CancelledError()
         try:
@@ -363,7 +445,7 @@ async def test_dag_resolver_abort_cancels_siblings_and_leaks_zero_leases(monkeyp
     monkeypatch.setattr(assignment, "select_specialist_with_decision_model", fake_select)
     dag = SimpleNamespace(
         _active_decision_binding=lambda: object(),
-        _registry=SimpleNamespace(names=lambda: ["Claude Code", "DSH"], roster_text=lambda: "r"),
+        _registry=SimpleNamespace(names=lambda: ["Claude Code", "DSH"], descriptions=lambda: {}),
         _pinned_node_agent=lambda conv, inst: None,
         _pool_groups=lambda names: {"Claude Code": "gh", "DSH": "vp"},
     )
@@ -411,13 +493,13 @@ async def test_dag_resolve_defers_dependent_node_leases_and_cancels_cleanly(monk
     monkeypatch.setenv("RAVEN_HOME", str(tmp_path))
     pb.reset_coding_pool_balancer()
 
-    async def fake_select(binding, task, roster, names, info=None, **_):
+    async def fake_select(binding, task, candidates, info=None, **_):
         return CODING_POOL_NAME
 
     monkeypatch.setattr(assignment, "select_specialist_with_decision_model", fake_select)
     dag = SimpleNamespace(
         _active_decision_binding=lambda: object(),
-        _registry=SimpleNamespace(names=lambda: ["Claude Code", "DSH"], roster_text=lambda: "r"),
+        _registry=SimpleNamespace(names=lambda: ["Claude Code", "DSH"], descriptions=lambda: {}),
         _pinned_node_agent=lambda conv, inst: None,
         _pool_groups=lambda names: {"Claude Code": "gh", "DSH": "vp"},
     )
@@ -494,16 +576,10 @@ def test_classify_infra_errors_vs_task_failures():
     assert classify_outcome("stdout contains 429").kind == OutcomeKind.TASK_FAIL
 
 
-def test_collapse_roster_strips_colon_prefixed_members():
-    text = "- Codex: coder\n- Claude Code: coder\n- Other: keep\nHermes Agent: x"
-    out = assignment._collapse_roster_text(text, {"Codex": "a", "Claude Code": "a", "Hermes Agent": "b"}, "VIRT")
-    assert out.splitlines() == ["- Other: keep", "VIRT"]
-
-
 def test_binding_none_with_pool_still_routes_to_pool():
     a = asyncio.run(assignment.assign_specialist(
         None, kind="spawn", call_id="c", requested="auto", task_text="t",
-        roster_text="- Codex: x", names=["Codex", "DSH"], groups={"Codex": "a", "DSH": "b"},
+        names=["Codex", "DSH"], groups={"Codex": "a", "DSH": "b"},
     ))
     assert a.target == CODING_POOL_NAME
 
@@ -598,7 +674,7 @@ async def test_dag_resolve_binding_none_pool_active(tmp_path, monkeypatch):
     def mk(g):
         return SimpleNamespace(
             _active_decision_binding=lambda: None,
-            _registry=SimpleNamespace(names=lambda: list(groups), roster_text=lambda: "r"),
+            _registry=SimpleNamespace(names=lambda: list(groups), descriptions=lambda: {}),
             _pinned_node_agent=lambda c, i: None,
             _pool_groups=lambda names: g,
         )

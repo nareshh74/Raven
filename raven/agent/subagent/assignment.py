@@ -96,28 +96,10 @@ def _reason(info: dict, chosen: str | None) -> str:
     return "invalid" if raw == "invalid_output" else "error"
 
 
-def _collapse_roster_text(roster_text: str, groups: dict[str, str], virtual: str) -> str:
-    if "\n" in roster_text:
-        kept = [
-            line for line in roster_text.splitlines()
-            if not any(
-                line.lstrip().startswith((f"- {name} ", f"- {name}(", f"- {name}:", f"{name}:", f"{name} [", f"{name} ("))
-                or line.strip() == name
-                for name in groups
-            )
-        ]
-        return "\n".join([*kept, virtual])
-    kept = [
-        part for part in (p.strip() for p in roster_text.split(";"))
-        if part and not any(part == name or part.startswith((f"{name} [", f"{name} (", f"{name}:")) for name in groups)
-    ]
-    return "; ".join([*kept, virtual])
-
-
 async def assign_specialist(
     binding: Any, *, kind: str, call_id: str, requested: str | None, task_text: str,
-    roster_text: str, names: Sequence[str], groups: dict[str, str] | None = None,
-    pinned: str | None = None,
+    names: Sequence[str], groups: dict[str, str] | None = None,
+    pinned: str | None = None, descriptions: dict[str, str] | None = None,
 ) -> Assignment:
     """Resolve the semantic role without acquiring a lease."""
     groups = groups or {}
@@ -128,18 +110,18 @@ async def assign_specialist(
             "decision_pick": None, "confidence": None, "latency_ms": 0,
             "flag": "instance_pinned" if pinned else _flag(requested),
         })
-    candidates = names
+    descriptions = descriptions or {}
+    candidates = [(name, descriptions.get(name, "")) for name in names]
     if len(groups) >= 2:
-        candidates = [name for name in names if name not in groups] + [CODING_POOL_NAME]
-        from raven.agent.subagent.backends import AgentMeta, format_agent_listing
-
-        virtual = format_agent_listing([AgentMeta(CODING_POOL_NAME, CODING_POOL_DESCRIPTION, False, True)])
-        roster_text = _collapse_roster_text(roster_text, groups, virtual)
+        candidates = [(name, desc) for name, desc in candidates if name not in groups]
+        candidates.append((CODING_POOL_NAME, CODING_POOL_DESCRIPTION))
     info: dict = {}
     started = time.monotonic()
     error = False
     try:
-        chosen = await select_specialist_with_decision_model(binding, task_text, roster_text, candidates, info=info) if binding else None
+        chosen = await select_specialist_with_decision_model(
+            binding, task_text, candidates, info=info,
+        ) if binding else None
     except asyncio.CancelledError:
         raise
     except Exception:  # noqa: BLE001
@@ -148,7 +130,7 @@ async def assign_specialist(
     latency = info.get("latency_ms")
     if latency is None:
         latency = round((time.monotonic() - started) * 1000, 2)
-    valid = chosen in candidates or (chosen is not None and chosen in groups)
+    valid = any(chosen == name for name, _ in candidates) or (chosen is not None and chosen in groups)
     reason = None if valid else "error" if error else _reason(info, chosen)
     if groups and (requested == CODING_POOL_NAME or chosen == CODING_POOL_NAME or chosen in groups or not valid):
         final = CODING_POOL_NAME

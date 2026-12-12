@@ -1589,7 +1589,7 @@ class SubAgentDagTool(Tool):
         groups = pool_groups(enabled_names) if pool_groups and enabled_names and not getattr(self, "_worker_table_for", lambda: None)() else {}
         if (binding is None and not groups) or not enabled_names:
             return nodes
-        roster_text = self._registry.roster_text()
+        descriptions = self._registry.descriptions()
         resolved: list[dict] = list(nodes)
         pending: list[tuple[int, dict, str, str | None, str, str | None]] = []
         for idx, raw in enumerate(nodes):
@@ -1615,8 +1615,8 @@ class SubAgentDagTool(Tool):
             async with sem:
                 return await assign_specialist(
                     binding, kind="dag_node", call_id=node_id, requested=requested,
-                    task_text=task_text, roster_text=roster_text, names=enabled_names,
-                    groups=groups, pinned=pinned,
+                    task_text=task_text, names=enabled_names,
+                    groups=groups, pinned=pinned, descriptions=descriptions,
                 )
 
         # Stage 1 may await; cancel and drain all resolver tasks on failure or cancellation

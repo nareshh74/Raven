@@ -18,10 +18,16 @@ from email.utils import parsedate_to_datetime
 from enum import Enum
 from pathlib import Path
 
+from raven.acp_client.protocol import AcpRemoteError
+
 CODING_POOL_NAME = "Coding Pool"
 CODING_POOL_DESCRIPTION = (
-    "General-purpose software engineering, coding, debugging, refactoring, code review, test execution, "
-    "and repository implementation specialist operating in the workspace; backend harness is selected automatically."
+    "Software engineering in the workspace: code changes, bug fixes, refactoring, scripts, repository "
+    "implementation and configuration, technical docs, creating commits or shipping pull requests, including docs-only PRs. "
+    "Not for read-only repository or git status checks. Use Raven-CodeReviewer for read-only code review "
+    "and Raven-CodeTester for standalone test or build runs. "
+    "Use other specialists for research, general prose, nontechnical documentation, or advice. "
+    "The backend harness is selected automatically."
 )
 CODING_POOL_GUIDANCE = "Pass 'auto' by default for unnamed coding tasks. Name a harness only if the user requests it."
 AUTO_SUBAGENTS = (None, "", "auto", CODING_POOL_NAME)
@@ -71,11 +77,39 @@ def _signals(error):
         body = getattr(error, "body", None) or getattr(error, "data", None)
         if isinstance(body, dict):
             body = body.get("error", body)
-        code = (body.get("code") or body.get("type")) if isinstance(body, dict) else getattr(error, "code", None)
+        code = (body.get("code") or body.get("type")) if isinstance(body, dict) else None
+        code = code or getattr(error, "code", None)
         status = getattr(error, "status_code", None) or getattr(response, "status_code", None)
-        status = status or (code if str(code) in {"402", "403", "429"} else None)
+        status = status or (code if str(code) in {"401", "402", "403", "429", "500", "502", "503", "504", "529"} else None)
         retry = getattr(error, "retry_after", None) or headers.get("Retry-After") or headers.get("retry-after")
         yield error, int(status) if str(status).isdigit() else None, str(code or "").casefold(), _retry_after(retry)
+        if isinstance(error, AcpRemoteError):
+            pending = [(error.code, "code"), (error.message, "message"), (error.data, "")]
+            texts = []
+            has_status = str(status) in {"401", "402", "403", "429"} or (str(status).isdigit() and 500 <= int(status) < 600)
+            while pending:
+                value, field = pending.pop()
+                if isinstance(value, dict):
+                    pending.extend((value[key], key) for key in ("error", "details", "message", "reason", "code", "type", "status", "status_code", "http_status", "error_code") if key in value)
+                elif isinstance(value, (str, int)):
+                    text = str(value).casefold()
+                    matches = re.findall(
+                        r"(?:^(?=\d{3}$)|\b(?:http(?:/\d(?:\.\d)?)?(?:\s+(?:error|status))?|status(?:\s+code)?)\s*[:=]?\s*)"
+                        r"(401|402|403|429|5\d\d)\b", text,
+                    )
+                    matches += re.findall(r"\b(500|502|503|504|529)\s+(?:internal server error|bad gateway|service unavailable|gateway timeout|overloaded)\b", text)
+                    for match in matches:
+                        has_status = True
+                        yield error, int(match), "", None
+                    texts.append((text, field))
+            for text, field in texts:
+                if str(error.code) in {"-32603", "-32099"} or has_status or field in {"code", "type", "status", "status_code", "http_status", "error_code", "reason"}:
+                    if re.search(r"\b(?:rate[ _-]limit(?:ed)?|too many requests|insufficient[ _-]quota|quota[ _-]exceeded|billing|payment[ _-]required|insufficient[ _-]credits?)\b", text):
+                        yield error, None, "rate_limit", None
+                    if re.search(r"\b(?:unauthorized|invalid[ _-]api[ _-]key|auth(?:entication)?[ _-](?:error|failed|failure))\b", text):
+                        yield error, None, "auth", None
+            if str(error.code) in {"-32603", "-32099"}:
+                yield error, 500, "", None
         error = error.__cause__ or (None if error.__suppress_context__ else error.__context__)
 
 
@@ -95,7 +129,7 @@ def classify_outcome(error=None, *, duration_s: float | None = None, is_infra: b
         return Outcome(OutcomeKind.GROUP_LIMIT, next((retry for *_, retry in signals if retry is not None), None))
     auth = {"auth", "authentication", "permission_denied", "auth_error"}
     if (category in auth or types & {"AuthenticationError", "PermissionDeniedError", "MissingCredentialsError"}
-        or any(status == 403 or code in auth for _, status, code, _ in signals)):
+        or any(status in (401, 403) or code in auth for _, status, code, _ in signals)):
         return Outcome(OutcomeKind.HARNESS_FAULT, is_auth_fault=True)
     if (category in {
             "server", "server_error", "transient", "timeout", "first_byte_timeout",
@@ -127,6 +161,10 @@ class CodingPoolBalancer:
     def _cool_end(self, harness: str, group: str) -> float:
         return max(self._group_cool.get(group, 0), self._harness_cool.get(harness, 0))
 
+    def _tick(self) -> int:
+        return max(time.time_ns(), max(self._last_group_ns.values(), default=0) + 1,
+                   max(self._last_harness_ns.values(), default=0) + 1)
+
     def _reap(self) -> None:
         now = time.monotonic()
         self._leases = {key: lease for key, lease in self._leases.items() if lease.expires_at_mono > now}
@@ -134,12 +172,15 @@ class CodingPoolBalancer:
         for group, deadline in list(self._group_cool.items()):
             if deadline <= wall:
                 del self._group_cool[group]
-                self._last_group_ns[group] = time.time_ns()
+                self._last_group_ns[group] = self._tick()
         self._harness_cool = {key: deadline for key, deadline in self._harness_cool.items() if deadline > wall}
 
-    def _reserve(self, harness: str, group: str, ttl: float) -> Lease:
+    def _reserve(self, harness: str, group: str, ttl: float, *, pinned: bool = False) -> Lease:
         self._next_id += 1
-        self._last_group_ns[group] = self._last_harness_ns[harness] = time.time_ns()
+        tick = self._tick()
+        self._last_harness_ns[harness] = tick
+        if not pinned:
+            self._last_group_ns[group] = tick
         lease = Lease(self._next_id, harness, group, "pending", time.monotonic() + ttl)
         self._leases[lease.lease_id] = lease
         self._save()
@@ -155,8 +196,8 @@ class CodingPoolBalancer:
             eligible = [name for name, group in harness_to_group.items() if not self._cool_end(name, group)]
             if eligible:
                 name = min(eligible, key=lambda name: (
-                    groups[harness_to_group[name]], harnesses[name],
-                    self._last_group_ns.get(harness_to_group[name], 0), self._last_harness_ns.get(name, 0),
+                    harnesses[name], groups[harness_to_group[name]],
+                    self._last_harness_ns.get(name, 0), self._last_group_ns.get(harness_to_group[name], 0),
                 ))
             else:
                 name = min(harness_to_group, key=lambda name: (
@@ -171,7 +212,7 @@ class CodingPoolBalancer:
             cooled = bool(self._cool_end(harness, group))
             if cooled:
                 _LOG.warning("Honoring coding pool pick during cooldown: harness=%s group=%s", harness, group)
-            return self._reserve(harness, group, pending_ttl_s), cooled
+            return self._reserve(harness, group, pending_ttl_s, pinned=True), cooled
 
     def activate(self, lease: Lease, *, active_ttl_s: float = 7200) -> None:
         with self._lock:
@@ -199,7 +240,7 @@ class CodingPoolBalancer:
                 ttl = min(1800.0, max(5.0, base, outcome.retry_after_s or 0.0)) * random.uniform(1.0, 1.2)
                 ttl = max(ttl, outcome.retry_after_s or 0.0)
                 self._group_cool[lease.group] = max(self._group_cool.get(lease.group, 0), now + ttl)
-                self._last_group_ns[lease.group] = time.time_ns()
+                self._last_group_ns[lease.group] = self._tick()
             elif outcome.kind == OutcomeKind.HARNESS_FAULT:
                 ttl = 180 if outcome.is_auth_fault else 20
                 self._harness_cool[lease.harness] = max(self._harness_cool.get(lease.harness, 0), now + ttl)
