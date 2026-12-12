@@ -12,11 +12,15 @@
  * would go on passing after the shipped one changed.
  */
 
-import { describe, expect, it } from 'vitest'
+import { beforeAll, describe, expect, it } from 'vitest'
 
 import { fakeGateway, loadPart } from '../../../scripts/module-harness.mjs'
 
 import type { Sources } from '../sources'
+
+/* The harness loads this graph cold; the first test of the file paid that inside
+   its own 5 s budget and timed out under parallel workers. */
+beforeAll(async () => { await import('./runtime'); await import('./stages'); await import('./pipeline'); await import('./registry') }, 60_000)
 
 type Pipeline = typeof import('./pipeline')
 
