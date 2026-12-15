@@ -1445,9 +1445,7 @@ class SubAgentDagTool(Tool):
         auto_note = ""
         if not table and self._active_decision_binding() is not None:
             auto_note = (
-                " Specialist auto-routing is on: omit a node's `subagent` (or pass 'auto') and the "
-                "decision model picks the specialist. Name one only when the user asked for that "
-                "agent or the node resumes an existing `instance`."
+                f" Specialist auto-routing is on for node selection. {CODING_POOL_GUIDANCE}"
             )
         guide = ""
         if self._guide_skill_id:
@@ -1674,8 +1672,7 @@ class SubAgentDagTool(Tool):
         table = self._worker_table_for()
         names = table.labels() if table else self._registry.names()
         pool_groups = getattr(self, "_pool_groups", None)
-        auto_routing = not table and (self._active_decision_binding() is not None
-                                      or bool(pool_groups and names and pool_groups(names)))
+        auto_routing = not table and self._active_decision_binding() is not None
         if names:
             subagent = schema["properties"]["subagent"]
             if table:
@@ -1691,6 +1688,11 @@ class SubAgentDagTool(Tool):
                     f"{CODING_POOL_GUIDANCE}"
                 )
                 schema["required"] = [field for field in schema["required"] if field != "subagent"]
+            elif pool_groups and pool_groups(names):
+                subagent["enum"] = [CODING_POOL_NAME, *names]
+                subagent["description"] += (
+                    f" Pass '{CODING_POOL_NAME}' for new coding nodes; name the owning specialist for domain nodes."
+                )
             else:
                 subagent["enum"] = names
         return schema

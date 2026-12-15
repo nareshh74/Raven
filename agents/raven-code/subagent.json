@@ -1,8 +1,8 @@
 {
   "name": "Raven-Code",
   "kind": "acp",
-  "description": "A powerful coding agent that can write, run and debug code on this host, then report what it did. Use it for a fix, a small feature, a script, or a failing test. IMPORTANT: it edits your files for real, and nothing locks the checkout: when several Raven-Code tasks run at the same time against one working directory, give each task its own set of files and say so in its prompt; a session is told when others are working beside it.",
-  "owns": "owns coding: writing, running or debugging code. Do not write the code yourself.",
+  "description": "A powerful coding agent that writes, runs and debugs code in its workspace, then reports what it did. Use it for a fix, a small feature, or a script; tests validate its own code changes only. IMPORTANT: it edits your files for real, and nothing locks the checkout: when several Raven-Code tasks run at the same time against one working directory, give each task its own set of files and say so in its prompt; a session is told when others are working beside it. Not for standalone code review (use Raven-CodeReviewer), standalone test/verification runs (use Raven-CodeTester), or non-coding domain tasks.",
+  "owns": "coding tasks as a peer in the coding pool; prefer subagent='auto' unless the user names this harness. Tests validate its own code changes only.",
   "enabled": true,
   "command": "{PYTHON} {SUBAGENT_DIR}/run.py --acp",
   "cwd": "{SUBAGENT_DIR}",

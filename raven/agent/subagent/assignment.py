@@ -132,7 +132,7 @@ async def assign_specialist(
         latency = round((time.monotonic() - started) * 1000, 2)
     valid = any(chosen == name for name, _ in candidates) or (chosen is not None and chosen in groups)
     reason = None if valid else "error" if error else _reason(info, chosen)
-    if groups and (requested == CODING_POOL_NAME or chosen == CODING_POOL_NAME or chosen in groups or not valid):
+    if groups and (requested == CODING_POOL_NAME or chosen == CODING_POOL_NAME or chosen in groups):
         final = CODING_POOL_NAME
     else:
         final = chosen if valid else GENERIC_AGENT if GENERIC_AGENT in names else None

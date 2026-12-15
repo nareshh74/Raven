@@ -512,7 +512,15 @@ def _delegation_block(
     # in a process launched to do one task (a product agent included), whatever tools it holds.
     if not worker_table and not is_subagent_process():
         lines.append(f"- `{GENERIC_AGENT}` {GENERIC_OWNS}")
-    return "\n## Delegation\n\nThese sub-agents own their kind of work:\n" + "\n".join(lines) + "\n\n"
+    policy = "" if worker_table else (
+        'Only coding tasks are distributed across Coding Pool (`subagent="auto"`).\n'
+        "Domain tasks go to their owning specialist: code/PR review to `Raven-CodeReviewer`, standalone "
+        "testing/verification to `Raven-CodeTester`, trading to `Raven-Trader`, research to `Raven-Research`, "
+        "marketing/selling to `Raven-Marketer`, and other domains to their owners. Another specialist or harness "
+        "may also handle a domain task for multiple perspectives or fallback only if its owning domain specialist "
+        "is leveraged at least once.\n"
+    )
+    return "\n## Delegation\n\n" + policy + "\nThese sub-agents own their kind of work:\n" + "\n".join(lines) + "\n\n"
 
 
 _WORKER_ROUTING = (

@@ -187,10 +187,12 @@ ACP_REGISTRY_PRESETS: dict[str, dict[str, Any]] = {
         "owns": "coding tasks as a peer in the coding pool; prefer subagent='auto' unless the user names this harness.",
         "description": (
             "A powerful coding agent from GitHub that navigates repositories, writes and refactors code, executes "
-            "terminal commands and test suites, and resolves bugs directly in its workspace. Use it for feature "
-            "implementation, bug fixes, pull-request preparation, multi-file edits, scripts, or failing test "
-            "diagnostics. Edits repository files directly; when running alongside other coding agents in one repo, "
-            "isolate work in a dedicated worktree or distinct file set."
+            "terminal commands and tests to validate its own code changes, and resolves bugs directly in its "
+            "workspace. Use it for feature implementation, bug fixes, multi-file edits, or scripts. "
+            "Edits repository files directly; when running alongside other coding agents in one repo, "
+            "isolate work in a dedicated worktree or distinct file set. "
+            "Not for standalone code review (use Raven-CodeReviewer), standalone test/verification runs "
+            "(use Raven-CodeTester), or non-coding domain tasks."
         ),
         "command": "copilot --acp",
     },

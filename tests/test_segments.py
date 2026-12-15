@@ -752,6 +752,23 @@ class TestIdentityDelegationSection:
         )
         assert "## Delegation" in text
         assert "`Scribe` owns decks. Do not build the deck yourself." in text
+        delegation = text.split("## Delegation", 1)[1].split("\n## ", 1)[0]
+        assert 'Only coding tasks are distributed across Coding Pool (`subagent="auto"`).' in delegation
+        assert delegation.index("Domain tasks go to their owning specialist") < delegation.index("- `Scribe`")
+        assert "Raven-CodeReviewer" in delegation and "Raven-CodeTester" in delegation
+        assert "Raven-Trader" in delegation and "Raven-Research" in delegation and "Raven-Marketer" in delegation
+        assert "owning domain specialist is leveraged at least once" in delegation
+
+    def test_a_worker_table_turn_omits_the_auto_and_raw_specialist_policy(self, tmp_path: Path) -> None:
+        owned = [("Scribe", "owns decks.")]
+        table = render.identity_text(tmp_path, specialists=owned, worker_table=True)
+        for needle in (
+            'subagent="auto"', "Raven-CodeReviewer", "Raven-CodeTester", "Raven-Trader", "Raven-Research", "Raven-Marketer",
+        ):
+            assert needle not in table
+        plain = render.identity_text(tmp_path, specialists=owned, worker_table=False)
+        assert 'subagent="auto"' in plain
+        assert "leveraged at least once" in plain
 
     def test_the_section_is_the_ownership_list_alone(self, tmp_path: Path) -> None:
         """How work is handed over, and what the host's own tools are for, is the

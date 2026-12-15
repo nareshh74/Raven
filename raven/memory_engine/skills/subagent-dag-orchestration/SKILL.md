@@ -1,10 +1,20 @@
 ---
 name: subagent-dag-orchestration
-description: Use when delegated work breaks into several tasks that agents on the roster can carry out. The host's role decides what to delegate; this skill decides how to group that work. A DAG node dispatches to a roster agent, including the generic agent, and cannot call the host's tools. Choose from the tool's `subagent` parameter enum -- agent names on ordinary turns, worker labels when a Worker Table is bound. The roster describes underlying capabilities. Checking a run's status is host coordination, not a reason to create graph nodes. Before dispatching tasks one at a time, test three things: are two or more tasks independent (they can run at once), does a task hand its result to the next (a graph wires that handoff with no turn of yours in between), do the tasks want different specialists (the roster closes the tool list). If any of the three holds, orchestrate the whole task as one run_subagent_dag call. A step whose result decides what runs next is a decision node: give it routes, and guard what follows with when, all in one graph. Iteration is graphs in series, one graph per round, driven by you.
+description: The host's role decides what to delegate. run_subagent_dag uses `subagent` parameter enum: names or worker labels. Use when delegated work breaks into several tasks that agents on the roster can carry out; this skill decides how to group that work. A DAG node dispatches to a roster agent, including the generic agent, and cannot call the host's tools. Choose agent names on ordinary turns, worker labels when a Worker Table is bound. The roster describes underlying capabilities. Checking a run's status is host coordination, not a reason to create graph nodes. Before dispatching tasks one at a time, test three things: are two or more tasks independent (they can run at once), does a task hand its result to the next (a graph wires that handoff with no turn of yours in between), do the tasks want different specialists (the roster closes the tool list). If any of the three holds, orchestrate the whole task as one run_subagent_dag call. A step whose result decides what runs next is a decision node: give it routes, and guard what follows with when, all in one graph. Iteration is graphs in series, one graph per round, driven by you.
 metadata: {"raven":{"emoji":"🕸️","always":true,"inject":"description","requires":{"tools":["run_subagent_dag"]}}}
 ---
 
 # Subagent DAG Orchestration
+
+## Domain-First & At-Least-Once Rule
+
+Only coding nodes distribute across `Coding Pool` (`subagent="auto"`); tests by coding agents validate their own code changes.
+Domain nodes go to their owning specialist: code/PR review to `Raven-CodeReviewer`, standalone
+testing/verification to `Raven-CodeTester`, trading to `Raven-Trader`, research to `Raven-Research`,
+marketing/selling to `Raven-Marketer`, and other domains to their owners.
+For `reassign` fallback, name an enabled coding harness for a coding node or the owning specialist for
+a domain node. Another agent may handle a domain node for a second perspective or fallback only if the
+owning specialist is used at least once.
 
 ## When to use
 
@@ -39,19 +49,18 @@ the best known result.)
 ## A complete call
 
 The owner asked: "Recommend a web framework for the new service, from benchmarks and
-recent papers on async runtimes." Two researchers run at once; a writer waits for both and
-reads their outputs by path. `Raven-General` stands in for whatever the `subagent` enum
-offers.
+recent papers on async runtimes." Two research nodes run at once; a third synthesizes
+their outputs by path.
 
 ```json
 {
   "task_summary": "Recommend a web framework",
   "nodes": [
-    {"id": "benchmark_findings", "subagent": "Raven-General", "node_summary": "Research framework benchmarks",
+    {"id": "benchmark_findings", "subagent": "Raven-Research", "node_summary": "Research framework benchmarks",
      "prompt_template": "Owner's request, as written: \"Recommend a web framework for the new service, from benchmarks and recent papers on async runtimes.\"\nYour part: research recent web-framework benchmarks and report your findings."},
-    {"id": "runtime_paper_summary", "subagent": "Raven-General", "node_summary": "Summarize async runtime papers",
+    {"id": "runtime_paper_summary", "subagent": "Raven-Research", "node_summary": "Summarize async runtime papers",
      "prompt_template": "Owner's request, as written: \"Recommend a web framework for the new service, from benchmarks and recent papers on async runtimes.\"\nYour part: summarize the latest papers on async runtimes."},
-    {"id": "framework_recommendation", "subagent": "Raven-General", "node_summary": "Write the recommendation",
+    {"id": "framework_recommendation", "subagent": "Raven-Research", "node_summary": "Write the recommendation",
      "depends_on": ["benchmark_findings", "runtime_paper_summary"],
      "prompt_template": "Owner's request, as written: \"Recommend a web framework for the new service, from benchmarks and recent papers on async runtimes.\"\nYour part: write the recommendation from these two sources.\nBenchmarks: {{ benchmark_findings.output_path }}\nPapers: {{ runtime_paper_summary.output_path }}"}
   ]
@@ -72,7 +81,7 @@ belongs to a node:
 | Node field | Required | Meaning |
 | --- | --- | --- |
 | `id` | yes | Unique across the whole conversation, not just this graph; letters, digits, `_`, `-`. Name what the node produces (`pricing_research`, `deck_script_v2`), not `step1`. |
-| `subagent` | yes (optional when specialist auto-routing is on) | A value of the tool's `subagent` enum: an agent name, or, when a Worker Table is bound, a worker label -- the label itself, not the agent it runs on. With specialist auto-routing on, omit it or pass `"auto"` and the decision model picks; name an agent only when the user asked for it or the node resumes a pinned `instance`. |
+| `subagent` | yes (optional when specialist auto-routing is on) | A value of the tool's `subagent` enum: an agent name, or, when a Worker Table is bound, a worker label -- the label itself, not the agent it runs on. With specialist auto-routing on, pass `"auto"` for unnamed coding nodes and name the owning specialist for domain nodes; follow-ups resume their pinned `instance`. |
 | `node_summary` | yes | The node's title in the run, under ten words. |
 | `prompt_template` | yes | The node's prompt, with the placeholders below. |
 | `depends_on` | no | Nodes of this graph that must finish first. |
@@ -250,13 +259,13 @@ two decision nodes, four guarded steps:
      "routes": {"high": "a change would touch authentication, billing or a data migration",
                 "low": "a change would touch none of those"},
      "prompt_template": "Owner's request, as written: \"Handle issue 123 and draft the reply.\"\nYour part: read issue 123 and conclude in one sentence whether a change would touch authentication, billing or a data migration."},
-    {"id": "fix", "subagent": "Raven-General", "node_summary": "Fix the defect",
+    {"id": "fix", "subagent": "auto", "node_summary": "Fix the defect",
      "depends_on": ["triage"], "when": "triage.bug",
      "prompt_template": "Owner's request, as written: \"Handle issue 123 and draft the reply.\"\nYour part: fix the defect.\nTriage: {{ triage.output }}"},
     {"id": "design", "subagent": "Raven-General", "node_summary": "Write the design proposal",
      "depends_on": ["triage"], "when": "triage.feature",
      "prompt_template": "Owner's request, as written: \"Handle issue 123 and draft the reply.\"\nYour part: write the design proposal for the requested behaviour.\nTriage: {{ triage.output }}"},
-    {"id": "deep_review", "subagent": "Raven-General", "node_summary": "Review the risky change",
+    {"id": "deep_review", "subagent": "Raven-CodeReviewer", "node_summary": "Review the risky change",
      "depends_on": ["triage", "risk", "fix", "design"], "when": "(triage.bug or triage.feature) and risk.high",
      "prompt_template": "Owner's request, as written: \"Handle issue 123 and draft the reply.\"\nYour part: review the change for its impact on authentication, billing or a data migration.\n\n## Risk assessment\n{{ risk.output }}\n\n## Bug fix result\n{{ fix.output }}\n\n## Design proposal\n{{ design.output }}"},
     {"id": "reply", "subagent": "Raven-General", "node_summary": "Draft the reply",
@@ -326,7 +335,7 @@ that tool's schema, so take the spelling from there. What the four decisions mea
   nothing wastes one.
 - `reassign` when the subagent lacks what the task needs -- a tool, access to the files, a
   skill, or the strength for it. Choose by how well the roster's descriptions and tags fit
-  the task; an agent that already tried the node is not excluded.
+  the task, following the Domain-First & At-Least-Once Rule; an agent that already tried the node is not excluded.
 - `replan` when what is missing is the plan itself: a new run starts from the nodes you
   supply, and the work in progress your plan lists or depends on is carried into it without
   stopping. The node you are answering is given up -- redo its work under a new id -- and a

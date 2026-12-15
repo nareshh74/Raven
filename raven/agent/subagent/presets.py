@@ -227,10 +227,11 @@ THIRD_PARTY_SUBAGENT_PRESETS: dict[str, dict[str, Any]] = {
         "owns": "coding tasks as a peer in the coding pool; prefer subagent='auto' unless the user names this harness.",
         "description": (
             "A powerful agentic coding harness from Anthropic that reads your codebase, edits files, runs shell "
-            "commands and tests, and debugs complex multi-file changes end to end. Use it for features, bug fixes, "
-            "architecture refactors, code investigations, test suites, or full-stack engineering tasks in its workspace. "
+            "commands and tests to validate its own code changes, and debugs complex multi-file changes end to end. "
+            "Use it for features, bug fixes, architecture refactors, or full-stack engineering tasks in its workspace. "
             "Edits repository files directly; when running alongside other coding agents in one repo, isolate work "
-            "in a dedicated worktree or distinct file set."
+            "in a dedicated worktree or distinct file set. Not for standalone code review (use Raven-CodeReviewer), "
+            "standalone test/verification runs (use Raven-CodeTester), or non-coding domain tasks."
         ),
         "command": _CLAUDE_ACP,
         # npx may have to download the adapter on the first connect, which is far
@@ -246,10 +247,12 @@ THIRD_PARTY_SUBAGENT_PRESETS: dict[str, dict[str, Any]] = {
         "owns": "coding tasks as a peer in the coding pool; prefer subagent='auto' unless the user names this harness.",
         "description": (
             "A powerful coding agent from OpenAI that inspects repositories, writes and edits code, runs "
-            "builds and tests, and debugs failures directly in its workspace. Use it for implementing features, surgical "
-            "bug fixes, refactoring, Rust/Python/TypeScript engineering, CLI tools, or test verification. Edits "
+            "builds and tests to validate its own code changes, and debugs failures directly in its workspace. "
+            "Use it for implementing features, surgical bug fixes, refactoring, Rust/Python/TypeScript engineering, "
+            "or CLI tools. Edits "
             "repository files directly; when running alongside other coding agents in one repo, isolate work in "
-            "a dedicated worktree or distinct file set."
+            "a dedicated worktree or distinct file set. Not for standalone code review (use Raven-CodeReviewer), "
+            "standalone test/verification runs (use Raven-CodeTester), or non-coding domain tasks."
         ),
         "command": _CODEX_ACP,
         "readyTimeoutMs": 120000,
@@ -288,10 +291,12 @@ THIRD_PARTY_SUBAGENT_PRESETS: dict[str, dict[str, Any]] = {
         "owns": "coding tasks as a peer in the coding pool; prefer subagent='auto' unless the user names this harness.",
         "description": (
             "Nous Research's powerful open-source coding and automation agent with full tool calling, file editing, "
-            "shell execution, and debugging in its workspace. Use it for Python backend work, DevOps and PowerShell/shell "
+            "shell execution, tests validating its own code changes, and debugging in its workspace. "
+            "Use it for Python backend work, DevOps and PowerShell/shell "
             "scripting, workflow automation, bug fixes, features, and general software engineering tasks. Edits "
             "repository files directly; when running alongside other coding agents in one repo, isolate work in a "
-            "dedicated worktree or distinct file set."
+            "dedicated worktree or distinct file set. Not for standalone code review (use Raven-CodeReviewer), "
+            "standalone test/verification runs (use Raven-CodeTester), or non-coding domain tasks."
         ),
         # --accept-hooks: auto-approve unseen shell hooks. Its own prompt is a
         # TTY prompt, which a pooled stdio connection has no way to answer, so
@@ -335,10 +340,12 @@ THIRD_PARTY_SUBAGENT_PRESETS: dict[str, dict[str, Any]] = {
         "owns": "coding tasks as a peer in the coding pool; prefer subagent='auto' unless the user names this harness.",
         "description": (
             "DeepSeek Harness, a powerful coding agent powered by DeepSeek models that reads codebases, edits "
-            "files, runs terminal commands and tests, and debugs issues directly in its workspace. Use it for feature "
-            "development, bug fixes, backend and systems coding, scripts, refactors, or automated verification. Edits "
+            "files, runs terminal commands and tests to validate its own code changes, and debugs issues directly "
+            "in its workspace. Use it for feature development, bug fixes, backend and systems coding, scripts, "
+            "or refactors. Edits "
             "repository files directly; when running alongside other coding agents in one repo, isolate work in a "
-            "dedicated worktree or distinct file set."
+            "dedicated worktree or distinct file set. Not for standalone code review (use Raven-CodeReviewer), "
+            "standalone test/verification runs (use Raven-CodeTester), or non-coding domain tasks."
         ),
         "command": "dsh --profile acp",
     },

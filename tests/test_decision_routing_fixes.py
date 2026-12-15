@@ -100,7 +100,10 @@ def test_spawn_description_advertises_auto_routing_only_when_active():
         _workers=lambda: ([], ""), _agents=lambda: [], _active_decision_binding=_binding))
     off = SpawnTool.description.fget(SimpleNamespace(
         _workers=lambda: ([], ""), _agents=lambda: [], _active_decision_binding=lambda: None))
-    assert "auto-routing is on" in on and "omit `subagent`" in on
+    assert "auto-routing is on" in on and "Pass 'auto' by default for unnamed coding tasks" in on
+    assert "Route domain tasks to their owning specialist" in on
+    assert "Raven-CodeReviewer" in on and "Raven-CodeTester" in on
+    assert "owning domain specialist is leveraged at least once" in on
     assert "auto-routing" not in off
 
 
@@ -124,7 +127,8 @@ def _spawn_desc(active):
 def test_spawn_description_roster_has_no_contradiction(monkeypatch):
     monkeypatch.setattr(backends_mod, "format_agent_listing", lambda agents: "coder")
     on, off = _spawn_desc(True), _spawn_desc(False)
-    assert "no default" not in on and "Omit `subagent` or pass 'auto'" in on
+    assert "no default" not in on and "Pass 'auto' for unnamed coding tasks" in on
+    assert "name the owning specialist for domain tasks" in on
     assert "no default" in off
 
 

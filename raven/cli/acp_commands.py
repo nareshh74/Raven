@@ -253,6 +253,9 @@ async def _serve(*, verbose: bool = False) -> bool:
     ``print`` lands on stderr, where it is noise in a log rather than a frame the
     client cannot decode.
     """
+    # A parent gateway's drain/admission state is not this process's.
+    for key in ("RAVEN_ADMISSION_SEALED", "RAVEN_GATEWAY_ROLE"):
+        os.environ.pop(key, None)
     log_path = redirect_loguru_to_file(
         "acp.log", file_level=_file_log_level(verbose), retention=3, terminal_level="WARNING"
     )
