@@ -18,6 +18,8 @@ from typing import Any
 from loguru import logger
 
 from raven.agent.autopilot import stored_mode
+from raven.agent.subagent.dag_store import index_guard
+from raven.agent.subagent.history import nodes_root_in, session_history_root
 from raven.config.live import autopilot_mode
 from raven.session.manager import SYNTHETIC_INTERRUPTED_KEY, read_session_file
 from raven.spine import ChatType, Origin, Source, TurnRequest
@@ -28,6 +30,8 @@ _STATES = {"running", "interrupted_restart", "parked_mutating", "quarantined_poi
 _SURFACES = {"tui", "web", "page", "web_gateway", "web_ui", "cli", "acp", "telegram"}
 _NONTERMINAL = {"interrupted_restart", "resumed", "parked_mutating", "quarantined_poison"}
 _START_WINDOW, _START_CAP = 300.0, 10
+_CHILD_TTL, _CHILD_ATTEMPTS = 6 * 3600, 3
+_CHILD_WAKE = "The gateway restarted while delegated work from this conversation was in flight."
 _CONTINUATION = "Continue the unfinished user turn from its saved progress. Do not repeat completed work."
 
 
@@ -49,6 +53,46 @@ def is_context_overflow(exc: BaseException | None) -> bool:
             return True
         exc = exc.__cause__ or exc.__context__
     return False
+
+
+def _autonomy_hold(agent: Any, session: Any, tail: list[dict[str, Any]]) -> str | None:
+    """Why an unattended wake must not run: the user holds the wheel or a question is still open."""
+    if (stored_mode(session.metadata) or autopilot_mode(agent._live_config)) == "manual":
+        return "manual_autonomy"
+    if session.pending_clarification or any(
+        call.get("function", {}).get("name") == "ask_user" for row in tail for call in row.get("tool_calls", ())
+    ):
+        return "open_question"
+    return None
+
+
+def _read_json(path: Path) -> dict[str, Any]:
+    try:
+        loaded = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError):
+        logger.bind(path=str(path)).warning("auto_resume.child_record_malformed")
+        return {}
+    return loaded if isinstance(loaded, dict) else {}
+
+
+def _restart_cut(entry: dict[str, Any], meta: dict[str, Any]) -> bool:
+    """Whether this node was cut off by a gateway restart (a user's stop never counts)."""
+    if entry.get("status") == "running":
+        return True  # a hard kill: the claim was never closed
+    ending = entry.get("ending") or meta.get("ending")
+    return entry.get("status") == "cancelled" and isinstance(ending, dict) and ending.get("cause") == "gateway_restart"
+
+
+def _stored_child_wakes(session: Any) -> set[str]:
+    """The parent runner files its inbound runtime message before model work."""
+    return {
+        hashlib.sha256(text.encode()).hexdigest()
+        for row in session.messages
+        if row.get("role") == "user" and row.get("origin") == Origin.SUBAGENT
+        and isinstance(text := row.get("content"), str) and text.startswith(_CHILD_WAKE)
+    }
 
 
 def ephemeral_lane() -> bool:
@@ -89,6 +133,7 @@ class ActiveTurnStore:
         self.root, self.activation_token, self.is_owner, self.epoch = root, activation_token, is_owner, epoch
         self.revoked = False
         self.inflight_io: set[asyncio.Task[Any]] = set()
+        self.acks: set[asyncio.Task[Any]] = set()
         self.in_flight: dict[str, int] = {}  # per-key count of turns inside process_message, any origin
         self.worker: asyncio.Task[Any] | None = None
         self.pending_events: list[tuple[str, dict[str, Any] | None]] = []
@@ -439,14 +484,252 @@ class ActiveTurnStore:
         await self.notify(agent, session, marker, "quarantined_poison")
         logger.bind(surface=marker["surface"], attempts=marker["attempts"]).warning("auto_resume.turn_quarantined")
 
+    def _child_sessions(self, agent: Any, only: set[str] | None) -> list[tuple[str, Path]]:
+        """Sessions that own a node registry: (key, history root). Telegram never recovers."""
+        self._check_owner()
+        found = []
+        if getattr(agent, "subagents", None) is None:
+            return found
+        for info in agent.sessions.list_sessions():
+            key = info.get("key")
+            if not isinstance(key, str) or ":" not in key or key.startswith("telegram:"):
+                continue
+            if only is not None and key not in only:
+                continue
+            root = session_history_root(agent.subagents.session_dir_for(key))
+            if (root / "nodes.json").is_file():
+                found.append((key, root))
+        return found
+
+    def _child_candidates(self, root: Path, live_runs: set[str]) -> dict[str, Any] | None:
+        """Reconcile the registry's run-wide claims with per-node evidence of execution."""
+        registry = _read_json(root / "nodes.json")
+        nodes = registry.get("nodes") if isinstance(registry.get("nodes"), dict) else {}
+        out_dir = nodes_root_in(root)
+        now = time.time() * 1000
+        interrupted, completed, pending, targets = {}, {}, {}, {}
+        manifests, graphs = {}, {}
+        for nid, entry in nodes.items():
+            if not isinstance(entry, dict) or (rid := entry.get("run_id")) in live_runs:
+                continue
+            meta = _read_json(out_dir / f"{nid}.meta.json")
+            cut = _restart_cut(entry, meta)
+            status = entry.get("status")
+            if not rid and not cut:
+                continue
+            if rid and rid not in manifests:
+                run_dir = root / "mas_dag" / str(rid)
+                manifests[rid] = _read_json(run_dir / "manifest.json")
+                graphs[rid] = {node["id"]: node for node in _read_json(run_dir / "graph.json").get("nodes", [])
+                               if isinstance(node, dict) and isinstance(node.get("id"), str)}
+            reported = manifests.get(rid, {}).get(nid) or {}
+            spec = graphs.get(rid, {}).get(nid)
+            output = out_dir / f"{nid}.out.md"
+            has_output = output.is_file()
+            receipt = entry.get("resume") or {}
+            started = entry.get("started_at_ms") or entry.get("ended_at_ms")
+            owed = (cut and not receipt.get("done") and not receipt.get("quarantined")
+                    and isinstance(started, (int, float)) and now - started <= _CHILD_TTL * 1000)
+            began = (meta or entry.get("dispatched") or reported.get("started_at")
+                     or reported.get("status") == "running" or (out_dir / f"{nid}.prompt.md").is_file())
+            if status == "completed" or (cut and (has_output or reported.get("status") == "completed")):
+                completed[nid] = (rid, str(output) if has_output else None)
+            elif ((status == "running" and not began and (reported.get("status") == "pending" or spec is not None))
+                  or (status == "skipped" and (entry.get("ending") or {}).get("cause") == "gateway_restart"
+                      and not began)):
+                pending[nid] = rid
+            elif owed:
+                interrupted[nid] = {
+                    "agent": meta.get("agent") or reported.get("subagent") or (spec or {}).get("subagent"),
+                    "handle": meta.get("handle") or reported.get("instance") or (spec or {}).get("instance"),
+                    "working_directory": meta.get("working_directory"),
+                    "task_summary": meta.get("task_summary") or (spec or {}).get("node_summary"),
+                }
+            if owed:
+                targets[nid] = rid
+        if not targets:
+            return None
+        runs = set(targets.values()) - {None}
+        return {"targets": list(targets), "interrupted": interrupted,
+                "completed": {nid: path for nid, (rid, path) in completed.items() if rid in runs or nid in targets},
+                "pending": [nid for nid, rid in pending.items() if rid in runs]}
+
+    def _child_claim(self, root: Path, found: dict[str, Any], epoch: int, note: str | None,
+                     parent_turn_id: str | None) -> tuple[str | None, int]:
+        """Record an attempt before submission, without acknowledging consumption."""
+        with self._lock:
+            self._check_owner()
+            registry = _read_json(root / "nodes.json")
+            nodes = registry.get("nodes") if isinstance(registry.get("nodes"), dict) else {}
+            claimed = []
+            for nid in found["targets"]:
+                entry = nodes.get(nid)
+                if not isinstance(entry, dict) or (entry.get("resume") or {}).get("done"):
+                    continue
+                receipt = dict(entry.get("resume") or {})
+                if receipt.get("quarantined"):
+                    continue
+                if receipt.get("attempts", 0) >= _CHILD_ATTEMPTS:
+                    entry["resume"] = {**receipt, "quarantined": True}
+                    logger.bind(node=nid).warning("auto_resume.child_quarantined")
+                    continue
+                claimed.append(nid)
+            text = None
+            if claimed:
+                found["interrupted"] = {nid: found["interrupted"][nid] for nid in claimed if nid in found["interrupted"]}
+                text = self._child_text(found, note)
+                digest = hashlib.sha256(text.encode()).hexdigest()
+                for nid in claimed:
+                    attempts = (nodes[nid].get("resume") or {}).get("attempts", 0) + 1
+                    nodes[nid]["resume"] = {"announced_ms": int(time.time() * 1000), "attempts": attempts,
+                                            "owner_token": self.activation_token, "owner_epoch": epoch, "done": False,
+                                            "wake_digest": digest, "parent_turn_id": parent_turn_id}
+            atomic_replace(root / "nodes.json", json.dumps(registry, ensure_ascii=False, indent=2))
+            return text, len(claimed)
+
+    def _child_done(self, root: Path, key: str, consumed: set[str]) -> None:
+        """Acknowledge persisted parent messages, including across interrupted receipt writes."""
+        if not consumed:
+            return
+        with self._lock:
+            self._check_owner()
+            registry = _read_json(root / "nodes.json")
+            changed = False
+            for entry in (registry.get("nodes") or {}).values():
+                receipt = entry.get("resume") if isinstance(entry, dict) else None
+                if receipt and not receipt.get("done") and receipt.get("wake_digest") in consumed:
+                    if parent_turn_id := receipt.get("parent_turn_id"):
+                        self.clear(key, parent_turn_id)
+                    receipt["done"] = True
+                    changed = True
+            if changed:
+                atomic_replace(root / "nodes.json", json.dumps(registry, ensure_ascii=False, indent=2))
+
+    async def _ack_children(self, handle: Any, root: Path, key: str, session_path: Path) -> None:
+        """Use turn completion to check for a durable acknowledgement, never as the acknowledgement itself."""
+        try:
+            if inspect.isawaitable(handle):
+                await handle
+            else:
+                await handle.result()
+            async with self.session_lock(key):
+                session = await self.io(read_session_file, session_path, key)
+                if session is not None:
+                    async with index_guard(str(root)):
+                        await self.io(self._child_done, root, key, _stored_child_wakes(session))
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("auto_resume.child_ack_failed")
+
+    @staticmethod
+    def _child_text(found: dict[str, Any], parent_note: str | None) -> str:
+        lines = [_CHILD_WAKE + " Nothing was restarted automatically."]
+        if found["interrupted"]:
+            lines.append("Interrupted:")
+            for nid, meta in found["interrupted"].items():
+                lines.append(f"- {nid}: agent={meta.get('agent') or '?'} handle={meta.get('handle') or '-'} "
+                             f"cwd={meta.get('working_directory') or '-'} task={meta.get('task_summary') or '-'}")
+        if found["completed"]:
+            lines.append("Completed before the restart:")
+            lines += [f"- {nid}: {path}" if path else f"- {nid}" for nid, path in found["completed"].items()]
+        if found["pending"]:
+            lines.append("Never dispatched (pending downstream): " + ", ".join(found["pending"]))
+        if parent_note:
+            lines.append(parent_note)
+        lines.append("Verify the workspace, git state, remote processes and external effects before redispatching "
+                     "any mutating work: an interrupted operation's outcome is unknown.")
+        return "\n".join(lines)
+
+    async def _wake_children(self, agent: Any, submit: Callable, key: str, root: Path, *,
+                             is_lane_busy: Callable[[str], bool], epoch: int, deferred: dict[str, float]) -> bool:
+        """One fenced Origin.SUBAGENT wake for a session's interrupted children. True once submitted."""
+        from raven.agent.subagent.dag_live import live_run_ids
+
+        gate = self.session_lock(key)
+        async with gate, index_guard(str(root)):
+            busy = lambda: not self.owns() or is_lane_busy(key) or agent.subagents.has_active(key)  # noqa: E731
+            if busy():
+                return False
+            session_path = agent.sessions.session_path(key)
+            session = await self.io(read_session_file, session_path, key)
+            if session is None:
+                return False
+            await self.io(self._child_done, root, key, _stored_child_wakes(session))
+            found = await self.io(self._child_candidates, root, set(live_run_ids(agent)))
+            if found is None:
+                return False
+            rows = session.messages
+            user = next((i for i in range(len(rows) - 1, -1, -1) if rows[i]["role"] == "user"), None)
+            if (reason := _autonomy_hold(agent, session, rows[user + 1:] if user is not None else [])):
+                logger.bind(reason=reason).info("auto_resume.child_skipped")
+                return False
+            marker = await self.io(self._read, key)
+            if marker is not None and marker.get("state") == "quarantined_poison":
+                logger.bind(reason="parent_quarantined").info("auto_resume.child_skipped")
+                return False
+            wait, reservation = await self.io(self.reserve_start)  # one slot per session wake, not per child
+            if wait:
+                deferred[key] = wait
+                return False
+            try:
+                parked = marker is not None and (marker.get("tool_dispatched") or marker["state"] == "parked_mutating")
+                note = ("The parent turn that was running also had a mutating tool in flight; its outcome is "
+                        "unknown too." if parked else None)
+                parent_turn_id = marker.get("turn_id") if marker is not None and not parked else None
+                text, count = await self.io(self._child_claim, root, found, epoch, note, parent_turn_id)
+                if text is not None and not busy():
+                    channel, chat = key.split(":", 1)
+                    handle = submit(TurnRequest(
+                        origin=Origin.SUBAGENT, source=Source(channel, chat, "subagent", ChatType.DM),
+                        conversation=key, text=text, dispatch_link=None,
+                    ))
+                    if handle is not None:
+                        task = asyncio.create_task(self._ack_children(handle, root, key, session_path))
+                        self.acks.add(task)
+                        task.add_done_callback(self.acks.discard)
+                    logger.bind(count=count).info("auto_resume.child_woken")
+                    return True
+                await self.io(self.refund_start, reservation)  # a live turn took the session: nothing was sent
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                await self.io(self.refund_start, reservation)
+                logger.exception("auto_resume.child_wake_failed")
+            return False
+
+    async def recover_children(self, agent: Any, submit: Callable, *, is_lane_busy: Callable[[str], bool],
+                               epoch: int, deferred: dict[str, float], only: set[str] | None = None) -> set[str]:
+        sessions = await self.io(self._child_sessions, agent, only)
+        semaphore = asyncio.Semaphore(2)
+        submitted = set()
+
+        async def one(key: str, root: Path) -> None:
+            async with semaphore:
+                try:
+                    if await self._wake_children(agent, submit, key, root, is_lane_busy=is_lane_busy,
+                                                 epoch=epoch, deferred=deferred):
+                        submitted.add(key)
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    logger.exception("auto_resume.child_wake_failed")
+
+        await asyncio.gather(*(one(k, r) for k, r in sessions))
+        return submitted
+
     async def recover(self, agent: Any, submit: Callable, *, is_lane_busy: Callable[[str], bool], epoch: int,
                       only: set[str] | None = None) -> None:
         if not self.owns():
             return
         scheduler_busy = is_lane_busy
         is_lane_busy = lambda key: self.is_in_flight(key) or scheduler_busy(key)  # noqa: E731  (any scheduler's turn)
-        markers = [m for m in await self.io(self.scan) if only is None or m["session_key"] in only]
         deferred: dict[str, float] = {}
+        # Children first: a session that gets a child wake must not also get a second USER continuation.
+        child_wakes = await self.recover_children(agent, submit, is_lane_busy=is_lane_busy, epoch=epoch,
+                                                 deferred=deferred, only=only)
+        markers = [m for m in await self.io(self.scan) if m["session_key"] not in child_wakes
+                   and (only is None or m["session_key"] in only)]
         logger.bind(epoch=epoch, activation_token_prefix=self.activation_token[:8],
                     candidate_count=len(markers)).info("auto_resume.scan_started")
         semaphore = asyncio.Semaphore(2)
@@ -500,11 +783,7 @@ class ActiveTurnStore:
                         reason = (
                             "stale_ttl" if time.time() - marker["started_at"] > 6 * 3600 else
                             "mutating_tool" if marker["tool_dispatched"] else
-                            "manual_autonomy" if (stored_mode(session.metadata) or autopilot_mode(agent._live_config)) == "manual" else
-                            "open_question" if session.pending_clarification or any(
-                                call.get("function", {}).get("name") == "ask_user"
-                                for row in tail for call in row.get("tool_calls", ())
-                            ) else None
+                            _autonomy_hold(agent, session, tail)
                         )
                     if marker["attempts"] >= 3 or marker["state"] == "quarantined_poison":
                         await self._quarantine_locked(agent, session, marker, is_lane_busy)

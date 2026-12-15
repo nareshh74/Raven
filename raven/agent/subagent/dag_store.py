@@ -163,7 +163,9 @@ async def write_registry(backend: Any, root: str, registry: dict) -> None:
 
     The caller must hold :func:`index_guard` for ``root``.
     """
-    await backend.write_file(
+    # Crash-safe where the backend can: a hard kill mid-write must not corrupt the receipts a reboot reads.
+    write = getattr(backend, "write_file_atomic", backend.write_file)
+    await write(
         backend.join_path(root, REGISTRY_FILENAME),
         json.dumps(registry, ensure_ascii=False, indent=2).encode("utf-8"),
     )
@@ -276,7 +278,8 @@ async def release_node_claim(backend: Any, root: str, node_id: str) -> None:
 
 
 async def record_node_outcome(
-    backend: Any, root: str, node_id: str, *, status: str, has_output: bool, ended_at_ms: int
+    backend: Any, root: str, node_id: str, *, status: str, has_output: bool, ended_at_ms: int,
+    ending: dict | None = None,
 ) -> None:
     """Record what became of one node claimed by :func:`claim_node`.
 
@@ -293,6 +296,7 @@ async def record_node_outcome(
         "status": status,
         "has_output": has_output,
         "ended_at_ms": ended_at_ms,
+        **({"ending": ending} if ending else {}),
     }
     await write_registry(backend, root, registry)
 
@@ -843,7 +847,24 @@ class DagRunStore:
         """
         return await self._backend.file_exists(self.output_path(node_id))
 
-    async def record_outcome(self, status: dict[str, str], summary: str) -> None:
+    async def record_node_completed(self, node_id: str) -> None:
+        """Flush one finished node to the registry now, so a hard kill keeps it.
+
+        Only reached once the node's ``.out.md`` is persisted. The caller must hold
+        :func:`index_guard` for ``registry_root``; finalization and the cancel sweep
+        stay as reconciliation and never downgrade this.
+        """
+        registry = await read_registry(self._backend, self._registry_root)
+        entry = registry["nodes"].get(node_id) or {"kind": "dag", "run_id": self.run_id}
+        registry["nodes"][node_id] = {
+            **entry, "status": "completed", "has_output": await self.wrote_output(node_id),
+            "ended_at_ms": int(time.time() * 1000),
+        }
+        await self._write_registry(registry)
+
+    async def record_outcome(
+        self, status: dict[str, str], summary: str, *, ending: dict | None = None, dispatched: set[str] | None = None
+    ) -> None:
         """Record each node's outcome, whether it wrote output, and the summary.
 
         The caller must hold :func:`index_guard` for ``registry_root``.
@@ -857,9 +878,15 @@ class DagRunStore:
                 "status": outcome,
                 "has_output": await self.wrote_output(node_id),
                 "ended_at_ms": ended_at,
+                # A restart cut this node off; whether it had been dispatched is what the next boot reports.
+                **({"ending": ending, "dispatched": node_id in (dispatched or ())}
+                   if ending and outcome in ("cancelled", "skipped") else {}),
             }
+        # Merged, not replaced: a recovery receipt on the run row outlives the outcome write.
+        prior = next((r for r in registry["runs"] if r.get("run_id") == self.run_id), {})
         registry["runs"] = [r for r in registry["runs"] if r.get("run_id") != self.run_id]
-        registry["runs"].append({"run_id": self.run_id, "summary": summary, "nodes": sorted(status)})
+        registry["runs"].append({**prior, "run_id": self.run_id, "summary": summary, "nodes": sorted(status),
+                                 **({"ending": ending} if ending else {})})
         await self._write_registry(registry)
 
     async def _write_registry(self, registry: dict) -> None:

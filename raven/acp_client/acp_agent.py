@@ -2996,13 +2996,9 @@ class AcpAgentBackend:
                         raise AcpProviderRefusalError(refused, said=collector.reply)
 
                     if not resumed and self.is_stateful:
-                        # Deferred commit, as the cli transport does it: binding a handle
-                        # before the first turn succeeded would resume a session that
-                        # never produced anything. A settled cancel binds it above
-                        # instead -- that session did produce something, and is the one
-                        # the next turn has to continue.
+                        # Already bound by `_open_session` the moment session/new succeeded, so a
+                        # gateway crash mid-turn leaves an agentId to attempt reopening from.
                         bound = True
-                        await self._registry.commit(skey, self.name, handle, session_id, kind="acp")
                 finally:
                     if not bound:
                         _forget_session(client, session_id)
@@ -3566,6 +3562,10 @@ class AcpAgentBackend:
         session_id = (result or {}).get("sessionId") if isinstance(result, dict) else None
         if not isinstance(session_id, str) or not session_id:
             raise AcpEmptyTurnError(f"acp agent {self.name!r}: session/new returned no sessionId")
+        if self.is_stateful:
+            # Early commit: a stored agentId means "eligible to attempt reopening", not "recoverable".
+            # A failed reopen unbinds above; an unsettled cancel unbinds in the turn's cancel path.
+            await self._registry.commit(skey, self.name, handle, session_id, kind="acp")
         _fresh_session_state(client, session_id)
         self._note_session_model(client, session_id, result)
         self._note_session_effort(client, session_id, result)

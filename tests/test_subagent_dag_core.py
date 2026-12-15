@@ -1761,16 +1761,13 @@ def test_which_nodes_of_a_branch_need_its_route_is_the_guides_rule() -> None:
 
 
 def test_the_instance_sentence_says_a_handle_is_not_the_agent() -> None:
-    """A handle groups nodes of one agent; it never supplies the agent itself.
-
-    A graph that named an instance but left `subagent` off every node was refused
-    with only "required", which does not connect the two. The sentence is
-    model-visible text, so it is pinned against a later trim rather than trusted
-    to survive one.
-    """
+    """A handle requires the same agent unless auto-routing keeps its binding."""
     instance_doc = _NODE_SCHEMA["properties"]["instance"]["description"]
 
-    assert "A handle never stands in for the agent: every node still names its subagent." in instance_doc
+    assert (
+        "A handle never stands in for the agent: name the same subagent, or omit it / pass 'auto' "
+        "when specialist auto-routing is on to keep the handle's bound agent."
+    ) in instance_doc
 
 
 def test_the_dag_description_has_one_lane(tmp_path: Path) -> None:
@@ -2136,7 +2133,7 @@ async def test_the_judge_resolves_its_provider_at_dispatch_not_at_construction(t
     assert seen == ["first", "switched"], f"the judge captured its provider instead of resolving it: {seen}"
 
 
-def test_agent_loop_passes_its_subagent_dag_config_to_the_registered_tool(tmp_path):
+def test_agent_loop_passes_its_subagent_dag_config_to_the_registered_tool(tmp_path, monkeypatch):
     from raven.agent.loop import AgentLoop
     from raven.config.raven import SubagentDagConfig
     from raven.providers.base import LLMProvider, LLMResponse
@@ -2160,6 +2157,7 @@ def test_agent_loop_passes_its_subagent_dag_config_to_the_registered_tool(tmp_pa
         def get_default_model(self) -> str:
             return "stub"
 
+    monkeypatch.delenv("RAVEN_SUBAGENT", raising=False)
     non_default = SubagentDagConfig(verdict_model="cheap-tier")
     loop = AgentLoop(
         provider=_StubProvider(),

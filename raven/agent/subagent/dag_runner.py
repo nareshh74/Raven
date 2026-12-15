@@ -67,7 +67,7 @@ from raven.agent.subagent.instance_log import message_rows
 from raven.agent.subagent.instances import get_registry, hold_handle
 from raven.agent.subagent.live_control import LiveDelegation, controlling
 from raven.agent.subagent.prompt_errors import DagValidationError
-from raven.agent.subagent.run_ending import RunEnding, classify_ending
+from raven.agent.subagent.run_ending import RESTART_CANCEL, RunEnding, classify_ending
 from raven.agent.subagent_memory import (
     TRACE_BUDGET_S,
     MemoryScope,
@@ -301,17 +301,17 @@ async def _write_node_status(
     if not session_key:
         return
     try:
-        await asyncio.wait_for(
-            get_registry().upsert_dag_node(
-                session_key,
-                run_id,
-                node_id,
-                agent,
-                status,
-                **_node_write_kwargs(reason, selected_routes, route_evidence, assignment),
-            ),
-            timeout=_REGISTRY_WRITE_TIMEOUT_S,
-        )
+        registry = get_registry()
+        async with asyncio.timeout(_REGISTRY_WRITE_TIMEOUT_S):
+            async with index_guard(str(registry._path)):
+                await registry.upsert_dag_node(
+                    session_key,
+                    run_id,
+                    node_id,
+                    agent,
+                    status,
+                    **_node_write_kwargs(reason, selected_routes, route_evidence, assignment),
+                )
     except Exception:  # noqa: BLE001 - a status row must never fail or hang a node
         logger.opt(exception=True).warning("DAG registry write failed for node {} (status={})", node_id, status)
 
@@ -1193,7 +1193,7 @@ async def run_dag(
         result.execution_nodes = dict(state.effective_nodes)
         result.instance_assignments = _instance_assignments(state)
         return result
-    except asyncio.CancelledError:
+    except asyncio.CancelledError as cancel:
         # `/stop` and the shutdown sweep stop a background run by cancelling its
         # task rather than setting `cancel`, so `_finalize` never runs. Without
         # this, the ids claimed at `init` would keep their registry entry with no
@@ -1207,11 +1207,17 @@ async def run_dag(
         # `_mark_stopped`, so what it records as cancelled has been cancelled.
         await _reap_carried(carried)
         state.release_moves()
+        # A gateway restart (not a user's stop) is told apart by the cancel's own message.
+        restart = cancel.args[:1] == (RESTART_CANCEL,)
+        dispatched = {nid for nid in own if status[nid] in ("running", "exception")}
         _mark_stopped(status)
         # The run's own nodes only: after a replan the tables also hold the
         # finished nodes of the run before it, whose outcome that run recorded.
         own_status = {nid: status[nid] for nid in own}
-        await _record_outcome(store, own_status, cancelled=True)
+        await _record_outcome(
+            store, own_status, cancelled=True,
+            ending={"kind": "cancelled", "cause": RESTART_CANCEL} if restart else None, dispatched=dispatched,
+        )
         # No manifest will carry them: a stopped run's set-aside accounts
         # would otherwise outlive it for the life of the process.
         activity.forget_settled(node_live_key(store.run_id, nid) for nid in own_status)
@@ -2493,7 +2499,10 @@ async def _apply_verdict(
     return reason
 
 
-async def _record_outcome(store: DagRunStore, status: dict[str, str], *, cancelled: bool = False) -> None:
+async def _record_outcome(
+    store: DagRunStore, status: dict[str, str], *, cancelled: bool = False,
+    ending: dict | None = None, dispatched: set[str] | None = None,
+) -> None:
     """Write this run's per-node outcome into the node registry.
 
     Per-node status, not just the tally: a later graph may name one of these
@@ -2511,11 +2520,21 @@ async def _record_outcome(store: DagRunStore, status: dict[str, str], *, cancell
     summary = f"{tally['completed']}/{tally['total']} completed"
     try:
         async with index_guard(store.registry_root):
-            await store.record_outcome(status, summary)
+            await store.record_outcome(status, summary, ending=ending, dispatched=dispatched)
     except Exception:  # noqa: BLE001 - see above
         if not cancelled:
             raise
         logger.opt(exception=True).warning("DAG registry write failed for cancelled run {}", store.run_id)
+
+
+async def _flush_completed(store: DagRunStore, node_id: str) -> None:
+    """Persist one finished node's outcome at once; best-effort, finalization reconciles a miss."""
+    try:
+        async with asyncio.timeout(_REGISTRY_WRITE_TIMEOUT_S):
+            async with index_guard(store.registry_root):
+                await store.record_node_completed(node_id)
+    except Exception:  # noqa: BLE001 - a wedged registry must not fail a node that succeeded
+        logger.opt(exception=True).warning("DAG node {} could not be flushed to the registry", node_id)
 
 
 def _mark_stopped(status: dict[str, str]) -> None:
@@ -3617,6 +3636,8 @@ async def _run_group(
                 unsettled.discard(nid)
             if settled is not None:
                 settled.set()
+        if status[nid] == "completed":
+            await _flush_completed(store, nid)
 
 
 async def _write_node_transcript(store: DagRunStore, node_id: str, did: Any, attempt: int = 1) -> None:
@@ -4397,51 +4418,56 @@ async def _attempt_node(
     # file back through `store.transcript_path` to build its evidence, so
     # writing it later meant a first attempt was always judged with no
     # transcript, and a continuation's judge read the previous attempt's.
-    await _write_node_transcript(store, node.id, did, attempt)
-    shortfall = None
-    reported_early = bool(did is not None and did.reported_early)
-    if judge_node is not None and status[node.id] != "cancelled":
-        shortfall = await _apply_verdict(
-            node,
-            store=store,
-            status=status,
-            errors=errors,
-            output_paths=output_paths,
-            continuations=continuations,
-            node_output=node_output,
-            attempt=attempt,
-            desk=desk,
-            judge_node=judge_node,
-            announce_exception=announce_exception,
-            max_continuations=max_continuations,
-            origin=origin,
-            dependents=dependents or {},
-            adjudication_timeout_s=adjudication_timeout_s,
-            branch=branch,
-            control_reachable=control_reachable,
-            control_advert=control_advert,
-            # Read off the dispatch's own activity rather than the transcript:
-            # a turn that spent its whole budget thinking leaves a record that
-            # looks merely empty, and the cut is the difference between "it
-            # produced nothing" and "it was stopped before it could".
-            output_limited=bool(getattr(did, "output_limited", False)),
-            reported_early=reported_early,
-            reassignment_state=state,
-        )
-    elif reported_early:
-        status[node.id] = "failed"
-        errors[node.id] = "The host requested an early reply, and no verdict confirmed the node's output."
-        output_paths.pop(node.id, None)
-    elif node.routes and status[node.id] == "completed":
-        # Nobody to select a route, and none to default to. The tool refuses such a
-        # graph on a host with no judge; `run_dag` called directly does not.
-        _fail_undetermined_route(
-            node.id,
-            "this run has no judge to select a route",
-            status=status,
-            errors=errors,
-            output_paths=output_paths,
-        )
+    try:
+        await _write_node_transcript(store, node.id, did, attempt)
+        shortfall = None
+        reported_early = bool(did is not None and did.reported_early)
+        if judge_node is not None and status[node.id] != "cancelled":
+            shortfall = await _apply_verdict(
+                node,
+                store=store,
+                status=status,
+                errors=errors,
+                output_paths=output_paths,
+                continuations=continuations,
+                node_output=node_output,
+                attempt=attempt,
+                desk=desk,
+                judge_node=judge_node,
+                announce_exception=announce_exception,
+                max_continuations=max_continuations,
+                origin=origin,
+                dependents=dependents or {},
+                adjudication_timeout_s=adjudication_timeout_s,
+                branch=branch,
+                control_reachable=control_reachable,
+                control_advert=control_advert,
+                # Read off the dispatch's own activity rather than the transcript:
+                # a turn that spent its whole budget thinking leaves a record that
+                # looks merely empty, and the cut is the difference between "it
+                # produced nothing" and "it was stopped before it could".
+                output_limited=bool(getattr(did, "output_limited", False)),
+                reported_early=reported_early,
+                reassignment_state=state,
+            )
+        elif reported_early:
+            status[node.id] = "failed"
+            errors[node.id] = "The host requested an early reply, and no verdict confirmed the node's output."
+            output_paths.pop(node.id, None)
+        elif node.routes and status[node.id] == "completed":
+            # Nobody to select a route, and none to default to. The tool refuses such a
+            # graph on a host with no judge; `run_dag` called directly does not.
+            _fail_undetermined_route(
+                node.id,
+                "this run has no judge to select a route",
+                status=status,
+                errors=errors,
+                output_paths=output_paths,
+            )
+    except asyncio.CancelledError:
+        if status[node.id] == "completed":
+            status[node.id] = "running"
+        raise
     outcome, reason = _attempt_outcome(node.id, status, errors, shortfall)
     turn: list[dict[str, Any]] = []
     if not keep_turn_out:
@@ -4450,6 +4476,9 @@ async def _attempt_node(
     node_ended_at[node.id] = ended_at_ms
     selection = _selection_fields(node.id, branch)
     assignment = _assignment_fields(node.id, state)
+    await _write_node_status(
+        session_key, store.run_id, node.id, node.subagent, status[node.id], **selection, assignment=assignment
+    )
     await _emit(
         progress_publisher,
         "dag_node_updated",
@@ -4462,9 +4491,6 @@ async def _attempt_node(
             **selection,
             **assignment,
         },
-    )
-    await _write_node_status(
-        session_key, store.run_id, node.id, node.subagent, status[node.id], **selection, assignment=assignment
     )
     return _AttemptEnd(outcome, reason, turn, attempt_error)
 

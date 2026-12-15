@@ -4484,11 +4484,10 @@ async def test_the_claim_guard_and_the_registry_read_it_protects_share_one_root(
     )
 
     assert read_roots == ["/hist"], "the claim's read must run against the registry root"
-    # Two claims on the guard for one run: the claim itself (dag_runner.py:278)
-    # and the finalize write (_record_outcome, dag_runner.py:834). Checking
-    # only the first would miss a finalize guard reverted to key on something
-    # other than the registry root.
-    assert guarded_roots == ["/hist", "/hist"], "both the claim and the finalize guard must lock the registry root"
+    # Three claims on the guard for one run: the claim itself, the incremental
+    # flush of the finished node (_flush_completed, so a hard kill keeps it),
+    # and the finalize write (_record_outcome). Each must key on the registry root.
+    assert guarded_roots == ["/hist"] * 3, "the claim, the node flush and the finalize guard must lock the registry root"
 
 
 async def test_cross_run_reference_works_over_the_real_file_backend(tmp_path: Path) -> None:
@@ -18377,3 +18376,92 @@ async def test_write_node_status_times_out_on_held_lock_then_recovers(
     finally:
         stop()
     assert _persisted(reg_path, "run-held")["n2"] == "completed"
+
+
+async def test_write_node_status_times_out_waiting_for_index_guard(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from raven.agent.subagent import dag_runner as runner_mod
+    from raven.agent.subagent.dag_store import index_guard
+
+    reg = instances_mod.InstanceRegistry(path=tmp_path / "subagent_instances.json")
+    monkeypatch.setattr(instances_mod, "_registry", reg)
+    monkeypatch.setattr(runner_mod, "_REGISTRY_WRITE_TIMEOUT_S", 0.05)
+    warnings, stop = _capture_runner_warnings()
+    try:
+        async with index_guard(str(reg._path)):
+            await asyncio.wait_for(
+                runner_mod._write_node_status("s", "run", "n1", "alpha", "completed"), 1.0
+            )
+        assert any("TimeoutError" in warning for warning in warnings)
+        await runner_mod._write_node_status("s", "run", "n2", "alpha", "completed")
+        assert _persisted(reg._path, "run") == {"n2": "completed"}
+    finally:
+        stop()
+
+
+async def test_flush_completed_times_out_waiting_for_index_guard(monkeypatch: pytest.MonkeyPatch) -> None:
+    from raven.agent.subagent import dag_runner as runner_mod
+    from raven.agent.subagent.dag_store import index_guard
+
+    monkeypatch.setattr(runner_mod, "_REGISTRY_WRITE_TIMEOUT_S", 0.05)
+    store = SimpleNamespace(registry_root="held-root", record_node_completed=None)
+    warnings, stop = _capture_runner_warnings()
+    try:
+        async with index_guard(store.registry_root):
+            await asyncio.wait_for(runner_mod._flush_completed(store, "n1"), 1.0)
+        assert any("TimeoutError" in warning for warning in warnings)
+    finally:
+        stop()
+
+
+@pytest.mark.parametrize("blocked", ["judge", "bookkeeping"])
+async def test_restart_records_only_unjudged_nodes_as_interrupted(blocked, monkeypatch) -> None:
+    from raven.agent.subagent import dag_runner as runner_mod
+    from raven.agent.subagent.dag_verdict import Verdict
+    from raven.agent.subagent.run_ending import RESTART_CANCEL
+
+    reached = asyncio.Event()
+
+    async def judge(**_):
+        if blocked == "judge":
+            reached.set()
+            await asyncio.Event().wait()
+        return Verdict(accomplished=True)
+
+    async def block_bookkeeping(*args, **kwargs):
+        reached.set()
+        await asyncio.Event().wait()
+
+    if blocked == "bookkeeping":
+        monkeypatch.setattr(runner_mod, "_add_node_to_instance_log", block_bookkeeping)
+
+    backend = _InMemBackend()
+    task = asyncio.create_task(
+        run_dag(
+            parse_dag_spec({"task_summary": "test", "nodes": [
+                {"id": "plan", "subagent": "x", "node_summary": "plan", "prompt_template": "hi"}
+            ]}),
+            resolve=_by_name({"x": _FakeExec()}),
+            backend=backend,
+            workdir="/w",
+            run_root="/hist/mas_dag",
+            nodes_root="/hist/nodes",
+            history_root="/hist",
+            subagents_root="/hist",
+            judge_node=judge,
+        )
+    )
+    await asyncio.wait_for(reached.wait(), 3)
+    task.cancel(RESTART_CANCEL)
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    entry = json.loads(backend.files["/hist/nodes.json"])["nodes"]["plan"]
+    if blocked == "judge":
+        assert entry["status"] == "cancelled"
+        assert entry["ending"] == {"kind": "cancelled", "cause": RESTART_CANCEL}
+        assert entry["dispatched"] is True
+    else:
+        assert entry["status"] == "completed"
+        assert "ending" not in entry

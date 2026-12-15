@@ -1599,15 +1599,17 @@ def test_sigterm_cancels_the_main_task_instead_of_raising_ki() -> None:
     frame; the stdlib runner converts only SIGINT into a main-task cancel, so
     that KI escaped run_until_complete WITHOUT cancelling the main task -- the
     graceful chain never ran and teardown fell to the runner's 2-second sweep.
-    Parity is an in-loop add_signal_handler(SIGTERM, main_task.cancel), and
-    the cancelled branch must own the SIGTERM case."""
+    The shared shutdown handler must call the gateway's cancellation callback,
+    and the cancelled branch must own the SIGTERM case."""
     import inspect
 
     from raven.cli import gateway_commands
 
     src = inspect.getsource(gateway_commands.register)
-    assert "add_signal_handler(signal.SIGTERM" in src
+    assert "install_shutdown_signals(asyncio.get_running_loop(), _on_term)" in src
     assert "main_task = asyncio.current_task()" in src
+    on_term = src.split("def _on_term()", 1)[1].split("restore_signals =", 1)[0]
+    assert "main_task.cancel()" in on_term
     assert "raise KeyboardInterrupt" not in src, "the signal-frame KI shortcut must stay gone"
     assert "if term_signalled:" in src, "the cancelled branch owns the SIGTERM case"
 
@@ -1954,9 +1956,9 @@ def test_the_gateway_takes_its_control_port_from_the_fallback() -> None:
 
 
 def test_gateway_rejects_dev() -> None:
-    r = CliRunner(mix_stderr=False).invoke(app, ["gateway", "--dev"])
+    r = runner.invoke(app, ["gateway", "--dev"])
     assert r.exit_code == 2
-    assert "No such option" in r.stderr
+    assert "No such option" in r.stderr and "--dev" in r.stderr
 
 
 def test_gateway_serves_the_trajectory_view_by_default(monkeypatch, tmp_config) -> None:
