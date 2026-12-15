@@ -180,6 +180,54 @@ async def test_pruned_skill_change_restored_on_the_provider_payload(workspace, m
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("revoked", [False, True])
+async def test_pruned_mixed_skill_history_preserves_current_provider_states(workspace, monkeypatch, revoked):
+    from types import SimpleNamespace
+
+    from raven.agent.tools.skill_gates import SkillReadTracker
+    from raven.context_engine.runtime_context import SKILL_RELOAD_STATES
+
+    provider = _ScriptProvider([LLMResponse(content="done", finish_reason="stop")])
+    agent = _agent(workspace, provider, compact=False)
+    tracker = agent._skill_read_tracker = SkillReadTracker()
+    frozen = {"a": "A1", "b": "B1"}
+    for name, digest in frozen.items():
+        tracker.mark_read(name, session_key=_KEY, canonical_id=name, content_digest=digest)
+    previous = {
+        "a": SimpleNamespace(name="a", canonical_id="a", content_digest="A2", body="A2-OBSOLETE"),
+        "b": SimpleNamespace(name="b", canonical_id="b", content_digest="B2", body="B2-CURRENT"),
+    }
+    first = {"role": "user", "content": "previous"}
+    agent._append_active_skill_changes(_KEY, "log", [first], frozen, SimpleNamespace(by_canonical_id=previous))
+    agent._settle_skill_tracker(_KEY, [first])
+    history = {"role": "user", "content": first["content"], SKILL_RELOAD_STATES: first[SKILL_RELOAD_STATES]}
+    current = {"b": previous["b"]}
+    if not revoked:
+        current["a"] = SimpleNamespace(name="a", canonical_id="a", content_digest="A3", body="A3-CURRENT")
+    original = agent.strategies.before_llm_call
+
+    async def prune(messages, tools, model):
+        messages, tools, model = await original(messages, tools, model)
+        agent._append_active_skill_changes(
+            _KEY, "log", [history, *messages], frozen, SimpleNamespace(by_canonical_id=current)
+        )
+        return messages, tools, model
+
+    monkeypatch.setattr(agent.strategies, "before_llm_call", prune)
+    await agent._process_message(_turn("next"))
+    payload = "\n".join(_texts(provider.main_calls[0]))
+    assert "A2-OBSOLETE" not in payload
+    assert "a=A2" not in payload
+    assert "B2-CURRENT" in payload
+    authoritative = "a: revoked;" if revoked else "A3-CURRENT"
+    assert authoritative in payload
+    assert payload.index("B2-CURRENT") < payload.index(authoritative)
+    expected = {("b", "B2")} if revoked else {("a", "A3"), ("b", "B2")}
+    assert tracker.resident_keys(session_key=_KEY) == frozenset(expected)
+    assert tracker.has_read("a", session_key=_KEY) is not revoked
+
+
+@pytest.mark.asyncio
 async def test_a_head_summary_on_the_first_turn_is_not_filed(workspace):
     provider = _ScriptProvider(
         [

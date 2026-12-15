@@ -934,6 +934,94 @@ def test_transient_manual_stat_error_keeps_complete_catalog(tmp_path, monkeypatc
     assert reg._scan_retry_at is None
 
 
+def test_transient_manual_read_retains_complete_catalog_until_recovery(tmp_path, monkeypatch):
+    reg, now = _reg_with_clock(tmp_path, 2)
+    original = reg.list_all()
+    manual = tmp_path / "builtin" / "skill-0" / "SKILL.md"
+    manual.write_text(manual.read_text() + "updated\n", encoding="utf-8")
+    real = Path.read_text
+    broken = [True]
+
+    def read(path, *args, **kwargs):
+        if path == manual and broken[0]:
+            raise PermissionError("sharing violation")
+        return real(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", read)
+    assert reg.list_all() == original
+    assert reg.get("skill-0") is original[0]
+    assert reg._scan_retry_at is not None
+    assert str(manual) in reg._unread
+    broken[0] = False
+    now[0] = reg._scan_retry_at
+    recovered = reg.list_all()
+    assert len(recovered) == 2
+    assert next(m for m in recovered if m.name == "skill-0").content_digest != next(
+        m for m in original if m.name == "skill-0"
+    ).content_digest
+    assert reg._scan_retry_at is None
+    assert not reg._unread
+
+
+def test_permanent_decode_error_does_not_hold_catalog_in_retry(tmp_path):
+    reg, now = _reg_with_clock(tmp_path, 2)
+    reg.list_all()
+    manual = tmp_path / "builtin" / "skill-0" / "SKILL.md"
+    manual.write_bytes(b"\xff")
+    assert [m.name for m in reg.list_all()] == ["skill-1"]
+    assert reg._scan_retry_at is None
+    assert not reg._unread
+    now[0] += 30
+    assert [m.name for m in reg.list_all()] == ["skill-1"]
+
+
+@pytest.mark.parametrize("failure", ["stat", "read"])
+def test_metadata_failures_back_off_until_complete_rebuild(tmp_path, monkeypatch, failure):
+    reg, now = _reg_with_clock(tmp_path)
+    original = reg.list_all()
+    manual = tmp_path / "builtin" / "skill-0" / "SKILL.md"
+    manual.write_text(manual.read_text() + "updated\n", encoding="utf-8")
+    real_meta, real_stat, real_read = reg._build_meta, os.stat, Path.read_text
+    metadata = [False]
+    attempts = [0]
+    broken = [True]
+
+    def build(*args, **kwargs):
+        metadata[0] = True
+        attempts[0] += 1
+        try:
+            return real_meta(*args, **kwargs)
+        finally:
+            metadata[0] = False
+
+    def stat(path, *args, **kwargs):
+        if failure == "stat" and metadata[0] and broken[0] and os.fspath(path) == str(manual):
+            raise PermissionError("metadata stat is busy")
+        return real_stat(path, *args, **kwargs)
+
+    def read(path, *args, **kwargs):
+        if failure == "read" and metadata[0] and broken[0] and path == manual:
+            raise PermissionError("metadata read is busy")
+        return real_read(path, *args, **kwargs)
+
+    monkeypatch.setattr(reg, "_build_meta", build)
+    monkeypatch.setattr(os, "stat", stat)
+    monkeypatch.setattr(Path, "read_text", read)
+    for index, delay in enumerate([1, 2, 4, 8, 16, 30, 30], start=1):
+        assert reg.list_all() == original
+        assert reg._scan_retry_at == now[0] + delay
+        assert attempts[0] == index
+        now[0] += delay - 0.25
+        assert reg.list_all() == original
+        assert attempts[0] == index
+        now[0] += 0.25
+    broken[0] = False
+    assert reg.list_all()[0].content_digest != original[0].content_digest
+    assert reg._scan_fails == 0
+    assert reg._scan_retry_at is None
+    assert not reg._unread
+
+
 def test_warm_poll_does_not_scan_unread_deadlines(tmp_path, monkeypatch):
     from raven.memory_engine.skill_local import registry as R
 
@@ -1010,6 +1098,29 @@ def test_pruned_delivered_change_restored_before_next_call(revoked, multimodal):
     assert tracker.has_read("id", session_key="s") is not revoked
     assert (("id", "B") in tracker.resident_keys(session_key="s")) is not revoked
     assert current[SKILL_RELOAD_STATES] == {"id": "revoked" if revoked else "B"}
+
+
+@pytest.mark.parametrize("stripped", ["a", "b"])
+def test_restored_mixed_history_settles_each_exact_delivered_block(stripped):
+    from raven.agent.loop.organ_glue import _RELOAD_RE
+
+    host, ns = _host()
+    tracker = host._skill_read_tracker = SkillReadTracker()
+    frozen = {"a": "A1", "b": "B1"}
+    first = _turn(host, ns, [], frozen, {"a": "A2", "b": "B2"})
+    host._settle_skill_tracker("s", [first])
+    current = _turn(host, ns, [_history_of(first)], frozen, {"a": "A3", "b": "B2"})
+    host._restore_skill_tracker("s", [current])
+    block = next(
+        block for block in _RELOAD_RE.findall(current["content"])
+        if f'states="{stripped}=' in block
+    )
+    current["content"] = current["content"].replace(block, "")
+    host._settle_skill_tracker("s", [current])
+    resident = tracker.resident_keys(session_key="s")
+    assert (("a", "A3") in resident) == (stripped != "a")
+    assert (("b", "B2") in resident) == (stripped != "b")
+    assert host._confirmed_reload["s"] == ({"b": "B2"} if stripped == "a" else {"a": "A3"})
 
 
 @pytest.mark.parametrize("revoked", [False, True])

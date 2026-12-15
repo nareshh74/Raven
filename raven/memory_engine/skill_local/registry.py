@@ -565,10 +565,10 @@ class SkillRegistry:
                     log.warning("Skill scan hit a transient directory error; keeping the previous catalog")
                     return self._disk_revision
                 else:
-                    self._scan_fails, self._scan_retry_at = 0, None
+                    self._scan_retry_at = None
                     for path in [p for p in self._unread if p not in signature]:
                         del self._unread[path]  # deleted skills stop forcing rescans
-                retry, self._force_bump = self._force_bump, False
+                retry, self._force_bump = self._force_bump or bool(self._scan_fails), False
                 for path, (n, due) in list(self._unread.items()):
                     if due <= now:
                         self._unread[path] = (n, now + self._backoff(n))
@@ -832,6 +832,7 @@ class SkillRegistry:
                     log.warning("Skill scan hit the entry cap; serving the last complete catalog")
                     return self._last_complete
                 raise RuntimeError("skill catalog unavailable: scan hit the entry cap before a complete catalog existed")
+            self._scan_fails, self._scan_retry_at = 0, None
             self._snapshot = self._last_complete = published
             for source, generation in dirty_sources.items():
                 if self._dirty_sources.get(source) == generation:
@@ -1036,6 +1037,8 @@ class SkillRegistry:
         meta = build_skill_meta(skill_dir, source, always_enabled=always_enabled, transient=transient)
         with self._lock:
             if meta is None and transient:
+                if errors is not None:
+                    errors.extend(transient)
                 # Sharing lock or similar: not cached against the stamp, retried on a capped backoff.
                 n = self._unread.get(path, (0, 0.0))[0] + 1
                 self._unread[path] = (n, self._clock() + self._backoff(n))
