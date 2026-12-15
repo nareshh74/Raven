@@ -38,7 +38,12 @@ export function preserveAnchor(update: () => void): void {
   const anchorTop = anchor?.getBoundingClientRect().top
   const attr = ['data-seg-id', 'data-ask', 'data-delivered', 'data-answer'].find((name) => anchor?.hasAttribute(name))
   const value = attr && anchor?.getAttribute(attr)
+  const following = stuck
   update()
+  /* A reader following the tail (every fresh open) has not scrolled yet, so the
+     row "visible" now is just wherever layout left the box: anchoring to it
+     would strand them mid-conversation once earlier turns land above. */
+  if (following) { down(); return }
   const target = anchor?.isConnected ? anchor : value == null ? null
     : [...box.querySelectorAll(`#stage [${attr}]`)].find((el) => el.getAttribute(attr!) === value)
   const shift = target && anchorTop !== undefined ? target.getBoundingClientRect().top - anchorTop : box.scrollHeight - height

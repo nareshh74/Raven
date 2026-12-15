@@ -6314,6 +6314,7 @@ describe('transcript island, the lane window', () => {
     expect(asks().map((el) => el.textContent)).toContain('older question')
   })
   it('preserves existing segment identities and keeps anchor viewport offset at 0px drift on prepend', async () => {
+    tail.setStuck(false) // a reader who scrolled up, not one following the tail
     vi.useFakeTimers()
     setCurrent('s1')
     const initial = turns(50)
@@ -6954,6 +6955,7 @@ describe('transcript island, the lane window', () => {
     })
   })
   it('keeps anchor stability and suppresses arrival animations on answer, top-level step, and open-fold child steps (H3)', async () => {
+    tail.setStuck(false) // a reader who scrolled up, not one following the tail
     vi.useFakeTimers()
     setCurrent('s1')
     const sc = scroller()
@@ -7599,6 +7601,7 @@ describe('transcript island, the lane window', () => {
   })
 
   it('anchors prepend scroll and protects the owning turn when a Products wrapper fills the viewport', async () => {
+    tail.setStuck(false) // a reader who scrolled up, not one following the tail
     resetDeliveries()
     setCurrent('s1')
     const tailMsgs: HistoryMessage[] = [
