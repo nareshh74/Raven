@@ -474,11 +474,38 @@ class OrganGlueMixin:
             # Staged, not applied: reload state reaches history only at commit (confirmed delivery), so the
             # opening save never files state for a block the model may not see.
             self.__dict__.setdefault("_pending_skill_tracker", {})[session_key] = (
-                absent, present, reload_block, any(visible[k] != v for k, v in active_full_ids.items()), current, hist)
+                absent, present, reload_block, any(visible[k] != v for k, v in active_full_ids.items()),
+                current, hist, visible, dict(active_full_ids))
 
     def _discard_skill_tracker(self, session_key: str) -> None:
         self.__dict__.get("_pending_skill_tracker", {}).pop(session_key, None)
         self.__dict__.get("_confirmed_reload", {}).pop(session_key, None)
+
+    def _restore_skill_tracker(self, session_key: str, messages: list[dict[str, Any]]) -> None:
+        """Reattach pruned historical changes after hooks, before the provider call."""
+        pending = self.__dict__.get("_pending_skill_tracker", {}).get(session_key)
+        if pending is None:
+            return
+        texts = [t for m in messages if m.get("role") == "user" for t in _message_texts(m)]
+        missing = {k: block for k, block in pending[5].items() if not any(block in t for t in texts)}
+        if not missing:
+            return
+        last = next((i for i in range(len(messages) - 1, -1, -1) if messages[i].get("role") == "user"), None)
+        if last is None:
+            return
+        blocks = list(dict.fromkeys(missing.values()))
+        if pending[2]:
+            blocks.insert(0, pending[2])
+        block = "\n\n".join(blocks)
+        self._append_to_user_message_tail(messages[:last + 1], block)
+        if not any(block in t for t in _message_texts(messages[last])):
+            return
+        from raven.context_engine.runtime_context import SKILL_RELOAD_STATES
+
+        states = {**pending[4], **{k: pending[6][k] for k in missing}}
+        messages[last][SKILL_RELOAD_STATES] = states
+        self.__dict__["_pending_skill_tracker"][session_key] = (
+            pending[0], pending[1], block, pending[3], states, *pending[5:])
 
     def _settle_skill_tracker(self, session_key: str, messages: list[dict[str, Any]]) -> None:
         """Commit staged tracker changes only if the messages sent to the model carry the complete reload block."""
@@ -490,7 +517,15 @@ class OrganGlueMixin:
         texts_all = [t for m in messages if m.get("role") == "user" for t in _message_texts(m)]
         unseen = {k for k, block in pending[5].items() if not any(block in t for t in texts_all)}
         if unseen:
-            pending = (pending[0], [s for s in pending[1] if s.canonical_id not in unseen], *pending[2:])
+            tracker = getattr(self, "_skill_read_tracker", None)
+            if tracker is not None:
+                tracker.revoke(unseen, session_key=session_key)
+                for record in tracker.records(session_key=session_key):
+                    if record.canonical_id in unseen and record.canonical_id in pending[0]:
+                        tracker.mark_read(record.skill_name, session_key=session_key, canonical_id=record.canonical_id,
+                                          content_digest=pending[7][record.canonical_id])
+            pending = ([k for k in pending[0] if k not in unseen],
+                       [s for s in pending[1] if s.canonical_id not in unseen], *pending[2:])
             self.__dict__["_pending_skill_tracker"][session_key] = pending
         if pending[2]:
             last = next((m for m in reversed(messages) if m.get("role") == "user"), None)
@@ -498,6 +533,13 @@ class OrganGlueMixin:
             texts = [content] if isinstance(content, str) else [
                 p.get("text", "") for p in content or [] if isinstance(p, dict)]
             if not any(isinstance(t, str) and pending[2] in t for t in texts):
+                tracker = getattr(self, "_skill_read_tracker", None)
+                if tracker is not None:
+                    for record in tracker.records(session_key=session_key):
+                        if record.canonical_id in pending[4]:
+                            tracker.mark_read(record.skill_name, session_key=session_key,
+                                              canonical_id=record.canonical_id,
+                                              content_digest=pending[7][record.canonical_id])
                 self._discard_skill_tracker(session_key)
                 return
         self._commit_skill_tracker(session_key)

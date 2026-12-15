@@ -896,6 +896,158 @@ def _reg_with_clock(tmp_path, n=1):
     return reg, now
 
 
+def test_backoff_caps_before_exponentiation(tmp_path):
+    reg = _registry(tmp_path, 1)
+    assert reg._backoff(2000) == 30.0
+
+
+@pytest.mark.parametrize("phase", ["discovery", "signature", "metadata"])
+def test_transient_manual_stat_error_keeps_complete_catalog(tmp_path, monkeypatch, phase):
+    reg, now = _reg_with_clock(tmp_path, 2)
+    original = reg.list_all()
+    signature = reg._disk_signature.copy()
+    manual = tmp_path / "builtin" / "skill-0" / "SKILL.md"
+    manual.write_text(manual.read_text() + "updated\n", encoding="utf-8")
+    real = os.stat
+    calls = [0]
+    fail_at = {"discovery": 1, "signature": 2, "metadata": 4}[phase]
+
+    def stat(path, *args, **kwargs):
+        if os.fspath(path) == str(manual):
+            calls[0] += 1
+            if calls[0] == fail_at:
+                raise PermissionError("sharing violation")
+        return real(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "stat", stat)
+    reg.refresh(force=True)
+    assert reg.list_all() == original
+    assert reg._scan_retry_at is not None
+    if phase != "metadata":
+        assert reg._disk_signature == signature
+    now[0] += 30
+    recovered = reg.list_all()
+    assert len(recovered) == 2
+    assert next(m for m in recovered if m.name == "skill-0").content_digest != next(
+        m for m in original if m.name == "skill-0"
+    ).content_digest
+    assert reg._scan_retry_at is None
+
+
+def test_warm_poll_does_not_scan_unread_deadlines(tmp_path, monkeypatch):
+    from raven.memory_engine.skill_local import registry as R
+
+    reg, now = _reg_with_clock(tmp_path, 220)
+
+    def unread(*args, transient=None, **kwargs):
+        transient.append(True)
+        return None
+
+    monkeypatch.setattr(R, "build_skill_meta", unread)
+    assert reg.list_all() == []
+    assert len(reg._unread) == 220
+
+    class NoDeadlineScan(dict):
+        def values(self):
+            raise AssertionError("warm polling scanned unread deadlines")
+
+    reg._unread = NoDeadlineScan(reg._unread)
+    monkeypatch.setattr(reg._watch, "poll", lambda roots: False)
+    monkeypatch.setattr(reg._watch, "reconcile_due", lambda: False)
+    monkeypatch.setattr(type(reg._watch), "active", property(lambda self: True))
+    revision = reg._disk_revision
+    assert [reg.revision() for _ in range(10)] == [revision] * 10
+    reg._unread = dict(reg._unread)
+    now[0] += 1
+    assert reg.revision() > revision
+
+
+def test_linked_stamps_checked_only_when_reconciliation_due(tmp_path, monkeypatch):
+    reg, now = _reg_with_clock(tmp_path)
+    linked = _mk(tmp_path / "outside", "linked")
+    _directory_link(tmp_path / "builtin" / "linked", linked.parent)
+    reg.list_all()
+    revision = reg._disk_revision
+    monkeypatch.setattr(reg._watch, "poll", lambda roots: False)
+    monkeypatch.setattr(type(reg._watch), "active", property(lambda self: True))
+    reg._watch._clock = lambda: now[0]
+    reg._watch._reconcile_at = now[0] + 30
+    real = reg._file_stamp
+    checked = []
+
+    def stamp(path, *args, **kwargs):
+        checked.append(path)
+        return real(path, *args, **kwargs)
+
+    monkeypatch.setattr(reg, "_file_stamp", stamp)
+    linked.write_text(linked.read_text() + "edit\n", encoding="utf-8")
+    assert [reg.revision() for _ in range(10)] == [revision] * 10
+    assert checked == []
+    now[0] += 30
+    assert reg.revision() > revision
+    assert any("linked" in path for path in checked)
+
+
+@pytest.mark.parametrize("revoked", [False, True])
+@pytest.mark.parametrize("multimodal", [False, True])
+def test_pruned_delivered_change_restored_before_next_call(revoked, multimodal):
+    host, ns = _host()
+    tracker = host._skill_read_tracker = SkillReadTracker()
+    tracker.mark_read("id", session_key="s", canonical_id="id", content_digest="A")
+    live = {} if revoked else {"id": "B"}
+    first = _turn(host, ns, [], {"id": "A"}, live)
+    host._settle_skill_tracker("s", [first])
+    history = _history_of(first)
+    current = _turn(host, ns, [history], {"id": "A"}, live)
+    if multimodal:
+        current["content"] = [{"type": "text", "text": "go"}]
+    final = [current]
+    host._restore_skill_tracker("s", final)
+    texts = [current["content"]] if not multimodal else [p["text"] for p in current["content"]]
+    required = 'states="id=revoked"' if revoked else 'states="id=B"'
+    assert any(required in t for t in texts)
+    host._settle_skill_tracker("s", final)
+    assert tracker.has_read("id", session_key="s") is not revoked
+    assert (("id", "B") in tracker.resident_keys(session_key="s")) is not revoked
+    assert current[SKILL_RELOAD_STATES] == {"id": "revoked" if revoked else "B"}
+
+
+@pytest.mark.parametrize("revoked", [False, True])
+def test_stripped_delivered_change_downgrades_stale_residency(revoked):
+    host, ns = _host()
+    tracker = host._skill_read_tracker = SkillReadTracker()
+    tracker.mark_read("id", session_key="s", canonical_id="id", content_digest="A")
+    live = {} if revoked else {"id": "B"}
+    first = _turn(host, ns, [], {"id": "A"}, live)
+    host._settle_skill_tracker("s", [first])
+    current = _turn(host, ns, [_history_of(first)], {"id": "A"}, live)
+    final = [{"role": "system", "content": "frozen A"}]
+    host._restore_skill_tracker("s", final)
+    host._settle_skill_tracker("s", final)
+    assert ("id", "B") not in tracker.resident_keys(session_key="s")
+    if revoked:
+        assert tracker.has_read("id", session_key="s")
+    else:
+        assert not tracker.has_read("id", session_key="s")
+    retry = _turn(host, ns, [], {"id": "A"}, live)
+    assert retry[SKILL_RELOAD_STATES] == {"id": "revoked" if revoked else "B"}
+
+
+@pytest.mark.parametrize("revoked", [False, True])
+def test_stripped_reissued_change_does_not_keep_previous_residency(revoked):
+    host, ns = _host()
+    tracker = host._skill_read_tracker = SkillReadTracker()
+    tracker.mark_read("id", session_key="s", canonical_id="id", content_digest="A")
+    live = {} if revoked else {"id": "B"}
+    first = _turn(host, ns, [], {"id": "A"}, live)
+    host._settle_skill_tracker("s", [first])
+    current = _turn(host, ns, [], {"id": "A"}, live)
+    current["content"] = "go"
+    host._settle_skill_tracker("s", [current])
+    assert tracker.resident_keys(session_key="s") == frozenset({("id", "A")})
+    assert tracker.has_read("id", session_key="s")
+
+
 def test_transient_oserror_retried_with_backoff_past_three_failures(tmp_path, monkeypatch):
     from raven.memory_engine.skill_local import registry as R
 

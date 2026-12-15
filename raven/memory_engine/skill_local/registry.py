@@ -33,6 +33,7 @@ import logging
 import os
 import re
 import shutil
+import stat
 import threading
 import time
 from collections.abc import Collection
@@ -269,8 +270,9 @@ class _ChangeWatch:
         self._handles: dict[str, int] = {}
         self._failed: dict[str, float] = {}
         self._ids: dict[str, tuple[int, int] | None] = {}
-        self._clock = time.monotonic
+        self._clock = lambda: time.monotonic()
         self._reconcile_at = self._id_check_at = self._clock() + self._RECONCILE_SECONDS
+        self._missing_check_at = self._clock() + 5.0
         self._guard = threading.RLock()  # poll runs outside _refresh_lock: serialize against arm/close
         self._k32 = None
         if os.name == "nt":
@@ -361,12 +363,15 @@ class _ChangeWatch:
             check_ids = now >= self._id_check_at
             if check_ids:
                 self._id_check_at = now + self._RECONCILE_SECONDS
+            check_missing = now >= self._missing_check_at
+            if check_missing:
+                self._missing_check_at = now + 5.0
             for root, handle in self._handles.items():
                 if root in self._failed:
                     if now >= self._failed[root]:  # bounded retry, then back off again in arm()
                         return True
                 elif not handle:
-                    if check_ids and os.path.isdir(root):  # root appeared since arm
+                    if check_missing and os.path.isdir(root):  # root appeared since arm
                         return True
                 elif check_ids and self._identity(root) != self._ids.get(root):  # replaced at the same path: handle watches the old dir
                     return True
@@ -384,7 +389,7 @@ class SkillRegistry:
     _BACKOFF_CAP = 30.0
 
     def _backoff(self, fails: int) -> float:
-        return min(2.0 ** (fails - 1), self._BACKOFF_CAP)
+        return min(2.0 ** min(max(fails - 1, 0), 16), self._BACKOFF_CAP)
 
     def __init__(
         self,
@@ -430,9 +435,10 @@ class SkillRegistry:
         # Held (never with ``_lock``) while a rebuild does disk I/O, so readers
         # of the published snapshot never wait on the disk.
         self._refresh_lock = threading.Lock()
-        self._clock = time.monotonic
+        self._clock = lambda: time.monotonic()
         # path -> (failed reads, next retry time); every access holds _lock
         self._unread: dict[str, tuple[int, float]] = {}
+        self._next_unread_due: float | None = None
         self._scan_fails = 0
         self._scan_retry_at: float | None = None  # transient directory error: retry then
         self._force_bump = False
@@ -475,8 +481,8 @@ class SkillRegistry:
     def revision(self) -> int:
         """Disk revision; bumps as soon as a skill is added, edited or removed.
 
-        Warm checks use root change notifications and linked-path stats on
-        Windows, or a stat pass elsewhere. A rescan happens only after a change.
+        Warm checks use root change notifications on Windows, or a stat
+        pass elsewhere. Linked paths are checked during bounded reconciliation.
         """
         return self.refresh()
 
@@ -490,22 +496,24 @@ class SkillRegistry:
             if self._disk_signature is None:
                 return True
             # a read/scan failed on unchanged stamps: rescan once its backoff window has elapsed
-            if any(due <= now for _, due in self._unread.values()) or (
+            if (self._next_unread_due is not None and now >= self._next_unread_due) or (
                 self._scan_retry_at is not None and self._scan_retry_at <= now
             ):
                 self._force_bump = True
                 self._disk_dirty = True
                 return True
         roots = [str(root) for root, _, _ in self._layers()]
-        if (self._watch.active and self._watch.poll(roots)) or any(
-            self._file_stamp(path) != stamp for path, stamp in self._linked_stamps.items()
-        ):
+        if self._watch.active and self._watch.poll(roots):
             self._disk_dirty = True
-        elif (not self._watch.active or self._watch.failed or self._watch.reconcile_due()) and any(
-            self._file_stamp(path) != stamp
-            for path, stamp in (*self._disk_signature.items(), *self._directory_stamps.items())
-        ):
-            self._disk_dirty = True
+        else:
+            reconcile = self._watch.reconcile_due()
+            if (reconcile and any(
+                self._file_stamp(path) != stamp for path, stamp in self._linked_stamps.items()
+            )) or ((not self._watch.active or self._watch.failed or reconcile) and any(
+                self._file_stamp(path) != stamp
+                for path, stamp in (*self._disk_signature.items(), *self._directory_stamps.items())
+            )):
+                self._disk_dirty = True
         return self._disk_dirty
 
     def refresh(self, force: bool = False) -> int:
@@ -541,7 +549,7 @@ class SkillRegistry:
                     truncated=trunc, errors=errs,
                 ):
                     path = str(directory / "SKILL.md")
-                    stamp = self._file_stamp(path)
+                    stamp = self._file_stamp(path, errors=errs)
                     if stamp is not None:
                         signature[path] = stamp
             with self._lock:
@@ -564,6 +572,7 @@ class SkillRegistry:
                 for path, (n, due) in list(self._unread.items()):
                     if due <= now:
                         self._unread[path] = (n, now + self._backoff(n))
+                self._next_unread_due = min((due for _, due in self._unread.values()), default=None)
                 if signature != self._disk_signature or retry:
                     self._snapshot = None
                     self._disk_metas = {
@@ -764,6 +773,7 @@ class SkillRegistry:
                     skill_dir,
                     source,
                     always_enabled=layer_always_enabled,
+                    errors=scan_errors,
                 )
                 if meta is None:
                     continue
@@ -928,14 +938,21 @@ class SkillRegistry:
             for directory, top, linked in level:
                 manual = os.path.join(directory, "SKILL.md")
                 if linked:
-                    linked_stamps[directory] = SkillRegistry._file_stamp(directory)
-                    linked_stamps[manual] = SkillRegistry._file_stamp(manual)
-                if depth and os.path.isfile(manual):
+                    linked_stamps[directory] = SkillRegistry._file_stamp(directory, errors=errors)
+                    linked_stamps[manual] = SkillRegistry._file_stamp(manual, errors=errors)
+                is_manual = False
+                if depth:
+                    try:
+                        is_manual = stat.S_ISREG(os.stat(manual).st_mode)
+                    except OSError as exc:
+                        if errors is not None and not isinstance(exc, _VANISHED):
+                            errors.append(True)
+                if is_manual:
                     if linked_stamps is not None and os.path.islink(manual):
                         # os.stat follows the link, so this stamps the target file
-                        linked_stamps[manual] = SkillRegistry._file_stamp(manual)
+                        linked_stamps[manual] = SkillRegistry._file_stamp(manual, errors=errors)
                         real = os.path.realpath(manual)
-                        linked_stamps[real] = SkillRegistry._file_stamp(real)
+                        linked_stamps[real] = SkillRegistry._file_stamp(real, errors=errors)
                     yield Path(directory), (default_source if depth == 1 else top)
                     continue
                 if linked_stamps is not None and depth and os.path.islink(manual):
@@ -943,7 +960,7 @@ class SkillRegistry:
                     linked_stamps[manual] = None
                     linked_stamps[os.path.realpath(manual)] = None
                 if directory_stamps is not None:
-                    directory_stamps[directory] = SkillRegistry._file_stamp(directory)
+                    directory_stamps[directory] = SkillRegistry._file_stamp(directory, errors=errors)
                 if depth == max_depth:
                     continue
                 children = []
@@ -980,10 +997,12 @@ class SkillRegistry:
                 break
 
     @staticmethod
-    def _file_stamp(path: str) -> tuple[int, ...] | None:
+    def _file_stamp(path: str, *, errors: list[bool] | None = None) -> tuple[int, ...] | None:
         try:
             stat = os.stat(path)
-        except OSError:
+        except OSError as exc:
+            if errors is not None and not isinstance(exc, _VANISHED):
+                errors.append(True)
             return None
         return stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size, stat.st_ino
 
@@ -993,12 +1012,19 @@ class SkillRegistry:
         source: str,
         *,
         always_enabled: bool = True,
+        errors: list[bool] | None = None,
     ) -> SkillMeta | None:
         path = str(skill_dir / "SKILL.md")
-        stamp = self._file_stamp(path)
+        stamp_errors: list[bool] = []
+        stamp = self._file_stamp(path, errors=stamp_errors)
         if stamp is None:
+            if stamp_errors:
+                if errors is not None:
+                    errors.extend(stamp_errors)
+                return None
             with self._lock:
                 self._unread.pop(path, None)
+                self._next_unread_due = min((due for _, due in self._unread.values()), default=None)
             return None
         key = (path, source, always_enabled)
         with self._lock:
@@ -1021,6 +1047,7 @@ class SkillRegistry:
                 self._unread.pop(path, None)
                 if self._disk_revision == generation:
                     self._disk_metas[key] = (stamp, meta)
+            self._next_unread_due = min((due for _, due in self._unread.values()), default=None)
         return meta
 
 

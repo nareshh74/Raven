@@ -2414,6 +2414,8 @@ class TurnPathMixin:
             # shape the messages arrived in, and the prompt-cache prefix stays
             # stable because the same arrivals always fold the same way.
             call_messages = merge_mid_turn(call_messages, replay=True)
+            if session_key:
+                self._restore_skill_tracker(session_key, call_messages)
             # Sized to the prompt it goes out beside, which is the room the
             # history strategy's trigger holds back: near that line the model's
             # whole ceiling no longer fits, and a provider that checks

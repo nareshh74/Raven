@@ -146,6 +146,40 @@ def _seed_history(agent: AgentLoop) -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("revoked", [False, True])
+async def test_pruned_skill_change_restored_on_the_provider_payload(workspace, monkeypatch, revoked):
+    from types import SimpleNamespace
+
+    from raven.agent.tools.skill_gates import SkillReadTracker
+    from raven.context_engine.runtime_context import SKILL_RELOAD_STATES
+
+    provider = _ScriptProvider([LLMResponse(content="done", finish_reason="stop")])
+    agent = _agent(workspace, provider, compact=False)
+    tracker = agent._skill_read_tracker = SkillReadTracker()
+    tracker.mark_read("id", session_key=_KEY, canonical_id="id", content_digest="A")
+    skills = {} if revoked else {
+        "id": SimpleNamespace(name="id", canonical_id="id", content_digest="B", body="fresh instructions")
+    }
+    snapshot = SimpleNamespace(by_canonical_id=skills)
+    first = {"role": "user", "content": "previous"}
+    agent._append_active_skill_changes(_KEY, "log", [first], {"id": "A"}, snapshot)
+    agent._settle_skill_tracker(_KEY, [first])
+    history = {"role": "user", "content": first["content"], SKILL_RELOAD_STATES: first[SKILL_RELOAD_STATES]}
+    original = agent.strategies.before_llm_call
+
+    async def prune(messages, tools, model):
+        messages, tools, model = await original(messages, tools, model)
+        agent._append_active_skill_changes(_KEY, "log", [history, *messages], {"id": "A"}, snapshot)
+        return messages, tools, model
+
+    monkeypatch.setattr(agent.strategies, "before_llm_call", prune)
+    await agent._process_message(_turn("next"))
+    required = 'states="id=revoked"' if revoked else 'states="id=B"'
+    assert any(required in text for text in _texts(provider.main_calls[0]))
+    assert tracker.has_read("id", session_key=_KEY) is not revoked
+
+
+@pytest.mark.asyncio
 async def test_a_head_summary_on_the_first_turn_is_not_filed(workspace):
     provider = _ScriptProvider(
         [
