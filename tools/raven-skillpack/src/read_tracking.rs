@@ -19,8 +19,9 @@ fn has_failure(value: &Value) -> bool {
                 || map.get("is_error") == Some(&Value::Bool(true))
                 || map.get("isError") == Some(&Value::Bool(true))
                 || map.get("success") == Some(&Value::Bool(false))
+                || map.get("ok") == Some(&Value::Bool(false))
                 || map.get("interrupted") == Some(&Value::Bool(true))
-                || ["exit_code", "exitCode"]
+                || ["exit", "exit_code", "exitCode"]
                     .iter()
                     .any(|k| map.get(*k).is_some_and(|v| v.as_i64() != Some(0)))
                 || ["status", "resultType", "result_type"].iter().any(|k| {
@@ -77,14 +78,14 @@ pub fn succeeded(runtime: &str, event: &str, payload: &Value) -> bool {
             == Some("success");
     }
     if runtime == "opencode" && event == "tool.execute.after" {
-        // Fail closed: metadata must carry positive success evidence and output must be non-empty.
+        // Fail closed: failure indicators veto first; success needs an explicit positive
+        // signal (a bare `truncated` or `directory` flag proves nothing).
         let ok_meta = result.get("metadata").is_some_and(|m| {
             !has_failure(m)
                 && (m.get("exit").or_else(|| m.get("exitCode")).and_then(Value::as_i64) == Some(0)
+                    || m.get("ok") == Some(&Value::Bool(true))
                     || m.get("success") == Some(&Value::Bool(true))
-                    || m.get("directory").is_some_and(Value::is_string)
-                    || m.get("preview").is_some_and(Value::is_string)
-                    || m.get("truncated").is_some_and(Value::is_boolean))
+                    || m.get("status").and_then(Value::as_str) == Some("ok"))
         });
         return ok_meta && nonempty(result.get("output"));
     }
@@ -684,6 +685,17 @@ mod tests {
         }
         let plain = serde_json::json!({"metadata":{},"output":"Error: permission denied"});
         assert!(!succeeded("opencode", "tool.execute.after", &plain));
+    }
+
+    #[test]
+    fn opencode_requires_explicit_success_and_vetoes_failure() {
+        let after = |out: Value| succeeded("opencode", "tool.execute.after", &serde_json::json!({"output": out}));
+        assert!(!after(serde_json::json!({"metadata":{"exit":1,"truncated":false},"output":"Error: permission denied"})));
+        assert!(!after(serde_json::json!({"metadata":{"truncated":false},"output":"Error: permission denied"})));
+        assert!(!after(serde_json::json!({"metadata":{"truncated":false},"output":"content"})));
+        assert!(!after(serde_json::json!({"metadata":{"exit":0,"error":"boom"},"output":"content"})));
+        assert!(!after(serde_json::json!({"metadata":{"ok":true},"ok":false,"output":"content"})));
+        assert!(after(serde_json::json!({"metadata":{"exit":0,"truncated":false},"output":"content"})));
     }
 
     fn json_value(text: &str) -> Value {

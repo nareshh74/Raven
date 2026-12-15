@@ -29,7 +29,6 @@ is an internal data layer.
 from __future__ import annotations
 
 import hashlib
-import itertools
 import logging
 import os
 import re
@@ -249,6 +248,64 @@ def build_skill_meta(
     )
 
 
+class _ChangeWatch:
+    """Kernel directory-change notification per root (Windows); inert elsewhere.
+
+    ``poll`` is a zero-timeout wait per root: no thread, no stat walk, and an
+    edit anywhere under a root is seen on the very next call.
+    """
+
+    def __init__(self) -> None:
+        self._handles: dict[str, int] = {}
+        self._k32 = None
+        if os.name == "nt":
+            try:
+                import ctypes
+                from ctypes import wintypes
+
+                k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+                k32.FindFirstChangeNotificationW.restype = ctypes.c_void_p
+                k32.FindFirstChangeNotificationW.argtypes = [wintypes.LPCWSTR, wintypes.BOOL, wintypes.DWORD]
+                k32.WaitForSingleObject.argtypes = [ctypes.c_void_p, wintypes.DWORD]
+                k32.WaitForSingleObject.restype = wintypes.DWORD
+                k32.FindCloseChangeNotification.argtypes = [ctypes.c_void_p]
+                self._k32 = k32
+            except (OSError, AttributeError):
+                self._k32 = None
+
+    @property
+    def active(self) -> bool:
+        return self._k32 is not None
+
+    def close(self) -> None:
+        if not self.active:
+            return
+        for handle in self._handles.values():
+            if handle:
+                self._k32.FindCloseChangeNotification(handle)
+        self._handles = {}
+
+    def arm(self, roots: list[str]) -> None:
+        if not self.active:
+            return
+        self.close()
+        # file name | dir name | size | last write, whole subtree
+        for root in roots:
+            handle = self._k32.FindFirstChangeNotificationW(root, True, 0x1 | 0x2 | 0x8 | 0x10) if os.path.isdir(root) else None
+            self._handles[root] = handle if handle not in (None, 0, 2**64 - 1, 2**32 - 1) else 0
+
+    def poll(self, roots: list[str]) -> bool:
+        if set(roots) != set(self._handles):
+            return True
+        for root, handle in self._handles.items():
+            if not handle:
+                if os.path.isdir(root):  # root appeared since arm
+                    return True
+            elif self._k32.WaitForSingleObject(handle, 0) == 0:
+                return True
+        return False
+
+
 class SkillRegistry:
     """Read-only view of the on-disk skill pool.
 
@@ -285,14 +342,6 @@ class SkillRegistry:
         if extra_dirs:
             self._extra_dirs.extend(extra_dirs)
         self.builtin_skills = builtin_skills_dir or _DEFAULT_BUILTIN_SKILLS_DIR
-        self._metas_cache: list[SkillMeta] | None = None
-        # Primary key: (source, name). One entry per physical skill, mirror
-        # entries with colliding names across sources are kept distinct here.
-        self._by_full_key: dict[tuple[str, str], SkillMeta] | None = None
-        # Secondary index: name → first-priority meta (workspace > external >
-        # builtin > other sources alphabetical), for callers that do not
-        # carry a source.
-        self._by_name: dict[str, SkillMeta] | None = None
         # Sources that need a partial rescan on the next ``list_all``.
         # Empty set + ``_metas_cache`` not None ⇒ cache is fresh.
         # Populated by :meth:`invalidate_source` so that small mutations
@@ -305,74 +354,108 @@ class SkillRegistry:
         # RLock so a future caller can compose ``invalidate_*`` inside
         # a locked section without deadlocking.
         self._lock = threading.RLock()
-        self._next_disk_check = 0.0
+        # Held (never with ``_lock``) while a rebuild does disk I/O, so readers
+        # of the published snapshot never wait on the disk.
+        self._refresh_lock = threading.Lock()
+        # Immutable (metas, by_full_key, by_name) triple, swapped atomically.
+        self._snapshot: tuple[list[SkillMeta], dict, dict] | None = None
         self._disk_signature: dict[str, tuple[int, ...] | None] | None = None
         self._directory_stamps: dict[str, tuple[int, ...] | None] = {}
         self._disk_metas: dict[tuple[str, str, bool], tuple[tuple[int, ...], SkillMeta | None]] = {}
         self._disk_revision = 0
-        self._refresh_running = threading.Lock()
+        self._disk_dirty = True
+        self._watch = _ChangeWatch()
+
+    def __del__(self) -> None:
+        try:
+            self._watch.close()
+        except Exception:
+            pass
+
+    @property
+    def _metas_cache(self) -> list[SkillMeta] | None:
+        snap = self._snapshot
+        return snap[0] if snap is not None else None
+
+    @property
+    def _by_full_key(self) -> dict[tuple[str, str], SkillMeta] | None:
+        snap = self._snapshot
+        return snap[1] if snap is not None else None
+
+    @property
+    def _by_name(self) -> dict[str, SkillMeta] | None:
+        snap = self._snapshot
+        return snap[2] if snap is not None else None
 
     # ------------------------------------------------------------------
     # Public API
     # ------------------------------------------------------------------
 
     def revision(self) -> int:
-        """Return the cached disk revision; never blocks on disk after the cold scan.
+        """Disk revision; bumps as soon as a skill is added, edited or removed.
 
-        When the 5 s poll is due, a single background thread refreshes it, so a
-        change shows up on a later call. Use :meth:`refresh` for a synchronous check.
+        Warm cost is O(roots): a kernel change notification on Windows, a stat
+        pass elsewhere. A rescan happens only after a change.
         """
-        if self._disk_signature is None:
-            return self.refresh()
-        if time.monotonic() >= self._next_disk_check and self._refresh_running.acquire(blocking=False):
-            self._next_disk_check = time.monotonic() + 5.0
+        return self.refresh()
 
-            def _run() -> None:
-                try:
-                    self.refresh(force=True)
-                finally:
-                    self._refresh_running.release()
-
-            try:
-                threading.Thread(target=_run, name="skill-revision", daemon=True).start()
-            except RuntimeError:
-                self._refresh_running.release()
-        return self._disk_revision
+    def _poll_dirty(self) -> bool:
+        if self._disk_dirty or self._disk_signature is None:
+            return True
+        roots = [str(root) for root, _, _ in self._layers()]
+        if self._watch.active:
+            if self._watch.poll(roots):
+                self._disk_dirty = True
+        elif any(
+            self._file_stamp(path) != stamp
+            for path, stamp in (*self._disk_signature.items(), *self._directory_stamps.items())
+        ):
+            self._disk_dirty = True
+        return self._disk_dirty
 
     def refresh(self, force: bool = False) -> int:
-        """Synchronously check skill roots (at most every five seconds unless ``force``)."""
-        with self._lock:
-            now = time.monotonic()
-            if force or now >= self._next_disk_check:
-                signature = {path: self._file_stamp(path) for path in self._disk_signature or ()}
-                if (
-                    self._disk_signature is None
-                    or None in signature.values()
-                    or any(self._file_stamp(path) != stamp for path, stamp in self._directory_stamps.items())
+        """Rescan skill roots when a change is signalled (or ``force``).
+
+        Disk I/O runs under ``_refresh_lock`` only. A caller that finds a
+        rescan already running returns the last published revision instead of
+        waiting, unless nothing has been published yet.
+        """
+        if force:
+            self._disk_dirty = True
+        if not self._poll_dirty():
+            return self._disk_revision
+        if not self._refresh_lock.acquire(blocking=self._disk_signature is None):
+            return self._disk_revision
+        try:
+            if not self._disk_dirty and self._disk_signature is not None:
+                return self._disk_revision
+            self._disk_dirty = False
+            roots = [str(root) for root, _, _ in self._layers()]
+            self._watch.arm(roots)  # armed before the scan so a concurrent edit is not lost
+            signature: dict[str, tuple[int, ...] | None] = {}
+            directories: dict[str, tuple[int, ...] | None] = {}
+            for root, _, _ in self._layers():
+                for directory, _ in self._iter_skill_dirs(
+                    root, max_depth=self._scan_max_depth, directory_stamps=directories,
+                    limit=_MAX_WATCHED_SKILLS,
                 ):
-                    signature = {}
-                    directories = {}
-                    for root, _, _ in self._layers():
-                        for directory, _ in itertools.islice(self._iter_skill_dirs(
-                            root, max_depth=self._scan_max_depth, directory_stamps=directories,
-                        ), _MAX_WATCHED_SKILLS):
-                            path = str(directory / "SKILL.md")
-                            stamp = self._file_stamp(path)
-                            if stamp is not None:
-                                signature[path] = stamp
-                    self._directory_stamps = directories
+                    path = str(directory / "SKILL.md")
+                    stamp = self._file_stamp(path)
+                    if stamp is not None:
+                        signature[path] = stamp
+            with self._lock:
                 if self._disk_signature is not None and signature != self._disk_signature:
-                    self._metas_cache = None
-                    self._by_full_key = None
-                    self._by_name = None
+                    self._snapshot = None
                     self._disk_metas = {
                         key: cached for key, cached in self._disk_metas.items()
                         if signature.get(key[0]) == cached[0]
                     }
                     self._disk_revision += 1
                 self._disk_signature = signature
-                self._next_disk_check = time.monotonic() + 5.0
-            return self._disk_revision
+                self._directory_stamps = directories
+                return self._disk_revision
+        finally:
+            self._refresh_lock.release()
 
     def invalidate_cache(self) -> None:
         """Drop the entire cache so the next ``list_all`` re-scans disk.
@@ -383,9 +466,7 @@ class SkillRegistry:
         builtin / workspace / external sets.
         """
         with self._lock:
-            self._metas_cache = None
-            self._by_full_key = None
-            self._by_name = None
+            self._snapshot = None
             self._dirty_sources.clear()
             self._disk_metas.clear()
             self._disk_revision += 1
@@ -404,7 +485,7 @@ class SkillRegistry:
         do a full scan anyway.
         """
         with self._lock:
-            if self._metas_cache is None:
+            if self._snapshot is None:
                 return
             self._dirty_sources.add(source)
             self._disk_metas = {key: value for key, value in self._disk_metas.items() if key[1] != source}
@@ -488,25 +569,33 @@ class SkillRegistry:
         of re-tokenizing the unchanged builtin / workspace / external
         slices.
 
-        Holds :attr:`_lock` for the full rebuild so a concurrent
-        watcher-thread :meth:`invalidate_source` cannot race the cache
-        tail-clear and lose the flag. Lock contention is negligible —
-        invalidations are infrequent and rebuilds short.
+        Readers of the published snapshot take no lock; a rebuild runs under
+        :attr:`_refresh_lock` and publishes by swapping :attr:`_snapshot`.
         """
-        with self._lock:
-            self.refresh()
-            return self._list_all_locked()
+        self.refresh()
+        snap = self._snapshot
+        if snap is not None and not self._dirty_sources:
+            return snap[0]
+        return self._rebuild()[0]
 
-    def _list_all_locked(self) -> list[SkillMeta]:
-        if self._metas_cache is not None and not self._dirty_sources:
-            return self._metas_cache
+    def _rebuild(self) -> tuple[list[SkillMeta], dict, dict]:
+        with self._refresh_lock:
+            snap = self._snapshot
+            if snap is not None and not self._dirty_sources:
+                return snap
+            with self._lock:
+                dirty = set(self._dirty_sources)
+            return self._build_snapshot(snap, dirty)
 
+    def _build_snapshot(self, snap, dirty_sources: set[str]):
+        _metas_cache = snap[0] if snap is not None else None
+        _dirty_sources = dirty_sources
         # Carry over still-valid cached entries (i.e. sources NOT in
         # ``_dirty_sources``). Full rebuild path treats every source as
         # dirty, which ``filter_in`` below rejects → starts empty.
-        if self._metas_cache is not None:
-            kept = [m for m in self._metas_cache if m.source not in self._dirty_sources]
-            wanted_dirty = self._dirty_sources
+        if _metas_cache is not None:
+            kept = [m for m in _metas_cache if m.source not in _dirty_sources]
+            wanted_dirty = _dirty_sources
         else:
             kept = []
             wanted_dirty = None  # full scan: keep every source we find
@@ -529,6 +618,7 @@ class SkillRegistry:
                 root,
                 default_source=layer_label,
                 max_depth=self._scan_max_depth,
+                limit=_MAX_WATCHED_SKILLS,
             ):
                 if wanted_dirty is not None and source not in wanted_dirty:
                     continue
@@ -584,11 +674,11 @@ class SkillRegistry:
             len(metas),
         )
 
-        self._metas_cache = metas
-        self._by_full_key = full_key
-        self._by_name = by_name
-        self._dirty_sources.clear()
-        return metas
+        published = (metas, full_key, by_name)
+        with self._lock:
+            self._snapshot = published
+            self._dirty_sources -= dirty_sources
+        return published
 
     def get(self, name: str, source: str | None = None) -> SkillMeta | None:
         """Single skill's metadata (O(1) after first list_all).
@@ -597,23 +687,21 @@ class SkillRegistry:
         first mirror source alphabetical). Pass ``source=`` for an exact
         compound-key lookup.
         """
-        with self._lock:
-            self.refresh()
-            if self._by_name is None:
-                self._list_all_locked()
-            if source is not None:
-                return (self._by_full_key or {}).get((source, name))
-            return self._by_name.get(name) if self._by_name else None
+        self.refresh()
+        snap = self._snapshot
+        if snap is None or self._dirty_sources:
+            snap = self._rebuild()
+        if source is not None:
+            return snap[1].get((source, name))
+        return snap[2].get(name)
 
     def names(self) -> list[str]:
-        """Every name a source-less :meth:`get` resolves, as of the last scan.
-
-        Reads the index :meth:`get` reads, so a source marked dirty since is
-        not rescanned here.
-        """
-        if self._by_name is None:
+        """Every name a source-less :meth:`get` resolves, as of the last scan."""
+        snap = self._snapshot
+        if snap is None:
             self.list_all()
-        return list(self._by_name or ())
+            snap = self._snapshot
+        return list(snap[2]) if snap else []
 
     def get_body(self, name: str, source: str | None = None) -> str | None:
         """Full SKILL.md content. Resolves through ``list_all`` to handle
@@ -669,34 +757,50 @@ class SkillRegistry:
         default_source: str = "workspace",
         max_depth: int = 5,
         directory_stamps: dict[str, tuple[int, ...] | None] | None = None,
+        limit: int | None = None,
     ):
         """Yield ``(skill_dir, source)`` pairs from a bounded walk for ``SKILL.md``.
 
         ``max_depth`` (R2) caps how many directory levels below ``root``
-        are searched. SKILL.md deeper than ``max_depth`` are silently
-        skipped, preventing unbounded filesystem walks on huge mirrors.
+        are searched; ``limit`` stops the walk itself once that many skills are
+        found, so a huge mirror is never fully traversed. Breadth-first and
+        name-sorted per level, so the result is deterministic.
         """
         ignored = {".git", "node_modules", "__pycache__", ".venv", "target", "workspaces"}
-        matches = []
         manual_name = os.path.normcase("SKILL.md")
         if directory_stamps is not None:
             directory_stamps[str(root)] = SkillRegistry._file_stamp(str(root))
-        for directory, children, files in os.walk(root):
-            parent = Path(directory)
-            parts = parent.relative_to(root).parts
-            depth = len(parts)
-            if depth and any(os.path.normcase(name) == manual_name for name in files):
-                matches.append((depth, parent, default_source if depth == 1 else parts[0]))
-                children.clear()
-            else:
-                if directory_stamps is not None and depth:
+        found = 0
+        level = [(str(root), "")]
+        for depth in range(1, max_depth + 2):
+            nxt = []
+            for directory, top in level:
+                try:
+                    with os.scandir(directory) as it:
+                        entries = sorted(it, key=lambda e: e.name)
+                except OSError:
+                    continue
+                children = []
+                has_manual = False
+                for entry in entries:
+                    try:
+                        if entry.is_dir(follow_symlinks=True):
+                            if os.path.normcase(entry.name) not in ignored:
+                                children.append(entry)
+                        elif os.path.normcase(entry.name) == manual_name:
+                            has_manual = True
+                    except OSError:
+                        continue
+                if depth > 1 and has_manual:
+                    yield Path(directory), (default_source if depth == 2 else top)
+                    found += 1
+                    if limit is not None and found >= limit:
+                        return
+                    continue
+                if directory_stamps is not None and depth > 1:
                     directory_stamps[directory] = SkillRegistry._file_stamp(directory)
-                if depth >= max_depth:
-                    children.clear()
-                else:
-                    children[:] = [name for name in children if os.path.normcase(name) not in ignored]
-        for _, parent, source in sorted(matches, key=lambda match: (match[0], str(match[1]))):
-            yield parent, source
+                nxt.extend((entry.path, top or entry.name) for entry in children)
+            level = nxt
 
     @staticmethod
     def _file_stamp(path: str) -> tuple[int, ...] | None:

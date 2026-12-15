@@ -291,8 +291,6 @@ def test_localpool_against_real_skill_registry(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize("layer", ["workspace", "builtin"])
 def test_localpool_reloads_changed_added_and_removed_skills(tmp_path: Path, monkeypatch, layer: str) -> None:
-    clock = [100.0]
-    monkeypatch.setattr("raven.memory_engine.skill_local.registry.time.monotonic", lambda: clock[0])
     builtin = tmp_path / "builtin"
     root = tmp_path / "skills" if layer == "workspace" else builtin
     manual = root / "probe" / "SKILL.md"
@@ -303,8 +301,6 @@ def test_localpool_reloads_changed_added_and_removed_skills(tmp_path: Path, monk
     assert [hit.name for hit in pool.search("quartz")] == ["probe"]
 
     manual.write_text("---\nname: probe\ndescription: zircon\n---\nzircon", encoding="utf-8")
-    assert pool.search("zircon") == []
-    clock[0] += 5.0
     assert pool.search("quartz") == []
     assert [hit.name for hit in pool.search("zircon")] == ["probe"]
     assert registry.get("probe").description == "zircon"
@@ -312,44 +308,8 @@ def test_localpool_reloads_changed_added_and_removed_skills(tmp_path: Path, monk
     added = root / "added" / "SKILL.md"
     added.parent.mkdir()
     added.write_text("---\nname: added\ndescription: opal\n---\nopal", encoding="utf-8")
-    clock[0] += 5.0
     assert [hit.name for hit in pool.search("opal")] == ["added"]
 
     manual.unlink()
-    clock[0] += 5.0
     assert pool.search("zircon") == []
     assert registry.get("probe") is None
-
-
-def test_registry_poll_interval_starts_after_slow_traversal(tmp_path: Path, monkeypatch) -> None:
-    clock = [100.0]
-    monkeypatch.setattr("raven.memory_engine.skill_local.registry.time.monotonic", lambda: clock[0])
-    root = tmp_path / "skills"
-    manual = root / "probe" / "SKILL.md"
-    manual.parent.mkdir(parents=True)
-    manual.write_text("---\nname: probe\n---\nInstructions.", encoding="utf-8")
-    registry = SkillRegistry(tmp_path, builtin_skills_dir=tmp_path / "no-builtin")
-    monkeypatch.setattr(registry, "_layers", lambda: [(root, "workspace", True)])
-    original = registry._iter_skill_dirs
-    checks = []
-
-    def slow_walk(*args, **kwargs):
-        checks.append(clock[0])
-        clock[0] += 6.0
-        yield from original(*args, **kwargs)
-
-    monkeypatch.setattr(registry, "_iter_skill_dirs", slow_walk)
-    registry.list_all()
-    checks.clear()
-    clock[0] = 200.0
-    (root / "other").mkdir()  # directory change forces a re-walk; unchanged trees are stat-checked only
-    registry.revision()
-    for _ in range(20):
-        registry.list_all()
-        registry.get("probe")
-        assert registry.check_available("probe")
-    assert checks == [200.0]
-    clock[0] += 5.0
-    (root / "other2").mkdir()
-    registry.get("probe")
-    assert checks == [200.0, 211.0]

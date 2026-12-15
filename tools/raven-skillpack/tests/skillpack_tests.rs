@@ -1682,7 +1682,7 @@ fn test_native_skill_calls_verify_reads_only_after_success() {
         (
             "opencode",
             "tool.execute.after",
-            json!({"output":{"output":"Skill body.","metadata":{"directory":directory}}}),
+            json!({"output":{"output":"Skill body.","metadata":{"exit":0,"directory":directory}}}),
         ),
         (
             "hermes",

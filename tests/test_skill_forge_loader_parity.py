@@ -463,9 +463,9 @@ class TestSkillRegistryCacheInvalidation:
             encoding="utf-8",
         )
 
-        # Without invalidation the cache hides the new file.
+        # The change watch sees the new file without any invalidation.
         names = {m.name for m in store.list_all()}
-        assert "dynamic-skill" not in names
+        assert "dynamic-skill" in names
 
         store.invalidate_source("everos")
         after = store.list_all()

@@ -12,6 +12,8 @@ agent actually holds: :func:`collect_tool_names` for the two that gate
 
 from __future__ import annotations
 
+import asyncio
+
 import base64
 import mimetypes
 import platform
@@ -1011,6 +1013,17 @@ class FrozenSkillCatalogBuilder:
                 current = candidate
             return SimpleNamespace(entries=(), text=current, full_ids=(), deltas=(), warnings=(str(exc),))
 
+    def _visible_metas(self, registry: Any, catalog: Any) -> tuple:
+        # Sync disk-touching registry reads; callers run this off the event loop.
+        metas = tuple(registry.list_all()) if registry is not None else ()
+        blocked = {n.lower() for n in (getattr(catalog, "blocklist", ()) or ())}
+        metas = tuple(m for m in metas if m.name.lower() not in blocked
+                      and (not getattr(m, "specialists", ()) or self.specialist_id is None
+                           or self.specialist_id.lower() in {s.lower() for s in m.specialists})
+                      and (not hasattr(registry, "check_available")
+                           or registry.check_available(m.name, source=m.source)))
+        return metas
+
     async def build(self, ctx: Any) -> Any:
         from types import SimpleNamespace
         from raven.contracts.context import Segment
@@ -1030,13 +1043,7 @@ class FrozenSkillCatalogBuilder:
         cached = self._session_cache.get(key)
         if cached is None or cached[0] != cache_key:
             registry = getattr(self.catalog, "registry", None)
-            metas = tuple(registry.list_all()) if registry is not None else ()
-            blocked = {n.lower() for n in (getattr(self.catalog, "blocklist", ()) or ())}
-            metas = tuple(m for m in metas if m.name.lower() not in blocked
-                          and (not getattr(m, "specialists", ()) or self.specialist_id is None
-                               or self.specialist_id.lower() in {s.lower() for s in m.specialists})
-                          and (not hasattr(registry, "check_available")
-                               or registry.check_available(m.name, source=m.source)))
+            metas = await asyncio.to_thread(self._visible_metas, registry, self.catalog)
             # Phase A builds the frozen system prefix before Phase B compacts raw session_messages;
             # counting uncompacted history here aborts long sessions before compaction can run.
             existing_tokens = int(getattr(ctx, "existing_message_tokens", 0) or 0)

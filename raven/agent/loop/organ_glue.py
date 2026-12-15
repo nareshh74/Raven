@@ -31,6 +31,10 @@ from raven.observability.purpose import purpose as _llm_purpose
 from raven.session.refs import tool_result_view
 
 
+_REVOKED = "revoked"
+_RELOAD_STATES_RE = re.compile(r'<raven-skill-context source="active_reload" states="([^"]*)"')
+
+
 class OrganGlueMixin:
     """Optional-organ glue: context assembly, memory store pipeline, skill
     injection, vision routing."""
@@ -305,8 +309,9 @@ class OrganGlueMixin:
             else None
         )
         if assembled.metadata.get(HISTORY_COMPACTED_META):
-            self._apply_compaction_skill_survival(
-                session_key, messages, log_id=log_id, active_full_ids=active_full_ids
+            await asyncio.to_thread(
+                self._apply_compaction_skill_survival,
+                session_key, messages, log_id=log_id, active_full_ids=active_full_ids,
             )
         meta_ids = assembled.metadata.get("injected_skill_ids") if assembled.metadata else None
         startup_degraded = bool(
@@ -411,19 +416,27 @@ class OrganGlueMixin:
             return
         from raven.agent.skills.router import render_restored_skills_block
 
-        cache = getattr(self, "_active_skill_tail", None)
-        if cache is None:
-            cache = self._active_skill_tail = {}
-        cached_log, frozen, previous = cache.get(session_key, (None, None, {}))
-        if cached_log != log_id or frozen != active_full_ids:
-            previous = dict(active_full_ids)
-        current = dict(previous)
+        # The model's visible state is whatever the assembled history shows: the
+        # last reload/revocation marker per skill, else the frozen startup digest.
+        visible = dict(active_full_ids)
+        for message in messages:
+            content = message.get("content")
+            texts = [content] if isinstance(content, str) else [
+                part.get("text") or "" for part in content or () if isinstance(part, dict)
+            ]
+            for text in texts:
+                for found in _RELOAD_STATES_RE.finditer(text):
+                    for entry in found.group(1).split("|"):
+                        skill_id, _, state = entry.rpartition("=")
+                        if skill_id in visible:
+                            visible[skill_id] = state
+        current = {}
         updates = []
         revoked = []
         for skill_id in active_full_ids:
             skill = snapshot.by_canonical_id.get(skill_id)
-            digest = skill.content_digest if skill is not None else None
-            if previous[skill_id] == digest:
+            digest = skill.content_digest if skill is not None else _REVOKED
+            if visible[skill_id] == digest:
                 continue
             current[skill_id] = digest
             if skill is None:
@@ -433,9 +446,10 @@ class OrganGlueMixin:
         if updates or revoked:
             block, _ = render_restored_skills_block(updates, max_skills=len(updates), max_tokens=float("inf"))
             notice = "\n".join(f"- {skill_id}: revoked; disregard its earlier instructions." for skill_id in revoked)
+            states = "|".join(f"{k}={v}" for k, v in current.items())
             self._append_to_user_message_tail(
                 messages,
-                '<raven-skill-context source="active_reload">\n'
+                f'<raven-skill-context source="active_reload" states="{states}">\n'
                 'These updates supersede earlier copies of the same skills.\n'
                 f"{notice}\n{block}\n</raven-skill-context>",
             )
@@ -446,7 +460,6 @@ class OrganGlueMixin:
                 for skill in updates:
                     tracker.mark_read(skill.name, session_key=session_key, canonical_id=skill.canonical_id,
                                       content_digest=skill.content_digest)
-        cache[session_key] = (log_id, active_full_ids, current)
 
     @staticmethod
     def _append_to_user_message_tail(messages: list[dict[str, Any]], block: str) -> None:
@@ -523,9 +536,6 @@ class OrganGlueMixin:
         tracker = getattr(self, "_skill_read_tracker", None)
         if tracker is None or read_only:
             return
-        # Compaction may have dropped the user message carrying reload/revocation
-        # notices; forget delivered digests so the next turn re-emits them.
-        getattr(self, "_active_skill_tail", {}).pop(session_key, None)
         if self._skill_engine_mode == "v2":
             snapshot = self._v2_catalog_snapshot(session_key, log_id=log_id, active_full_ids=active_full_ids)
         else:
