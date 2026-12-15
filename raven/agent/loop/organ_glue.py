@@ -498,6 +498,7 @@ class OrganGlueMixin:
         self.__dict__.get("_pending_skill_tracker", {}).pop(session_key, None)
         self.__dict__.get("_skill_restore", {}).pop(session_key, None)
         self.__dict__.get("_confirmed_reload", {}).pop(session_key, None)
+        self.__dict__.get("_skill_settled", {}).pop(session_key, None)
 
     def _restore_skill_tracker(self, session_key: str, messages: list[dict[str, Any]]) -> None:
         """Reattach pruned historical changes after hooks, before the provider call."""
@@ -506,6 +507,13 @@ class OrganGlueMixin:
             return
         present_list, hist, visible, base, alt = keep
         if base is not None:  # re-stage a settled turn so this call is settled afresh
+            gone = self._superseded_skills(session_key)
+            if gone:  # a mid-turn read_skill moved these: its residency outranks the turn-opening snapshot
+                base = (
+                    [k for k in base[0] if k not in gone], [s for s in base[1] if s.canonical_id not in gone],
+                    base[2], base[3], {k: v for k, v in base[4].items() if k not in gone},
+                    {k: v for k, v in base[5].items() if k not in gone}, *base[6:])
+                hist = {k: v for k, v in hist.items() if k not in gone}
             self.__dict__.setdefault("_pending_skill_tracker", {}).setdefault(session_key, base)
         pending = self.__dict__.get("_pending_skill_tracker", {}).get(session_key)
         texts = [t for m in messages if m.get("role") == "user" for t in _message_texts(m)]
@@ -515,11 +523,9 @@ class OrganGlueMixin:
         last = next((i for i in range(len(messages) - 1, -1, -1) if messages[i].get("role") == "user"), None)
         if last is None:
             return
-        blocks = [alt[k] for k in missing]
-        if base and base[2] and any(base[2] in text for text in texts):
-            blocks.append(base[2])  # a current update that survived filtering stays beside the restored ones
-        block = "\n\n".join(blocks)
-        self._append_to_user_message_tail(messages[:last + 1], block)
+        block = "\n\n".join(alt[k] for k in missing)
+        # Append only: blocks that survived filtering (on any row) stay verbatim and in place.
+        self._append_to_user_message_tail(messages[:last + 1], block, replace=False)
         if not any(block in t for t in _message_texts(messages[last])):
             return
         from raven.context_engine.runtime_context import SKILL_RELOAD_STATES
@@ -529,7 +535,19 @@ class OrganGlueMixin:
         messages[last][SKILL_RELOAD_STATES] = states
         if pending:
             self.__dict__["_pending_skill_tracker"][session_key] = (
-                pending[0], pending[1], block, pending[3], states, *pending[5:])
+                pending[0], pending[1], pending[2] or block, pending[3], states, *pending[5:])
+
+    def _superseded_skills(self, session_key: str) -> set[str]:
+        """Skills whose tracker residency moved since reload settlement last wrote it (a mid-turn read_skill)."""
+        tracker = getattr(self, "_skill_read_tracker", None)
+        settled = self.__dict__.get("_skill_settled", {}).get(session_key)
+        if tracker is None or settled is None:
+            return set()
+        return {k for k, digests in settled.items() if self._resident_digests(tracker, session_key, k) != digests}
+
+    @staticmethod
+    def _resident_digests(tracker: Any, session_key: str, skill_id: str) -> frozenset[str]:
+        return frozenset(d for i, d in tracker.resident_keys(session_key=session_key) if i == skill_id)
 
     def _settle_skill_tracker(self, session_key: str, messages: list[dict[str, Any]]) -> None:
         """Commit each staged skill only if its exact required block reached the model."""
@@ -591,9 +609,11 @@ class OrganGlueMixin:
             if (skill.canonical_id, skill.content_digest) not in resident:
                 tracker.mark_read(skill.name, session_key=session_key, canonical_id=skill.canonical_id,
                                   content_digest=skill.content_digest)
+        self.__dict__.setdefault("_skill_settled", {})[session_key] = {
+            k: self._resident_digests(tracker, session_key, k) for k in [*absent, *(s.canonical_id for s in present)]}
 
     @staticmethod
-    def _append_to_user_message_tail(messages: list[dict[str, Any]], block: str) -> None:
+    def _append_to_user_message_tail(messages: list[dict[str, Any]], block: str, replace: bool = True) -> None:
         """Append ``block`` to the tail of the current user message and stamp ``SKILL_CONTEXT_KEY`` for persistence."""
         if not block or not messages:
             return
@@ -616,7 +636,7 @@ class OrganGlueMixin:
                 old = re.search(rf'<{tag}\s+source="{src_attr}"[^>]*>.*?</{tag}>', prior, re.DOTALL)
             else:
                 old = re.search(rf"<{tag}>.*?</{tag}>", prior, re.DOTALL)
-        if old:
+        if old and replace:
             seg = old.group(0)
 
             def _drop(text: str) -> str:

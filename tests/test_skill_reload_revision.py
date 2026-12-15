@@ -1144,8 +1144,6 @@ def test_history_restoration_respects_current_update_filtering(filtering):
     payload = current["content"]
     assert 'states="a=A2"' in payload
     assert (staged in payload) == (filtering == "kept")
-    if filtering == "kept":
-        assert payload.index('states="a=A2"') < payload.index('states="b=B2"')
     host._settle_skill_tracker("s", [current])
     resident = tracker.resident_keys(session_key="s")
     assert ("a", "A2") in resident
@@ -1366,3 +1364,59 @@ def test_combined_history_block_is_not_duplicated_after_restoration():
         assert payload.count("a=A2") == 1 and payload.count("b=B2") == 1
         host._settle_skill_tracker("s", copied)
         assert {("a", "A2"), ("b", "B2")} <= tracker.resident_keys(session_key="s")
+
+
+def test_partial_restoration_keeps_surviving_block_and_adds_missing():
+    host, ns = _host()
+    tracker = host._skill_read_tracker = SkillReadTracker()
+    frozen = {"a": "A1", "b": "B1"}
+    first = _turn(host, ns, [], frozen, {"a": "A2", "b": "B2"})
+    host._settle_skill_tracker("s", [first])
+    _turn(host, ns, [_history_of(first)], frozen, {"a": "A2", "b": "B2"})
+    one = [{"role": "user", "content": "go"}]
+    host._restore_skill_tracker("s", one)
+    host._settle_skill_tracker("s", one)
+    from raven.agent.loop.organ_glue import _RELOAD_RE
+
+    a_block = next(b for b in _RELOAD_RE.findall(one[0]["content"]) if "a=A2" in b and "b=B2" not in b)
+    two = [{"role": "user", "content": "go\n\n" + a_block, SKILL_RELOAD_STATES: {"a": "A2"}}]
+    host._restore_skill_tracker("s", two)
+    payload = two[0]["content"]
+    assert payload.count("a=A2") == 1 and payload.count("b=B2") == 1
+    host._settle_skill_tracker("s", two)
+    assert {("a", "A2"), ("b", "B2")} <= tracker.resident_keys(session_key="s")
+
+
+@pytest.mark.parametrize("revoked", [False, True])
+def test_mid_turn_read_skill_residency_survives_later_settlement(revoked):
+    host, ns = _host()
+    tracker = host._skill_read_tracker = SkillReadTracker()
+    tracker.mark_read("id", session_key="s", canonical_id="id", content_digest="A1")
+    live = {} if revoked else {"id": "A2"}
+    first = _turn(host, ns, [], {"id": "A1"}, live)
+    host._settle_skill_tracker("s", [first])
+    _turn(host, ns, [_history_of(first)], {"id": "A1"}, live)
+    one = [{"role": "user", "content": "go"}]
+    host._restore_skill_tracker("s", one)
+    host._settle_skill_tracker("s", one)
+    tracker.mark_read("id", session_key="s", canonical_id="id", content_digest="A3")  # mid-turn read_skill
+    two = [{"role": "user", "content": "go"}]
+    host._restore_skill_tracker("s", two)
+    host._settle_skill_tracker("s", two)
+    resident = tracker.resident_keys(session_key="s")
+    assert ("id", "A3") in resident and ("id", "A2") not in resident
+    assert tracker.has_read("id", session_key="s")
+
+
+def test_surviving_current_update_is_not_duplicated_onto_a_later_user_row():
+    host, ns = _host()
+    frozen = {"a": "A1", "b": "B1"}
+    first = _turn(host, ns, [], frozen, {"a": "A2", "b": "B1"})
+    host._settle_skill_tracker("s", [first])
+    current = _turn(host, ns, [_history_of(first)], frozen, {"a": "A2", "b": "B2"})
+    later = {"role": "user", "content": "more"}
+    copied = [dict(current), {"role": "assistant", "content": "ok"}, later]
+    host._restore_skill_tracker("s", copied)
+    joined = "".join(m["content"] for m in copied if isinstance(m["content"], str))
+    assert joined.count("b=B2") == 1 and joined.count("a=A2") == 1
+    assert "b=B2" in copied[0]["content"] and "b=B2" not in later["content"]

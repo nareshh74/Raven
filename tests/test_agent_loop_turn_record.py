@@ -221,7 +221,6 @@ async def test_pruned_mixed_skill_history_preserves_current_provider_states(work
     assert "B2-CURRENT" in payload
     authoritative = "a: revoked;" if revoked else "A3-CURRENT"
     assert authoritative in payload
-    assert payload.index("B2-CURRENT") < payload.index(authoritative)
     expected = {("b", "B2")} if revoked else {("a", "A3"), ("b", "B2")}
     assert tracker.resident_keys(session_key=_KEY) == frozenset(expected)
     assert tracker.has_read("a", session_key=_KEY) is not revoked
@@ -1277,3 +1276,28 @@ async def test_an_autofill_row_is_sent_as_the_preview_the_session_files(workspac
     assert len(files) == 1
     assert str(files[0].resolve()) in filed["content"], "no managed file is orphaned"
     assert summary in files[0].read_text(encoding="utf-8")
+
+
+def test_closing_save_files_only_the_reload_state_the_last_call_delivered():
+    from types import SimpleNamespace
+
+    from raven.agent.tools.skill_gates import SkillReadTracker
+    from raven.context_engine.runtime_context import SKILL_RELOAD_STATES
+
+    from tests.test_skill_reload_revision import _host
+
+    host, _ns = _host()
+    tracker = host._skill_read_tracker = SkillReadTracker()
+    tracker.mark_read("b", session_key=_KEY, canonical_id="b", content_digest="B1")
+    row = {"role": "user", "content": "go"}
+    host.sessions = SimpleNamespace(peek=lambda key: SimpleNamespace(messages=[row]))
+    snap = SimpleNamespace(by_canonical_id={"b": SimpleNamespace(content_digest="B2", canonical_id="b", name="b", body="x")})
+    msgs = [{"role": "user", "content": "go"}]
+    host._append_active_skill_changes(_KEY, "log", msgs, {"b": "B1"}, snap)
+    host._settle_skill_tracker(_KEY, msgs)  # call 1 delivered B2: filed on the saved row
+    assert row[SKILL_RELOAD_STATES] == {"b": "B2"}
+    later = [{"role": "user", "content": "go"}]  # call 2: strategy stripped it
+    host._restore_skill_tracker(_KEY, later)
+    host._settle_skill_tracker(_KEY, later)
+    assert SKILL_RELOAD_STATES not in row
+    assert ("b", "B2") not in tracker.resident_keys(session_key=_KEY)
