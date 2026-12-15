@@ -1312,3 +1312,57 @@ def test_history_restoration_survives_successive_provider_calls(revoked):
         assert copied[-1]["content"].count('states="id=') == 1
         host._settle_skill_tracker("s", copied)
         assert (("id", "A2") in tracker.resident_keys(session_key="s")) == (not revoked)
+
+
+def _mixed_turn(host, ns, live):
+    tracker = host._skill_read_tracker = SkillReadTracker()
+    frozen = {"a": "A1", "b": "B1"}
+    for name, digest in frozen.items():
+        tracker.mark_read(name, session_key="s", canonical_id=name, content_digest=digest)
+    first = _turn(host, ns, [], frozen, {"a": "A2", "b": "B1"})
+    host._settle_skill_tracker("s", [first])
+    return tracker, _turn(host, ns, [_history_of(first)], frozen, live)
+
+
+def test_restoration_keeps_surviving_current_update_on_every_call():
+    host, ns = _host()
+    tracker, current = _mixed_turn(host, ns, {"a": "A2", "b": "B2"})
+    for call in range(2):
+        copied = [dict(current)]  # strategy dropped history; the current update survived
+        host._restore_skill_tracker("s", copied)
+        payload = copied[-1]["content"]
+        assert payload.count('states="a=A2"') == 1 and payload.count('states="b=B2"') == 1, call
+        host._settle_skill_tracker("s", copied)
+        assert {("a", "A2"), ("b", "B2")} <= tracker.resident_keys(session_key="s"), call
+
+
+def test_current_update_filtered_on_a_later_call_is_reconciled():
+    host, ns = _host()
+    tracker, current = _mixed_turn(host, ns, {"a": "A2", "b": "B2"})
+    first = [dict(current)]
+    host._restore_skill_tracker("s", first)
+    host._settle_skill_tracker("s", first)
+    assert ("b", "B2") in tracker.resident_keys(session_key="s")
+    later = [{"role": "user", "content": "go"}]
+    host._restore_skill_tracker("s", later)
+    assert 'states="b=B2"' not in later[0]["content"]
+    host._settle_skill_tracker("s", later)
+    resident = tracker.resident_keys(session_key="s")
+    assert ("b", "B2") not in resident and ("b", "B1") in resident
+
+
+def test_combined_history_block_is_not_duplicated_after_restoration():
+    host, ns = _host()
+    tracker = host._skill_read_tracker = SkillReadTracker()
+    frozen = {"a": "A1", "b": "B1"}
+    first = _turn(host, ns, [], frozen, {"a": "A2", "b": "B2"})
+    host._settle_skill_tracker("s", [first])
+    _turn(host, ns, [_history_of(first)], frozen, {"a": "A2", "b": "B2"})
+    combined = first["content"]
+    copies = [[{"role": "user", "content": "go"}], [{"role": "user", "content": combined + "\n\ngo"}]]
+    for copied in copies:
+        host._restore_skill_tracker("s", copied)
+        payload = copied[-1]["content"]
+        assert payload.count("a=A2") == 1 and payload.count("b=B2") == 1
+        host._settle_skill_tracker("s", copied)
+        assert {("a", "A2"), ("b", "B2")} <= tracker.resident_keys(session_key="s")
