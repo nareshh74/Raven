@@ -9,11 +9,21 @@ export function setStuck(on: boolean): void {
 }
 
 const corrections = new WeakMap<HTMLElement, number>()
+const placed = new WeakMap<HTMLElement, number>()
+
+/* Both #scroll listeners (page and composer) ask this for the same event, so a
+   mark outlives the event and is cleared by the frame instead of by the asker. */
+function mark(box: HTMLElement, top: number): void {
+  corrections.set(box, top)
+  placed.set(box, top)
+  const clear = (): void => { if (placed.get(box) === top) placed.delete(box) }
+  setTimeout(clear, 32)
+}
 
 export function correctScroll(box: HTMLElement, top: number): void {
   const clamped = Math.max(0, Math.min(top, box.scrollHeight - box.clientHeight))
   if (clamped === box.scrollTop) return
-  corrections.set(box, clamped)
+  mark(box, clamped)
   box.scrollTo({ top: clamped, behavior: 'instant' })
 }
 
@@ -21,6 +31,17 @@ export function consumeCorrection(box: HTMLElement): boolean {
   const expected = corrections.get(box)
   corrections.delete(box)
   return expected !== undefined && Math.abs(box.scrollTop - expected) <= 1
+}
+
+/* Non-consuming: lets a second #scroll listener classify the same event. */
+export function isProgrammatic(box: HTMLElement): boolean {
+  const expected = placed.get(box)
+  return expected !== undefined && Math.abs(box.scrollTop - expected) <= 1
+}
+
+/* A real conversation open: stale reader intent must not cross over. */
+export function resetFollow(): void {
+  stuck = true
 }
 
 export function preserveAnchor(update: () => void): void {
@@ -79,7 +100,11 @@ export function down(): void {
   reachTail?.()
   const scroll = document.getElementById('scroll')
   /* A smooth scroll restarted by every token delta never reaches the tail. */
-  if (scroll) scroll.scrollTo({ top: scroll.scrollHeight, behavior: 'instant' })
+  if (scroll) {
+    const top = Math.max(0, scroll.scrollHeight - scroll.clientHeight)
+    mark(scroll, top)
+    scroll.scrollTo({ top: scroll.scrollHeight, behavior: 'instant' })
+  }
 }
 
 export function _resetForTests(): void {

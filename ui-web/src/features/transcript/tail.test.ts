@@ -1,7 +1,7 @@
 // @vitest-environment happy-dom
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
-import { _resetForTests, atConversationEnd, down, isStuck, preserveAnchor, setStuck } from './tail'
+import { _resetForTests, atConversationEnd, isProgrammatic, down, isStuck, preserveAnchor, resetFollow, setStuck } from './tail'
 
 describe('transcript tail ownership', () => {
   beforeEach(() => {
@@ -65,5 +65,43 @@ describe('earlier history prepended into an open conversation', () => {
     setStuck(false)
     preserveAnchor(grow)
     expect(scrollTo).not.toHaveBeenCalledWith({ top: 3000, behavior: 'instant' })
+  })
+})
+
+describe('follow intent and programmatic scroll', () => {
+  const box = (): HTMLElement => {
+    document.body.innerHTML = '<div id="scroll"></div>'
+    const scroll = document.getElementById('scroll')!
+    Object.defineProperty(scroll, 'scrollHeight', { value: 2000, configurable: true })
+    Object.defineProperty(scroll, 'clientHeight', { value: 500, configurable: true })
+    scroll.scrollTo = (({ top }: ScrollToOptions) => { scroll.scrollTop = Math.min(top ?? 0, 1500) }) as typeof scroll.scrollTo
+    return scroll
+  }
+
+  it('resetFollow re-arms a stale stuck=false from the conversation left behind', () => {
+    setStuck(false)
+    resetFollow()
+    expect(isStuck()).toBe(true)
+  })
+
+  it('down() marks its own scroll so every #scroll listener can tell it from the reader', () => {
+    _resetForTests()
+    const scroll = box()
+    down()
+    expect(isProgrammatic(scroll)).toBe(true)
+    expect(isProgrammatic(scroll)).toBe(true)
+    scroll.scrollTop = 100
+    expect(isProgrammatic(scroll)).toBe(false)
+  })
+
+  it('a follower re-pins when the stage grows; a reader who scrolled up is not snapped', () => {
+    _resetForTests()
+    const scroll = box()
+    down()
+    expect(scroll.scrollTop).toBe(1500)
+    setStuck(false)
+    scroll.scrollTop = 300
+    down()
+    expect(scroll.scrollTop).toBe(300)
   })
 })
