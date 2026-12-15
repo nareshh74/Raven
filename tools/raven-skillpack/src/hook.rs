@@ -55,15 +55,16 @@ pub fn handle_hook(
             "PostToolUse"
                 | "postToolUse"
                 | "post_tool_call"
+                | "tool.execute.after"
                 | "PostToolUseFailure"
                 | "postToolUseFailure"
         );
-            let session_id = extract_session_id(harness, &payload);
-            let epoch = ledger.current_epoch(harness, &session_id).unwrap_or(0);
-            let _ = ledger.telemetry(
-                harness,
-                &session_id,
-                &extract_turn_id(&payload, harness, epoch),
+        let session_id = extract_session_id(harness, &payload);
+        let epoch = ledger.current_epoch(harness, &session_id).unwrap_or(0);
+        let _ = ledger.telemetry(
+            harness,
+            &session_id,
+            &extract_turn_id(&payload, harness, epoch),
             event,
             "",
             "hook",
@@ -122,6 +123,7 @@ fn handle_hook_inner(
                 &h,
                 &session_id,
                 &extract_turn_id(&payload, &h, epoch),
+                &extract_call_id(&payload).unwrap_or_default(),
                 &tool,
                 input.as_ref(),
                 &payload,
@@ -198,6 +200,17 @@ fn extract_turn_id(v: &Value, harness: &str, epoch: i64) -> String {
         format!("{prompt}|{marker}")
     };
     crate::router::deterministic_turn_id(&extract_session_id(harness, v), epoch, &base_prompt)
+}
+
+fn extract_call_id(payload: &Value) -> Option<String> {
+    ["tool_use_id", "toolCallId", "callID", "call_id", "tool_call_id", "event_id"]
+        .iter()
+        .find_map(|key| {
+            [Some(payload), payload.get("extra")].into_iter().flatten().find_map(|envelope| {
+                let id = envelope.get(*key)?;
+                extract_str(envelope, &[*key]).or_else(|| id.is_number().then(|| id.to_string()))
+            })
+        })
 }
 
 fn parse_tool_input(v: Option<&Value>) -> Option<Value> {

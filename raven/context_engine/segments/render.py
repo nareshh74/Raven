@@ -1103,7 +1103,13 @@ class FrozenSkillCatalogBuilder:
                         resident_in_context=True, delivered_in_session=True,
                     )
             self._seeded[key] = snapshot_sig
-        meta: dict[str, Any] = {"active_full_skill_ids": list(snapshot.full_ids)}
+        meta: dict[str, Any] = {
+            "active_full_skill_ids": list(snapshot.full_ids),
+            "active_full_skill_digests": {
+                delta.skill_id: delta.content_hash for delta in snapshot.deltas
+                if delta.skill_id in snapshot.full_ids
+            },
+        }
         if degraded:
             meta["skill_startup_degraded"] = True
         return Segment(text=snapshot.text, meta=meta)

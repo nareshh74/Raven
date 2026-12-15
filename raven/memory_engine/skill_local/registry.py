@@ -304,7 +304,9 @@ class SkillRegistry:
         # a locked section without deadlocking.
         self._lock = threading.RLock()
         self._next_disk_check = 0.0
-        self._disk_signature: tuple | None = None
+        self._disk_signature: dict[str, tuple[int, ...] | None] | None = None
+        self._directory_stamps: dict[str, tuple[int, ...] | None] = {}
+        self._disk_metas: dict[tuple[str, str, bool], tuple[tuple[int, ...], SkillMeta | None]] = {}
         self._disk_revision = 0
 
     # ------------------------------------------------------------------
@@ -316,22 +318,33 @@ class SkillRegistry:
         with self._lock:
             now = time.monotonic()
             if now >= self._next_disk_check:
-                signature = []
-                for root, _, _ in self._layers():
-                    for directory, _ in self._iter_skill_dirs(root, max_depth=self._scan_max_depth):
-                        path = directory / "SKILL.md"
-                        try:
-                            stat = path.stat()
-                        except OSError:
-                            continue
-                        signature.append(
-                            (path, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size, stat.st_ino)
-                        )
-                current = tuple(signature)
-                if self._disk_signature is not None and current != self._disk_signature:
-                    self.invalidate_cache()
+                signature = {path: self._file_stamp(path) for path in self._disk_signature or ()}
+                if (
+                    self._disk_signature is None
+                    or None in signature.values()
+                    or any(self._file_stamp(path) != stamp for path, stamp in self._directory_stamps.items())
+                ):
+                    signature = {}
+                    directories = {}
+                    for root, _, _ in self._layers():
+                        for directory, _ in self._iter_skill_dirs(
+                            root, max_depth=self._scan_max_depth, directory_stamps=directories,
+                        ):
+                            path = str(directory / "SKILL.md")
+                            stamp = self._file_stamp(path)
+                            if stamp is not None:
+                                signature[path] = stamp
+                    self._directory_stamps = directories
+                if self._disk_signature is not None and signature != self._disk_signature:
+                    self._metas_cache = None
+                    self._by_full_key = None
+                    self._by_name = None
+                    self._disk_metas = {
+                        key: cached for key, cached in self._disk_metas.items()
+                        if signature.get(key[0]) == cached[0]
+                    }
                     self._disk_revision += 1
-                self._disk_signature = current
+                self._disk_signature = signature
                 self._next_disk_check = time.monotonic() + 5.0
             return self._disk_revision
 
@@ -348,6 +361,8 @@ class SkillRegistry:
             self._by_full_key = None
             self._by_name = None
             self._dirty_sources.clear()
+            self._disk_metas.clear()
+            self._disk_revision += 1
 
     def invalidate_source(self, source: str) -> None:
         """Mark a single source dirty; next ``list_all`` rebuilds only
@@ -366,6 +381,8 @@ class SkillRegistry:
             if self._metas_cache is None:
                 return
             self._dirty_sources.add(source)
+            self._disk_metas = {key: value for key, value in self._disk_metas.items() if key[1] != source}
+            self._disk_revision += 1
 
     def resolve_source_for_path(self, path: Path) -> str | None:
         """Map a SKILL.md path back to its source label.
@@ -625,47 +642,43 @@ class SkillRegistry:
         root: Path,
         default_source: str = "workspace",
         max_depth: int = 5,
+        directory_stamps: dict[str, tuple[int, ...] | None] | None = None,
     ):
-        """Yield ``(skill_dir, source)`` pairs by recursive ``SKILL.md`` glob.
+        """Yield ``(skill_dir, source)`` pairs from a bounded walk for ``SKILL.md``.
 
         ``max_depth`` (R2) caps how many directory levels below ``root``
         are searched. SKILL.md deeper than ``max_depth`` are silently
         skipped, preventing unbounded filesystem walks on huge mirrors.
         """
-        if not root.exists():
-            return
-
-        all_md = list(root.rglob("SKILL.md"))
-        all_md = [p for p in all_md if "/workspaces/" not in str(p)]
-        all_md.sort(key=lambda p: (len(p.parts), str(p)))
-
-        kept_parents: set[str] = set()
-        root_str = str(root)
-        for skill_md in all_md:
-            try:
-                rel = skill_md.parent.relative_to(root)
-            except ValueError:
-                continue
-            parts = rel.parts
-            if len(parts) == 0:
-                continue
-            if len(parts) > max_depth:
-                continue
-            parent = skill_md.parent
-            is_sub = False
-            for ancestor in parent.parents:
-                if str(ancestor) == root_str:
-                    break
-                if str(ancestor) in kept_parents:
-                    is_sub = True
-                    break
-            if is_sub:
-                continue
-            kept_parents.add(str(parent))
-            if len(parts) == 1:
-                yield parent, default_source
+        ignored = {".git", "node_modules", "__pycache__", ".venv", "target", "workspaces"}
+        matches = []
+        manual_name = os.path.normcase("SKILL.md")
+        if directory_stamps is not None:
+            directory_stamps[str(root)] = SkillRegistry._file_stamp(str(root))
+        for directory, children, files in os.walk(root):
+            parent = Path(directory)
+            parts = parent.relative_to(root).parts
+            depth = len(parts)
+            if depth and any(os.path.normcase(name) == manual_name for name in files):
+                matches.append((depth, parent, default_source if depth == 1 else parts[0]))
+                children.clear()
             else:
-                yield parent, parts[0]
+                if directory_stamps is not None and depth:
+                    directory_stamps[directory] = SkillRegistry._file_stamp(directory)
+                if depth >= max_depth:
+                    children.clear()
+                else:
+                    children[:] = [name for name in children if os.path.normcase(name) not in ignored]
+        for _, parent, source in sorted(matches, key=lambda match: (match[0], str(match[1]))):
+            yield parent, source
+
+    @staticmethod
+    def _file_stamp(path: str) -> tuple[int, ...] | None:
+        try:
+            stat = os.stat(path)
+        except OSError:
+            return None
+        return stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size, stat.st_ino
 
     def _build_meta(
         self,
@@ -674,7 +687,17 @@ class SkillRegistry:
         *,
         always_enabled: bool = True,
     ) -> SkillMeta | None:
-        return build_skill_meta(skill_dir, source, always_enabled=always_enabled)
+        path = str(skill_dir / "SKILL.md")
+        stamp = self._file_stamp(path)
+        if stamp is None:
+            return None
+        key = (path, source, always_enabled)
+        cached = self._disk_metas.get(key)
+        if cached is not None and cached[0] == stamp:
+            return cached[1]
+        meta = build_skill_meta(skill_dir, source, always_enabled=always_enabled)
+        self._disk_metas[key] = (stamp, meta)
+        return meta
 
 
 # ----------------------------------------------------------------------

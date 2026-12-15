@@ -342,6 +342,7 @@ def test_registry_poll_interval_starts_after_slow_traversal(tmp_path: Path, monk
     registry.list_all()
     checks.clear()
     clock[0] = 200.0
+    (root / "other").mkdir()  # directory change forces a re-walk; unchanged trees are stat-checked only
     registry.revision()
     for _ in range(20):
         registry.list_all()
@@ -349,5 +350,6 @@ def test_registry_poll_interval_starts_after_slow_traversal(tmp_path: Path, monk
         assert registry.check_available("probe")
     assert checks == [200.0]
     clock[0] += 5.0
+    (root / "other2").mkdir()
     registry.get("probe")
     assert checks == [200.0, 211.0]

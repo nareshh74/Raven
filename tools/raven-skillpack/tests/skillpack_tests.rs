@@ -1889,7 +1889,7 @@ fn test_hermes_skill_view_reference_without_skill_directory() {
     let evidence = stmt.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))
         .unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap();
     assert_eq!(evidence, vec![
-        ("skill_tool".to_string(), "references/guide.md".to_string()),
+        ("read_ref".to_string(), "references/guide.md".to_string()),
         ("skill_tool".to_string(), "SKILL.md".to_string()),
         ("read".to_string(), "SKILL.md".to_string()),
     ]);
@@ -1923,28 +1923,28 @@ fn test_telemetry_reference_migration_preserves_existing_rows() {
         "copilot", "legacy", "turn", "verified_read", "ship", "read", None, 0.0, "ok"
     ).unwrap();
     let conn = rusqlite::Connection::open(&db).unwrap();
-    conn.execute("DROP INDEX skill_telemetry_verified_read_identity", []).unwrap();
-    conn.execute("ALTER TABLE skill_telemetry DROP COLUMN ref_path", []).unwrap();
+    conn.execute("DROP INDEX skill_telemetry_verified_read_call_identity", []).unwrap();
+    conn.execute("ALTER TABLE skill_telemetry DROP COLUMN call_id", []).unwrap();
     Ledger::open_hook(&db).unwrap();
     let mut stmt = conn.prepare("PRAGMA table_info(skill_telemetry)").unwrap();
     let columns = stmt.query_map([], |row| row.get::<_, String>(1)).unwrap()
         .collect::<rusqlite::Result<Vec<_>>>().unwrap();
-    assert!(!columns.iter().any(|column| column == "ref_path"), "hooks must not migrate");
+    assert!(!columns.iter().any(|column| column == "call_id"), "hooks must not migrate");
     drop(stmt);
     for _ in 0..2 {
         Ledger::open(&db).unwrap();
     }
-    let legacy: (String, String) = conn.query_row(
-        "SELECT decision,ref_path FROM skill_telemetry WHERE session_id='legacy'",
-        [], |row| Ok((row.get(0)?, row.get(1)?)),
+    let legacy: (String, String, String) = conn.query_row(
+        "SELECT decision,ref_path,call_id FROM skill_telemetry WHERE session_id='legacy'",
+        [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
     ).unwrap();
-    assert_eq!(legacy, ("read".to_string(), String::new()));
+    assert_eq!(legacy, ("read".to_string(), String::new(), String::new()));
     let version: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0)).unwrap();
     assert_eq!(version, 1);
     let ledger = Ledger::open_hook(&db).unwrap();
     for reference in ["SKILL.md", "SKILL.md", "references/guide.md"] {
         ledger.telemetry_with_ref(
-            "copilot", "migrated", "turn", "verified_read", "ship", "read", None, 0.0, "ok", reference
+            "copilot", "migrated", "turn", "verified_read", "ship", "read", None, 0.0, "ok", reference, ""
         ).unwrap();
     }
     let count: i64 = conn.query_row(
@@ -1952,6 +1952,42 @@ fn test_telemetry_reference_migration_preserves_existing_rows() {
         [], |row| row.get(0),
     ).unwrap();
     assert_eq!(count, 2);
+}
+
+#[test]
+fn test_opencode_post_tool_call_ids_and_unverified_failures() {
+    let tmp = tempdir().unwrap();
+    let (release, db) = build_fixture_release(tmp.path());
+    let mut payload = json!({
+        "sessionID": "opencode", "turn_id": "same-turn", "cwd": tmp.path(), "tool": "read",
+        "args": {"file_path": tmp.path().join("coding/ship/SKILL.md")},
+        "output": {"output": "Skill body.", "metadata": {}}
+    });
+    for (session, call_id, metadata) in [
+        ("opencode", "call-1", json!({})),
+        ("opencode", "call-1", json!({})),
+        ("opencode", "call-2", json!({})),
+        ("failed", "call-3", json!({"error": "read failed"})),
+    ] {
+        payload["sessionID"] = json!(session);
+        payload["callID"] = json!(call_id);
+        payload["output"]["metadata"] = metadata;
+        handle_hook("opencode", "tool.execute.after", &payload.to_string(), &release, &db,
+                    &HookOptions::default()).unwrap();
+    }
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    let mut stmt = conn.prepare(
+        "SELECT call_id FROM skill_telemetry WHERE event_name='verified_read' ORDER BY call_id"
+    ).unwrap();
+    let calls = stmt.query_map([], |row| row.get::<_, String>(0)).unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>().unwrap();
+    assert_eq!(calls, ["call-1", "call-2"]);
+    let status: String = conn.query_row(
+        "SELECT status FROM skill_telemetry WHERE session_id='failed' AND event_name='tool.execute.after'",
+        [], |row| row.get(0),
+    ).unwrap();
+    assert_eq!(status, "unverified");
+    assert!(Ledger::open(&db).unwrap().list_residency("opencode", "failed").unwrap().is_empty());
 }
 
 #[test]
@@ -1967,7 +2003,7 @@ fn test_native_skill_read_rejects_ambiguous_ids() {
     duplicate.skill_md_path = directory.join("SKILL.md").to_string_lossy().to_string();
     manifest.skills.push(duplicate);
     raven_skillpack::read_tracking::mark_verified_read(
-        "copilot", "ambiguous", "turn", "Skill", Some(&json!({"skill":"ship"})),
+        "copilot", "ambiguous", "turn", "", "Skill", Some(&json!({"skill":"ship"})),
         &json!({"cwd":tmp.path()}), &manifest, &db, &[],
     ).unwrap();
     assert!(Ledger::open(&db).unwrap().list_residency("copilot", "ambiguous").unwrap().is_empty());

@@ -505,6 +505,7 @@ class SkillRouter:
         self._field_tfs: list[dict[str, dict[str, int]]] = []
         self._field_lens: list[dict[str, int]] = []
         self._doc_token_sets: list[frozenset[str]] = []
+        self._normalized_names = tuple(_normalize_phrase(skill.name) for skill in snapshot.skills)
         self._avg_field_len: dict[str, float] = {}
         self._idf: dict[str, float] = {}
 
@@ -582,7 +583,7 @@ class SkillRouter:
                 matched.append(p)
         return tuple(matched)
 
-    def _match_exact_trigger_or_name(self, skill: IndexedSkill, norm_query: str) -> str:
+    def _match_exact_trigger_or_name(self, skill: IndexedSkill, norm_name: str, norm_query: str) -> str:
         """Return matched literal trigger phrase or exact skill name, or ``""``."""
         if not norm_query:
             return ""
@@ -590,7 +591,6 @@ class SkillRouter:
         for raw, norm_trig in zip(skill.triggers, skill.normalized_triggers):
             if norm_trig and f" {norm_trig} " in padded:
                 return raw
-        norm_name = _normalize_phrase(skill.name)
         if norm_name and len(norm_name) >= 3 and f" {norm_name} " in padded:
             return skill.name
         return ""
@@ -649,6 +649,7 @@ class SkillRouter:
                 touched.append(norm)
         norm_query = _normalize_phrase(strip_quoted_regions(user_message))
         query_terms = tokenize(user_message, drop_stopwords=True)
+        query_term_set = set(query_terms)
 
         # 1. Explicit selections (/skill-name or $skill-name) bypass path scope & disable_model_invocation.
         explicit_hits: list[RoutedSkillHit] = []
@@ -696,8 +697,11 @@ class SkillRouter:
             if skill.paths and rel_paths and not matched_paths and not touched_paths:
                 continue
 
-            matched_trigger = self._match_exact_trigger_or_name(skill, norm_query)
-            raw_bm25, distinct_hits, idf_ratio = self._bm25f_score(idx, query_terms)
+            matched_trigger = self._match_exact_trigger_or_name(skill, self._normalized_names[idx], norm_query)
+            raw_bm25, distinct_hits, idf_ratio = (
+                (0.0, 0, 0.0) if self._doc_token_sets[idx].isdisjoint(query_term_set)
+                else self._bm25f_score(idx, query_terms)
+            )
             score = raw_bm25
             if matched_trigger:
                 score += 4.0

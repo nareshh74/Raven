@@ -4177,7 +4177,7 @@ class TurnPathMixin:
 
         input_resolution: Any = getattr(req, "skill_input_resolution", None)
         if input_resolution is None and getattr(self, "_skill_engine_mode", "legacy") == "v2":
-            router = self._get_session_skill_router(key)
+            router = await asyncio.to_thread(self._get_session_skill_router, key)
             skills = router.snapshot.skills if router is not None else ()
             budgets = getattr(getattr(self, "_skill_forge_config", None), "budgets", None)
             explicit_stack_max = getattr(budgets, "explicit_stack_max", 5) if budgets is not None else 5

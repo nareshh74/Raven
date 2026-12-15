@@ -7,7 +7,8 @@ from __future__ import annotations
 import asyncio
 import re
 import time
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
+from dataclasses import replace
 
 from raven.agent.loop._shared import (
     _STORE_DRAIN_BUDGET_S,
@@ -298,7 +299,8 @@ class OrganGlueMixin:
         messages = assembled.messages
         log_id = revision.log_id if revision is not None else None
         active_full_ids = (
-            frozenset(assembled.metadata.get("active_full_skill_ids", ()))
+            assembled.metadata.get("active_full_skill_digests",
+                                   frozenset(assembled.metadata.get("active_full_skill_ids", ())))
             if assembled.metadata
             else None
         )
@@ -337,7 +339,7 @@ class OrganGlueMixin:
         session_key: str,
         *,
         log_id: str | None = None,
-        active_full_ids: frozenset[str] | None = None,
+        active_full_ids: Mapping[str, str] | frozenset[str] | None = None,
         ignore_switch: bool = False,
     ) -> Any:
         """Return a SkillRouter snapshot for the current log and catalog revision."""
@@ -352,7 +354,8 @@ class OrganGlueMixin:
         if registry is None:
             return None
         revision_fn = getattr(registry, "revision", None)
-        revision = revision_fn() if callable(revision_fn) else None
+        blocked = frozenset(getattr(skills_catalog, "blocklist", ()) or ())
+        revision = (revision_fn() if callable(revision_fn) else None, blocked, active_full_ids)
         cached = cache.get(session_key)
         if cached is not None:
             cached_log_id, cached_router, cached_revision = cached
@@ -376,7 +379,6 @@ class OrganGlueMixin:
                 for m in (skills_catalog.get_always_skills() if hasattr(skills_catalog, "get_always_skills") else ())
                 if getattr(m, "inject", "full") != "description"
             }
-        blocked = getattr(skills_catalog, "blocklist", ()) or ()
         specialist_id = getattr(getattr(self, "memory_config", None), "agent_id", None)
         snapshot = build_session_snapshot(
             metas,
@@ -385,9 +387,66 @@ class OrganGlueMixin:
             system_full_ids=system_full_ids,
             blocked_names=blocked,
         )
-        router = SkillRouter(snapshot)
+        router = SkillRouter(self._match_frozen_skill_digests(snapshot, active_full_ids))
         cache[session_key] = (log_id, router, revision)
         return router
+
+    @staticmethod
+    def _match_frozen_skill_digests(snapshot: Any, active_full_ids: Any) -> Any:
+        if not isinstance(active_full_ids, Mapping):
+            return snapshot
+        return replace(snapshot, system_full_ids=frozenset(
+            skill_id for skill_id, digest in active_full_ids.items()
+            if (skill := snapshot.by_canonical_id.get(skill_id)) is not None
+            and skill.content_digest == digest
+        ))
+
+    def _append_active_skill_changes(
+        self, session_key: str, log_id: str | None, messages: list[dict[str, Any]],
+        active_full_ids: Mapping[str, str] | frozenset[str] | None, snapshot: Any,
+    ) -> None:
+        if not isinstance(active_full_ids, Mapping) or not active_full_ids or not messages:
+            return
+        if messages[-1].get("role") != "user":
+            return
+        from raven.agent.skills.router import render_restored_skills_block
+
+        cache = getattr(self, "_active_skill_tail", None)
+        if cache is None:
+            cache = self._active_skill_tail = {}
+        cached_log, frozen, previous = cache.get(session_key, (None, None, {}))
+        if cached_log != log_id or frozen != active_full_ids:
+            previous = dict(active_full_ids)
+        current = dict(previous)
+        updates = []
+        revoked = []
+        for skill_id in active_full_ids:
+            skill = snapshot.by_canonical_id.get(skill_id)
+            digest = skill.content_digest if skill is not None else None
+            if previous[skill_id] == digest:
+                continue
+            current[skill_id] = digest
+            if skill is None:
+                revoked.append(skill_id)
+            else:
+                updates.append(skill)
+        if updates or revoked:
+            block, _ = render_restored_skills_block(updates, max_skills=len(updates), max_tokens=float("inf"))
+            notice = "\n".join(f"- {skill_id}: revoked; disregard its earlier instructions." for skill_id in revoked)
+            self._append_to_user_message_tail(
+                messages,
+                '<raven-skill-context source="active_reload">\n'
+                'These updates supersede earlier copies of the same skills.\n'
+                f"{notice}\n{block}\n</raven-skill-context>",
+            )
+            tracker = getattr(self, "_skill_read_tracker", None)
+            if tracker is not None:
+                if revoked:
+                    tracker.revoke(revoked, session_key=session_key)
+                for skill in updates:
+                    tracker.mark_read(skill.name, session_key=session_key, canonical_id=skill.canonical_id,
+                                      content_digest=skill.content_digest)
+        cache[session_key] = (log_id, active_full_ids, current)
 
     @staticmethod
     def _append_to_user_message_tail(messages: list[dict[str, Any]], block: str) -> None:
@@ -457,7 +516,7 @@ class OrganGlueMixin:
         messages: list[dict[str, Any]],
         *,
         log_id: str | None = None,
-        active_full_ids: frozenset[str] | None = None,
+        active_full_ids: Mapping[str, str] | frozenset[str] | None = None,
         read_only: bool = False,
     ) -> None:
         """Re-inject up to 3 most recently read resident skills after compaction and evict the rest."""
@@ -477,6 +536,8 @@ class OrganGlueMixin:
         recent = tracker.most_recent_records(session_key=session_key, resident_only=True)
         candidates = []
         for rec in recent:
+            if isinstance(active_full_ids, Mapping) and rec.canonical_id in active_full_ids:
+                continue
             if rec.loaded_sections != "FULL":
                 continue
             skill = snapshot.by_canonical_id.get(rec.canonical_id) or snapshot.by_name.get(rec.skill_name)
@@ -524,7 +585,7 @@ class OrganGlueMixin:
         messages: list[dict[str, Any]],
         *,
         log_id: str | None = None,
-        active_full_ids: frozenset[str] | None = None,
+        active_full_ids: Mapping[str, str] | frozenset[str] | None = None,
         scent_ids: Sequence[str] | None = None,
         input_resolution: Any = None,
         read_only: bool = False,
@@ -536,7 +597,11 @@ class OrganGlueMixin:
             skill_engine = getattr(self.context_engine, "skill_engine", None)
             if skill_engine is None:
                 raise RuntimeError("skillForge.engine is 'v2' but no skill_engine is attached to the context engine")
-            snapshot = self._v2_catalog_snapshot(session_key, log_id=log_id, active_full_ids=active_full_ids)
+            snapshot = await asyncio.to_thread(
+                self._v2_catalog_snapshot, session_key, log_id=log_id, active_full_ids=active_full_ids,
+            )
+            if not read_only:
+                self._append_active_skill_changes(session_key, log_id, messages, active_full_ids, snapshot)
             from types import SimpleNamespace
 
             await self._apply_v2_explicit_skills(
@@ -546,7 +611,17 @@ class OrganGlueMixin:
                 token_budget=token_budget, startup_degraded=startup_degraded,
             )
             return
-        router = self._get_session_skill_router(session_key, log_id=log_id, active_full_ids=active_full_ids)
+        router = await asyncio.to_thread(
+            self._get_session_skill_router, session_key, log_id=log_id, active_full_ids=active_full_ids,
+        )
+        reload_router = router
+        if reload_router is None and isinstance(active_full_ids, Mapping) and active_full_ids and not read_only:
+            reload_router = await asyncio.to_thread(
+                self._get_session_skill_router, session_key, log_id=log_id,
+                active_full_ids=active_full_ids, ignore_switch=True,
+            )
+        if reload_router is not None and not read_only:
+            self._append_active_skill_changes(session_key, log_id, messages, active_full_ids, reload_router.snapshot)
         if router is None or (not current_message and not getattr(input_resolution, "explicit_skills", ())):
             if router is None and current_message and self._skill_engine_mode == "shadow":
                 await self._shadow_observe(
@@ -840,9 +915,8 @@ class OrganGlueMixin:
                 pass
     def _v2_catalog_snapshot(
         self, session_key: str, *, log_id: str | None = None,
-        active_full_ids: frozenset[str] | None = None,
+        active_full_ids: Mapping[str, str] | frozenset[str] | None = None,
     ) -> Any:
-        from dataclasses import replace
         from raven.agent.skills.router import build_session_snapshot
 
         cache = getattr(self, "_v2_skill_snapshots", None)
@@ -851,7 +925,8 @@ class OrganGlueMixin:
         catalog = getattr(getattr(self, "context", None), "skills", None)
         registry = getattr(catalog, "registry", None)
         revision_fn = getattr(registry, "revision", None)
-        revision = revision_fn() if callable(revision_fn) else None
+        blocked = frozenset(getattr(catalog, "blocklist", ()) or ())
+        revision = (revision_fn() if callable(revision_fn) else None, blocked, active_full_ids)
         cached = cache.get(session_key)
         if cached is None or cached[0] != log_id or cached[2] != revision:
             if registry is None and type(self)._get_session_skill_router is not OrganGlueMixin._get_session_skill_router:
@@ -864,13 +939,12 @@ class OrganGlueMixin:
             snapshot = build_session_snapshot(
                 metas, session_key=session_key,
                 specialist_id=getattr(getattr(self, "memory_config", None), "agent_id", None),
-                blocked_names=getattr(catalog, "blocklist", ()) or (),
+                blocked_names=blocked, system_full_ids=active_full_ids or (),
             )
+            snapshot = self._match_frozen_skill_digests(snapshot, active_full_ids)
             cache[session_key] = (log_id, snapshot, revision)
         else:
             snapshot = cached[1]
-        if active_full_ids is not None:
-            snapshot = replace(snapshot, system_full_ids=active_full_ids)
         return snapshot
 
     async def _shadow_observe(

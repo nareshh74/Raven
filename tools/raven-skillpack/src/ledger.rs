@@ -139,22 +139,22 @@ impl Ledger {
     }
 
     fn migrate_telemetry_ref(conn: &Connection) -> Result<()> {
-        let has_ref_path = {
+        let columns = {
             let mut stmt = conn.prepare("PRAGMA table_info(skill_telemetry)")?;
             let cols = stmt.query_map([], |row| row.get::<_, String>(1))?;
             cols.collect::<rusqlite::Result<Vec<_>>>()?
-                .iter()
-                .any(|column| column == "ref_path")
         };
-        if !has_ref_path {
-            conn.execute(
-                "ALTER TABLE skill_telemetry ADD COLUMN ref_path TEXT NOT NULL DEFAULT ''",
-                [],
-            )?;
+        for column in ["ref_path", "call_id"] {
+            if !columns.iter().any(|existing| existing == column) {
+                conn.execute(
+                    &format!("ALTER TABLE skill_telemetry ADD COLUMN {column} TEXT NOT NULL DEFAULT ''"),
+                    [],
+                )?;
+            }
         }
         conn.execute(
-            "CREATE INDEX IF NOT EXISTS skill_telemetry_verified_read_identity
-             ON skill_telemetry(runtime,session_id,turn_id,skill_id,decision,status,ref_path)
+            "CREATE INDEX IF NOT EXISTS skill_telemetry_verified_read_call_identity
+             ON skill_telemetry(runtime,session_id,turn_id,skill_id,decision,status,ref_path,call_id)
              WHERE event_name='verified_read'",
             [],
         )?;
@@ -183,7 +183,7 @@ impl Ledger {
         status: &str,
     ) -> Result<()> {
         self.telemetry_with_ref(
-            runtime, session, turn, event, skill, decision, score, latency, status, "",
+            runtime, session, turn, event, skill, decision, score, latency, status, "", "",
         )
     }
 
@@ -199,17 +199,19 @@ impl Ledger {
         latency: f64,
         status: &str,
         ref_path: &str,
+        call_id: &str,
     ) -> Result<()> {
+        // shortcut: without a host ID, same-turn reads of the same skill and path coalesce.
         self.conn.execute(
             "INSERT INTO skill_telemetry
-            (runtime,session_id,turn_id,event_name,skill_id,decision,score,latency_ms,status,ref_path)
-            SELECT ?1,?2,?3,?4,?5,?6,?7,?8,?9,?10
+            (runtime,session_id,turn_id,event_name,skill_id,decision,score,latency_ms,status,ref_path,call_id)
+            SELECT ?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11
             WHERE ?4 != 'verified_read' OR NOT EXISTS (
                 SELECT 1 FROM skill_telemetry
                 WHERE runtime=?1 AND session_id=?2 AND turn_id=?3
-                  AND event_name='verified_read' AND skill_id=?5 AND decision=?6 AND status=?9 AND ref_path=?10
+                  AND event_name='verified_read' AND skill_id=?5 AND decision=?6 AND status=?9 AND ref_path=?10 AND call_id=?11
             )",
-            params![runtime, session, turn, event, skill, decision, score, latency, status, ref_path],
+            params![runtime, session, turn, event, skill, decision, score, latency, status, ref_path, call_id],
         )?;
         Ok(())
     }

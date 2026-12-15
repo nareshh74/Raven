@@ -77,7 +77,8 @@ pub fn succeeded(runtime: &str, event: &str, payload: &Value) -> bool {
             == Some("success");
     }
     if runtime == "opencode" && event == "tool.execute.after" {
-        return result.get("metadata").is_some_and(Value::is_object)
+        // shortcut: OpenCode has no universal success flag; require structured output without explicit failures.
+        return result.get("metadata").is_some_and(|meta| meta.is_object() && !has_failure(meta))
             && nonempty(result.get("output"));
     }
     if runtime == "codex" && event == "PostToolUse" {
@@ -299,6 +300,7 @@ pub fn mark_verified_read(
     runtime: &str,
     session: &str,
     turn: &str,
+    call_id: &str,
     tool: &str,
     input: Option<&Value>,
     payload: &Value,
@@ -409,6 +411,7 @@ pub fn mark_verified_read(
                     0.0,
                     "ok",
                     "SKILL.md",
+                    call_id,
                 )?;
             }
             return Ok(());
@@ -524,17 +527,18 @@ pub fn mark_verified_read(
             turn,
             "verified_read",
             routed_id,
-            if native {
-                "skill_tool"
-            } else if is_manual {
-                "read"
-            } else {
+            if !is_manual {
                 "read_ref"
+            } else if native {
+                "skill_tool"
+            } else {
+                "read"
             },
             None,
             0.0,
             "ok",
             &rel,
+            call_id,
         )?;
     }
     Ok(())
