@@ -32,7 +32,6 @@ from raven.session.refs import tool_result_view
 
 
 _REVOKED = "revoked"
-_RELOAD_STATES_RE = re.compile(r'<raven-skill-context source="active_reload" states="([^"]*)"')
 
 
 class OrganGlueMixin:
@@ -415,34 +414,31 @@ class OrganGlueMixin:
         if messages[-1].get("role") != "user":
             return
         from raven.agent.skills.router import render_restored_skills_block
+        from raven.context_engine.runtime_context import SKILL_RELOAD_STATES
 
-        # The model's visible state is whatever the assembled history shows: the
-        # last reload/revocation marker per skill, else the frozen startup digest.
         visible = dict(active_full_ids)
-        for message in messages:
-            content = message.get("content")
-            texts = [content] if isinstance(content, str) else [
-                part.get("text") or "" for part in content or () if isinstance(part, dict)
-            ]
-            for text in texts:
-                for found in _RELOAD_STATES_RE.finditer(text):
-                    for entry in found.group(1).split("|"):
-                        skill_id, _, state = entry.rpartition("=")
-                        if skill_id in visible:
-                            visible[skill_id] = state
+        for message in messages[:-1]:
+            states = message.get(SKILL_RELOAD_STATES)
+            if message.get("role") == "user" and isinstance(states, Mapping):
+                visible.update(states)
         current = {}
         updates = []
         revoked = []
+        present = []
+        absent = []
         for skill_id in active_full_ids:
             skill = snapshot.by_canonical_id.get(skill_id)
             digest = skill.content_digest if skill is not None else _REVOKED
-            if visible[skill_id] == digest:
-                continue
-            current[skill_id] = digest
             if skill is None:
-                revoked.append(skill_id)
+                absent.append(skill_id)
             else:
-                updates.append(skill)
+                present.append(skill)
+            if visible[skill_id] != digest:
+                current[skill_id] = digest
+                if skill is None:
+                    revoked.append(skill_id)
+                else:
+                    updates.append(skill)
         if updates or revoked:
             block, _ = render_restored_skills_block(updates, max_skills=len(updates), max_tokens=float("inf"))
             notice = "\n".join(f"- {skill_id}: revoked; disregard its earlier instructions." for skill_id in revoked)
@@ -453,11 +449,14 @@ class OrganGlueMixin:
                 'These updates supersede earlier copies of the same skills.\n'
                 f"{notice}\n{block}\n</raven-skill-context>",
             )
-            tracker = getattr(self, "_skill_read_tracker", None)
-            if tracker is not None:
-                if revoked:
-                    tracker.revoke(revoked, session_key=session_key)
-                for skill in updates:
+            messages[-1][SKILL_RELOAD_STATES] = current
+        tracker = getattr(self, "_skill_read_tracker", None)
+        if tracker is not None:
+            if absent:
+                tracker.revoke(absent, session_key=session_key)
+            resident = tracker.resident_keys(session_key=session_key)
+            for skill in present:
+                if (skill.canonical_id, skill.content_digest) not in resident:
                     tracker.mark_read(skill.name, session_key=session_key, canonical_id=skill.canonical_id,
                                       content_digest=skill.content_digest)
 

@@ -1991,6 +1991,42 @@ fn test_opencode_post_tool_call_ids_and_unverified_failures() {
 }
 
 #[test]
+fn test_read_failure_envelopes_do_not_mark_skills_verified() {
+    let tmp = tempdir().unwrap();
+    let (release, db) = build_fixture_release(tmp.path());
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    let markdown = "# Skill manual\nUse the word \"error\" when reporting a failure.";
+    for (session, runtime, event, result, verified) in [
+        ("truncated", "opencode", "tool.execute.after",
+         json!({"output":{"output":markdown,"metadata":{"exit":0,"truncated":true}}}), false),
+        ("json-error", "codex", "PostToolUse",
+         json!({"tool_response":"{\"error\":\"read failed\"}"}), false),
+        ("json-exit", "copilot", "postToolUse",
+         json!({"toolResult":{"resultType":"success","textResultForLlm":"{\"exit_code\":1}"}}), false),
+        ("markdown", "copilot", "postToolUse",
+         json!({"toolResult":{"resultType":"success","textResultForLlm":markdown}}), true),
+    ] {
+        let mut payload = json!({
+            "session_id": session, "tool_name": "Read",
+            "tool_input": {"file_path": tmp.path().join("coding/ship/SKILL.md")},
+        });
+        payload.as_object_mut().unwrap().extend(result.as_object().unwrap().clone());
+        handle_hook(runtime, event, &payload.to_string(), &release, &db, &HookOptions::default())
+            .unwrap();
+
+        let status: String = conn.query_row(
+            "SELECT status FROM skill_telemetry WHERE session_id=?1 AND event_name=?2",
+            [session, event], |row| row.get(0),
+        ).unwrap();
+        let reads: i64 = conn.query_row(
+            "SELECT count(*) FROM skill_telemetry WHERE session_id=?1 AND event_name='verified_read'",
+            [session], |row| row.get(0),
+        ).unwrap();
+        assert_eq!((status.as_str(), reads), if verified { ("ok", 1) } else { ("unverified", 0) }, "{session}");
+    }
+}
+
+#[test]
 fn test_native_skill_read_rejects_ambiguous_ids() {
     let tmp = tempdir().unwrap();
     let (release, db) = build_fixture_release(tmp.path());

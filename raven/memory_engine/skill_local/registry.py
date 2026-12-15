@@ -49,7 +49,6 @@ from raven.utils.text import parse_frontmatter
 
 log = logging.getLogger(__name__)
 
-_MAX_WATCHED_SKILLS = 2000  # width bound for the revision walk
 _HEADING_RE = re.compile(r"^#{1,3}\s+(.+)$", re.MULTILINE)
 _PATH_ALIASES = ("paths", "globs", "applyTo")
 
@@ -346,7 +345,7 @@ class SkillRegistry:
         # Empty set + ``_metas_cache`` not None ⇒ cache is fresh.
         # Populated by :meth:`invalidate_source` so that small mutations
         # (e.g. an everos add) don't drop the whole cache.
-        self._dirty_sources: set[str] = set()
+        self._dirty_sources: dict[str, int] = {}
         # Serializes cache reads/writes against the background
         # SkillFileWatcher thread. Without it, a watcher-driven
         # ``invalidate_source`` landing mid-rebuild would set a flag
@@ -361,6 +360,7 @@ class SkillRegistry:
         self._snapshot: tuple[list[SkillMeta], dict, dict] | None = None
         self._disk_signature: dict[str, tuple[int, ...] | None] | None = None
         self._directory_stamps: dict[str, tuple[int, ...] | None] = {}
+        self._linked_stamps: dict[str, tuple[int, ...] | None] = {}
         self._disk_metas: dict[tuple[str, str, bool], tuple[tuple[int, ...], SkillMeta | None]] = {}
         self._disk_revision = 0
         self._disk_dirty = True
@@ -394,8 +394,8 @@ class SkillRegistry:
     def revision(self) -> int:
         """Disk revision; bumps as soon as a skill is added, edited or removed.
 
-        Warm cost is O(roots): a kernel change notification on Windows, a stat
-        pass elsewhere. A rescan happens only after a change.
+        Warm checks use root change notifications and linked-path stats on
+        Windows, or a stat pass elsewhere. A rescan happens only after a change.
         """
         return self.refresh()
 
@@ -404,7 +404,9 @@ class SkillRegistry:
             return True
         roots = [str(root) for root, _, _ in self._layers()]
         if self._watch.active:
-            if self._watch.poll(roots):
+            if self._watch.poll(roots) or any(
+                self._file_stamp(path) != stamp for path, stamp in self._linked_stamps.items()
+            ):
                 self._disk_dirty = True
         elif any(
             self._file_stamp(path) != stamp
@@ -434,10 +436,11 @@ class SkillRegistry:
             self._watch.arm(roots)  # armed before the scan so a concurrent edit is not lost
             signature: dict[str, tuple[int, ...] | None] = {}
             directories: dict[str, tuple[int, ...] | None] = {}
+            linked: dict[str, tuple[int, ...] | None] = {}
             for root, _, _ in self._layers():
                 for directory, _ in self._iter_skill_dirs(
                     root, max_depth=self._scan_max_depth, directory_stamps=directories,
-                    limit=_MAX_WATCHED_SKILLS,
+                    linked_stamps=linked if self._watch.active else None,
                 ):
                     path = str(directory / "SKILL.md")
                     stamp = self._file_stamp(path)
@@ -453,6 +456,7 @@ class SkillRegistry:
                     self._disk_revision += 1
                 self._disk_signature = signature
                 self._directory_stamps = directories
+                self._linked_stamps = linked
                 return self._disk_revision
         finally:
             self._refresh_lock.release()
@@ -481,15 +485,11 @@ class SkillRegistry:
         selector without restart, while builtin / workspace / external
         scans are spared.
 
-        No-op when there is no cache yet — the first ``list_all`` will
-        do a full scan anyway.
         """
         with self._lock:
-            if self._snapshot is None:
-                return
-            self._dirty_sources.add(source)
-            self._disk_metas = {key: value for key, value in self._disk_metas.items() if key[1] != source}
             self._disk_revision += 1
+            self._dirty_sources[source] = self._disk_revision
+            self._disk_metas = {key: value for key, value in self._disk_metas.items() if key[1] != source}
 
     def resolve_source_for_path(self, path: Path) -> str | None:
         """Map a SKILL.md path back to its source label.
@@ -584,10 +584,10 @@ class SkillRegistry:
             if snap is not None and not self._dirty_sources:
                 return snap
             with self._lock:
-                dirty = set(self._dirty_sources)
+                dirty = self._dirty_sources.copy()
             return self._build_snapshot(snap, dirty)
 
-    def _build_snapshot(self, snap, dirty_sources: set[str]):
+    def _build_snapshot(self, snap, dirty_sources: dict[str, int]):
         _metas_cache = snap[0] if snap is not None else None
         _dirty_sources = dirty_sources
         # Carry over still-valid cached entries (i.e. sources NOT in
@@ -618,7 +618,6 @@ class SkillRegistry:
                 root,
                 default_source=layer_label,
                 max_depth=self._scan_max_depth,
-                limit=_MAX_WATCHED_SKILLS,
             ):
                 if wanted_dirty is not None and source not in wanted_dirty:
                     continue
@@ -677,7 +676,9 @@ class SkillRegistry:
         published = (metas, full_key, by_name)
         with self._lock:
             self._snapshot = published
-            self._dirty_sources -= dirty_sources
+            for source, generation in dirty_sources.items():
+                if self._dirty_sources.get(source) == generation:
+                    del self._dirty_sources[source]
         return published
 
     def get(self, name: str, source: str | None = None) -> SkillMeta | None:
@@ -757,50 +758,50 @@ class SkillRegistry:
         default_source: str = "workspace",
         max_depth: int = 5,
         directory_stamps: dict[str, tuple[int, ...] | None] | None = None,
-        limit: int | None = None,
+        linked_stamps: dict[str, tuple[int, ...] | None] | None = None,
     ):
         """Yield ``(skill_dir, source)`` pairs from a bounded walk for ``SKILL.md``.
 
-        ``max_depth`` (R2) caps how many directory levels below ``root``
-        are searched; ``limit`` stops the walk itself once that many skills are
-        found, so a huge mirror is never fully traversed. Breadth-first and
-        name-sorted per level, so the result is deterministic.
+        Skip noisy subtrees, stop at skill directories and the depth limit,
+        and sort only traversable children to preserve discovery precedence.
         """
         ignored = {".git", "node_modules", "__pycache__", ".venv", "target", "workspaces"}
-        manual_name = os.path.normcase("SKILL.md")
-        if directory_stamps is not None:
-            directory_stamps[str(root)] = SkillRegistry._file_stamp(str(root))
-        found = 0
-        level = [(str(root), "")]
-        for depth in range(1, max_depth + 2):
+        root_linked = linked_stamps is not None and (root.is_symlink() or root.is_junction())
+        level = [(str(root), "", root_linked)]
+        for depth in range(max_depth + 1):
             nxt = []
-            for directory, top in level:
-                try:
-                    with os.scandir(directory) as it:
-                        entries = sorted(it, key=lambda e: e.name)
-                except OSError:
+            for directory, top, linked in level:
+                manual = os.path.join(directory, "SKILL.md")
+                if linked:
+                    linked_stamps[directory] = SkillRegistry._file_stamp(directory)
+                    linked_stamps[manual] = SkillRegistry._file_stamp(manual)
+                if depth and os.path.isfile(manual):
+                    yield Path(directory), (default_source if depth == 1 else top)
+                    continue
+                if directory_stamps is not None:
+                    directory_stamps[directory] = SkillRegistry._file_stamp(directory)
+                if depth == max_depth:
                     continue
                 children = []
-                has_manual = False
-                for entry in entries:
-                    try:
-                        if entry.is_dir(follow_symlinks=True):
-                            if os.path.normcase(entry.name) not in ignored:
-                                children.append(entry)
-                        elif os.path.normcase(entry.name) == manual_name:
-                            has_manual = True
-                    except OSError:
-                        continue
-                if depth > 1 and has_manual:
-                    yield Path(directory), (default_source if depth == 2 else top)
-                    found += 1
-                    if limit is not None and found >= limit:
-                        return
+                try:
+                    with os.scandir(directory) as it:
+                        for entry in it:
+                            if os.path.normcase(entry.name) in ignored:
+                                continue
+                            try:
+                                if entry.is_dir(follow_symlinks=True):
+                                    child_linked = linked or (
+                                        linked_stamps is not None and (entry.is_symlink() or entry.is_junction())
+                                    )
+                                    children.append((entry.name, entry.path, child_linked))
+                            except OSError:
+                                continue
+                except OSError:
                     continue
-                if directory_stamps is not None and depth > 1:
-                    directory_stamps[directory] = SkillRegistry._file_stamp(directory)
-                nxt.extend((entry.path, top or entry.name) for entry in children)
+                nxt.extend((path, top or name, linked) for name, path, linked in sorted(children))
             level = nxt
+            if not level:
+                break
 
     @staticmethod
     def _file_stamp(path: str) -> tuple[int, ...] | None:
@@ -822,11 +823,15 @@ class SkillRegistry:
         if stamp is None:
             return None
         key = (path, source, always_enabled)
-        cached = self._disk_metas.get(key)
+        with self._lock:
+            generation = self._disk_revision
+            cached = self._disk_metas.get(key)
         if cached is not None and cached[0] == stamp:
             return cached[1]
         meta = build_skill_meta(skill_dir, source, always_enabled=always_enabled)
-        self._disk_metas[key] = (stamp, meta)
+        with self._lock:
+            if self._disk_revision == generation:
+                self._disk_metas[key] = (stamp, meta)
         return meta
 
 

@@ -5548,6 +5548,7 @@ class TurnPathMixin:
             RUNTIME_CONTEXT_KEY,
             SKILL_CONTEXT_FIELD,
             SKILL_CONTEXT_KEY,
+            SKILL_RELOAD_STATES,
             WIRE_CONTENT_FIELD,
             carries_runtime_context,
         )
@@ -5622,6 +5623,7 @@ class TurnPathMixin:
             recalled = entry.pop(RECALLED_ITEMS_KEY, None)
             runtime_lines = entry.pop(RUNTIME_CONTEXT_KEY, None)
             skill_context_block = entry.pop(SKILL_CONTEXT_KEY, None)
+            reload_states = entry.pop(SKILL_RELOAD_STATES, None)
             # Whether the model's own view carried the envelope. A hook can
             # rewrite the assembled question past it (or remove it), so this is
             # read from the live body, not from the display form the save keeps.
@@ -5797,6 +5799,8 @@ class TurnPathMixin:
             if role == "user" and isinstance(skill_context_block, str) and skill_context_block:
                 if not carries_runtime_context(replayed_form, skill_context_block):
                     entry[SKILL_CONTEXT_FIELD] = skill_context_block
+                if reload_states and carries_runtime_context(content, skill_context_block):
+                    entry[SKILL_RELOAD_STATES] = reload_states
             if stored is not None:
                 self._refile_stored_row(session, row_id, entry, stored)
                 continue

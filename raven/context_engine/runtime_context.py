@@ -47,6 +47,9 @@ SKILL_CONTEXT_KEY = "_skill_context"
 SKILL_CONTEXT_FIELD = "skill_context"
 """Persisted harness skill context/restored blocks replayed on subsequent turns for KV-cache invariance."""
 
+SKILL_RELOAD_STATES = "_skill_reload_states"
+"""Harness-authored startup skill changes, persisted on user rows and replayed as metadata."""
+
 
 PROVIDER_MESSAGE_KEYS = frozenset(
     {

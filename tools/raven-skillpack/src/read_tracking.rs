@@ -13,6 +13,10 @@ fn nonempty(v: Option<&Value>) -> bool {
 }
 
 fn has_failure(value: &Value) -> bool {
+    has_failure_with_status(value, true)
+}
+
+fn has_failure_with_status(value: &Value, strict_status: bool) -> bool {
     match value {
         Value::Object(map) => {
             nonempty(map.get("error"))
@@ -21,17 +25,31 @@ fn has_failure(value: &Value) -> bool {
                 || map.get("success") == Some(&Value::Bool(false))
                 || map.get("ok") == Some(&Value::Bool(false))
                 || map.get("interrupted") == Some(&Value::Bool(true))
+                || map.get("truncated") == Some(&Value::Bool(true))
                 || ["exit", "exit_code", "exitCode"]
                     .iter()
                     .any(|k| map.get(*k).is_some_and(|v| v.as_i64() != Some(0)))
                 || ["status", "resultType", "result_type"].iter().any(|k| {
                     map.get(*k)
                         .and_then(Value::as_str)
-                        .is_some_and(|s| !matches!(s, "ok" | "success" | "completed"))
+                        .is_some_and(|s| {
+                            if strict_status || *k != "status" {
+                                !matches!(s, "ok" | "success" | "completed")
+                            } else {
+                                matches!(s, "error" | "failure" | "failed" | "interrupted" | "timeout" | "rejected" | "denied")
+                            }
+                        })
                 })
         }
         _ => false,
     }
+}
+
+fn has_json_failure(value: &Value) -> bool {
+    value
+        .as_str()
+        .and_then(|text| serde_json::from_str::<Value>(text).ok())
+        .is_some_and(|parsed| has_failure_with_status(&parsed, false))
 }
 
 pub fn succeeded(runtime: &str, event: &str, payload: &Value) -> bool {
@@ -67,10 +85,13 @@ pub fn succeeded(runtime: &str, event: &str, payload: &Value) -> bool {
     let Some(result) = result else {
         return false;
     };
-    if has_failure(result) {
+    if has_failure(result) || (runtime == "codex" && has_json_failure(result)) {
         return false;
     }
     if runtime == "copilot" {
+        if result.get("textResultForLlm").is_some_and(has_json_failure) {
+            return false;
+        }
         return result
             .get("resultType")
             .or_else(|| result.get("result_type"))

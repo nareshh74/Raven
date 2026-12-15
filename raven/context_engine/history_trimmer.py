@@ -26,7 +26,12 @@ from dataclasses import dataclass, field
 from typing import Any, Callable
 
 from raven.agent.window.images import ATTACHED_IMAGE_KEY, IMAGE_SOURCES_KEY, attached_notice_in
-from raven.context_engine.runtime_context import PROVIDER_MESSAGE_KEYS, WIRE_AFTER_FIELD, replayed_content
+from raven.context_engine.runtime_context import (
+    PROVIDER_MESSAGE_KEYS,
+    SKILL_RELOAD_STATES,
+    WIRE_AFTER_FIELD,
+    replayed_content,
+)
 from raven.context_engine.scratch import split_turn_scratch
 from raven.contracts.llm_provider import LLMProvider
 from raven.providers.binding import ModelBinding, active_window, resolve
@@ -322,6 +327,8 @@ class HistoryTrimmer:
                         )
                 if messages[mid].get(STORED_MID_TURN_KEY):
                     clean[STORED_MID_TURN_KEY] = True
+                if clean["role"] == "user" and SKILL_RELOAD_STATES in messages[mid]:
+                    clean[SKILL_RELOAD_STATES] = messages[mid][SKILL_RELOAD_STATES]
                 _mark_replayed_scratch(clean, messages[mid])
                 history.append(clean)
                 row_sources.append(position)
