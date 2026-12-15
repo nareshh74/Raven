@@ -7351,6 +7351,20 @@ describe('transcript island, the lane window', () => {
     expect(calls[1]!.length).toBeLessThanOrEqual(calls[0]!.length)
   })
 
+  it('a programmatic return to latest clears the Jump to latest pill without counting as reader scroll-up', () => {
+    act(() => { mount.history(turns(120)) })
+    const sc = scroller()
+    size(6000, 500, 100)
+    act(() => { sc.dispatchEvent(new Event('scroll')) })
+    expect(document.body.hasAttribute('data-jump-latest')).toBe(true)
+    // Retained host reattached: stuck re-armed, down() lands and the browser fires #scroll.
+    sc.scrollTo = ((o: ScrollToOptions) => { sc.scrollTop = Math.min(o.top!, 5500); sc.dispatchEvent(new Event('scroll')) }) as typeof sc.scrollTo
+    tail.setStuck(true)
+    act(() => { tail.down() })
+    expect(sc.scrollTop).toBe(5500)
+    expect(document.body.hasAttribute('data-jump-latest')).toBe(false)
+  })
+
   it('does not let programmatic anchor scrollTo poison upward scroll direction or stall an intersecting top sentinel', () => {
     act(() => { mount.history(turns(120)) })
     const sc = scroller()

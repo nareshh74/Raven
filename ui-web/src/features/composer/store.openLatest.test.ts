@@ -73,10 +73,13 @@ describe('opening a conversation lands at the latest message', () => {
     act(() => { mount.reveal(idOf(5)) })
     expect(mount.shownLane()!.winTo).not.toBe(0)
     const to = vi.spyOn(scroller(), 'scrollTo').mockImplementation(() => {})
-    size(7000, 500, 100)
+    /* Geometry differs across the commit: the window's 2000px before, the tail's 7000px after. */
+    size(2000, 500, 100)
+    Object.defineProperty(scroller(), 'scrollHeight', { configurable: true, get: () => (mount.shownLane()!.winTo === 0 ? 7000 : 2000) })
     act(() => { tail.down() })
     expect(mount.shownLane()!.winTo).toBe(0)
     expect(to).toHaveBeenLastCalledWith({ top: 7000, behavior: 'instant' })
+    expect(to).not.toHaveBeenCalledWith({ top: 2000, behavior: 'instant' })
   })
 
   it('a retained-host return re-arms stale stuck=false and lands at latest', () => {

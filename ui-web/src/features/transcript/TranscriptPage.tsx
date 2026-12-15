@@ -2066,8 +2066,14 @@ export function StageView({ lane }: { lane: Lane }): ReactElement {
     if (!lane.main || !scroll) return
     let top = scroll.scrollTop
     const atEnd = (): void => {
-      if (tail.consumeCorrection(scroll) || isWindowMutatingRef.current) {
+      const programmatic = tail.consumeCorrection(scroll)
+      if (programmatic || isWindowMutatingRef.current) {
         top = scroll.scrollTop
+        /* Direction tracking skips programmatic moves, but the bottom-distance
+           state must follow them or "Jump to latest" outlives a return to latest. */
+        if (programmatic && !isWindowMutatingRef.current) {
+          setAwayFromBottom(scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight >= 4)
+        }
         return
       }
       const prevDir = lastDirection.current
