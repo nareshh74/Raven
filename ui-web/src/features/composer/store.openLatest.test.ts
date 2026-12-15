@@ -8,14 +8,17 @@ import { act } from '@testing-library/react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { setTranslator } from '../../i18n/t'
+import * as sessionLib from '../../lib/session'
 import * as confirmStore from '../../state/confirm'
 import * as pageStore from '../../state/page'
+import * as registry from '../../state/session/registry'
 import { setSources } from '../../state/sources'
 import { installWsPane } from '../../test/wsPaneHarness'
 import * as mount from '../transcript/mount'
 import * as store from '../transcript/store'
 import * as tail from '../transcript/tail'
 import * as composer from './store'
+import * as turn from './turn'
 
 import type { HistoryMessage, TranscriptSource } from '../transcript/types'
 
@@ -30,7 +33,7 @@ const wire = (): void => {
     clean: (t) => String(t == null ? '' : t).trim(),
     okOf: (_n, p) => !/^\s*(error|traceback|failed)\b/i.test(p),
   }
-  setSources({ transcript: source })
+  setSources({ transcript: source, rail: { snapshot: () => ({ rows: [] }) } as never })
   document.body.innerHTML = '<div id="scroll"><div class="col" id="stage"></div></div>'
     + '<button class="backpill chrome-toppill" id="toppill" hidden></button>'
     + '<button class="backpill" id="backpill" hidden></button>'
@@ -64,6 +67,9 @@ beforeEach(() => {
   store._resetForTests()
   tail._resetForTests()
   composer._resetForTests()
+  registry._resetForTests()
+  sessionLib._resetForTests()
+  turn._resetForTests()
   wire()
 })
 
@@ -73,13 +79,21 @@ describe('opening a conversation lands at the latest message', () => {
     act(() => { mount.reveal(idOf(5)) })
     expect(mount.shownLane()!.winTo).not.toBe(0)
     const to = vi.spyOn(scroller(), 'scrollTo').mockImplementation(() => {})
-    /* Geometry differs across the commit: the window's 2000px before, the tail's 7000px after. */
+    /* Geometry comes from the rows React has actually committed: each answer row
+       is as tall as its number x 10px, so the revealed window and the tail
+       differ. State (`lane.winTo`) changing is not enough to move this. */
+    const committed = (): number => [...document.querySelectorAll('#stage .turn')]
+      .reduce((sum, el) => sum + Number(/(\d+)\s*$/.exec(el.textContent ?? '')?.[1] ?? 0) * 10, 0)
     size(2000, 500, 100)
-    Object.defineProperty(scroller(), 'scrollHeight', { configurable: true, get: () => (mount.shownLane()!.winTo === 0 ? 7000 : 2000) })
+    Object.defineProperty(scroller(), 'scrollHeight', { configurable: true, get: committed })
+    const before = committed()
+    expect(before).toBeGreaterThan(0)
     act(() => { tail.down() })
     expect(mount.shownLane()!.winTo).toBe(0)
-    expect(to).toHaveBeenLastCalledWith({ top: 7000, behavior: 'instant' })
-    expect(to).not.toHaveBeenCalledWith({ top: 2000, behavior: 'instant' })
+    const after = committed()
+    expect(after).not.toBe(before)
+    /* down() may scroll once before the commit; the settled position is the committed tail's. */
+    expect(to).toHaveBeenLastCalledWith({ top: after, behavior: 'instant' })
   })
 
   it('a retained-host return re-arms stale stuck=false and lands at latest', () => {
@@ -92,6 +106,33 @@ describe('opening a conversation lands at the latest message', () => {
     size(6000, 500, 0)
     act(() => { tail.down() })
     expect(to).toHaveBeenLastCalledWith({ top: 6000, behavior: 'instant' })
+  })
+
+  it('a parked running conversation returns through real residency: follow re-armed, at latest, Jump to latest gone', () => {
+    sessionLib.setCurrent('a')
+    act(() => { mount.history(turns(120)) })
+    act(() => { turn.dispatch({ type: 'stream', cancellable: true }) })
+    const hostBefore = document.querySelector('#stage > [data-tsl]')
+    expect(hostBefore).not.toBeNull()
+    const sc = scroller()
+    size(6000, 500, 100)
+    act(() => { sc.dispatchEvent(new Event('scroll')) })
+    expect(document.body.hasAttribute('data-jump-latest')).toBe(true)
+    tail.setStuck(false)
+
+    /* Leave A mid-turn: its host leaves #stage and is held on A's runtime. */
+    act(() => { registry.park() })
+    expect(document.querySelector('#stage > [data-tsl]')).toBeNull()
+    const rt = registry.parked('a')!
+    expect(rt.host).toBe(hostBefore)
+
+    /* Back to A: loadDraft (the switch path) then residency's own resume. */
+    sc.scrollTo = ((o: ScrollToOptions) => { sc.scrollTop = Math.min(o.top!, 5500); sc.dispatchEvent(new Event('scroll')) }) as typeof sc.scrollTo
+    act(() => { composer.loadDraft('a'); registry.resume(rt) })
+    expect(document.querySelector('#stage > [data-tsl]')).toBe(hostBefore)
+    expect(tail.isStuck()).toBe(true)
+    expect(sc.scrollTop).toBe(5500)
+    expect(document.body.hasAttribute('data-jump-latest')).toBe(false)
   })
 
   it('an earlier-history prepend keeps a follower at latest and a reader anchored', () => {
