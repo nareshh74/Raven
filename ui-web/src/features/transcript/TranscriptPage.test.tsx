@@ -6314,6 +6314,7 @@ describe('transcript island, the lane window', () => {
     expect(asks().map((el) => el.textContent)).toContain('older question')
   })
   it('preserves existing segment identities and keeps anchor viewport offset at 0px drift on prepend', async () => {
+    tail.setStuck(false) // a reader who scrolled up, not one following the tail
     vi.useFakeTimers()
     setCurrent('s1')
     const initial = turns(50)
@@ -6954,6 +6955,7 @@ describe('transcript island, the lane window', () => {
     })
   })
   it('keeps anchor stability and suppresses arrival animations on answer, top-level step, and open-fold child steps (H3)', async () => {
+    tail.setStuck(false) // a reader who scrolled up, not one following the tail
     vi.useFakeTimers()
     setCurrent('s1')
     const sc = scroller()
@@ -7349,6 +7351,20 @@ describe('transcript island, the lane window', () => {
     expect(calls[1]!.length).toBeLessThanOrEqual(calls[0]!.length)
   })
 
+  it('a programmatic return to latest clears the Jump to latest pill without counting as reader scroll-up', () => {
+    act(() => { mount.history(turns(120)) })
+    const sc = scroller()
+    size(6000, 500, 100)
+    act(() => { sc.dispatchEvent(new Event('scroll')) })
+    expect(document.body.hasAttribute('data-jump-latest')).toBe(true)
+    // Retained host reattached: stuck re-armed, down() lands and the browser fires #scroll.
+    sc.scrollTo = ((o: ScrollToOptions) => { sc.scrollTop = Math.min(o.top!, 5500); sc.dispatchEvent(new Event('scroll')) }) as typeof sc.scrollTo
+    tail.setStuck(true)
+    act(() => { tail.down() })
+    expect(sc.scrollTop).toBe(5500)
+    expect(document.body.hasAttribute('data-jump-latest')).toBe(false)
+  })
+
   it('does not let programmatic anchor scrollTo poison upward scroll direction or stall an intersecting top sentinel', () => {
     act(() => { mount.history(turns(120)) })
     const sc = scroller()
@@ -7599,6 +7615,7 @@ describe('transcript island, the lane window', () => {
   })
 
   it('anchors prepend scroll and protects the owning turn when a Products wrapper fills the viewport', async () => {
+    tail.setStuck(false) // a reader who scrolled up, not one following the tail
     resetDeliveries()
     setCurrent('s1')
     const tailMsgs: HistoryMessage[] = [

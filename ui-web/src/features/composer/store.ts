@@ -153,6 +153,8 @@ export function loadDraft(id: string | null): void {
   /* A switch starts a new transcript: the direction the last scroll took says
      nothing about where this one opens. */
   jumpReset()
+  /* Follow intent is per conversation: the one left behind may have scrolled up. */
+  tail.resetFollow()
   /* Above the guard: the tray is swapped even on the paths that run before the
      field is mounted, or the files of the conversation left behind stay on
      screen and ride the next message out. */
@@ -531,9 +533,20 @@ export function topClick(): void {
   pillPaint()
 }
 
+/* Stage or dock grew after open: a follower stays at the tail, a reader does not. */
+export function pinFollower(): void {
+  tail.down()
+}
+
 export function scrolled(): void {
   const sc = scroller()
   if (!sc) return
+  /* Our own placement and an emptied stage's clamp are not the reader moving. */
+  if (tail.isProgrammatic(sc) || !sc.querySelector('#stage')?.firstElementChild) {
+    jumpTop = sc.scrollTop
+    pillPaint()
+    return
+  }
   const atEnd = tail.atConversationEnd(sc, shownLane()?.winTo ?? 0)
   if (atEnd) tail.setStuck(true)
   const delta = sc.scrollTop - jumpTop

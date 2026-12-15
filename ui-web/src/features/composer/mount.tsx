@@ -307,7 +307,7 @@ export function install(): void {
      open, before any scroll). Without this a page opened at the top offered no
      way down until the reader touched the wheel. */
   if (sc && typeof ResizeObserver === 'function') {
-    const jump = new ResizeObserver(() => store.pillPaint())
+    const jump = new ResizeObserver(() => { store.pinFollower(); store.pillPaint() })
     jump.observe(sc)
     const stage = document.getElementById('stage')
     if (stage) jump.observe(stage)
@@ -317,7 +317,7 @@ export function install(): void {
   if (!dock) return
   /* Catches every reason the dock changes height -- typing, a pasted blob,
      queued rows, staged attachments -- without a call at each site. */
-  if (typeof ResizeObserver === 'function') new ResizeObserver(() => store.dockLift()).observe(dock)
+  if (typeof ResizeObserver === 'function') new ResizeObserver(() => { store.dockLift(); store.pinFollower() }).observe(dock)
   /* A popover above the composer is absolutely positioned, so opening one never
      resizes the dock and the observer above never fires: without this the pill
      would ignore the popover, and worse, keep whatever offset it was last
