@@ -29,6 +29,7 @@ is an internal data layer.
 from __future__ import annotations
 
 import hashlib
+import itertools
 import logging
 import os
 import re
@@ -49,6 +50,7 @@ from raven.utils.text import parse_frontmatter
 
 log = logging.getLogger(__name__)
 
+_MAX_WATCHED_SKILLS = 2000  # width bound for the revision walk
 _HEADING_RE = re.compile(r"^#{1,3}\s+(.+)$", re.MULTILINE)
 _PATH_ALIASES = ("paths", "globs", "applyTo")
 
@@ -308,16 +310,40 @@ class SkillRegistry:
         self._directory_stamps: dict[str, tuple[int, ...] | None] = {}
         self._disk_metas: dict[tuple[str, str, bool], tuple[tuple[int, ...], SkillMeta | None]] = {}
         self._disk_revision = 0
+        self._refresh_running = threading.Lock()
 
     # ------------------------------------------------------------------
     # Public API
     # ------------------------------------------------------------------
 
     def revision(self) -> int:
-        """Check skill roots at most once every five seconds."""
+        """Return the cached disk revision; never blocks on disk after the cold scan.
+
+        When the 5 s poll is due, a single background thread refreshes it, so a
+        change shows up on a later call. Use :meth:`refresh` for a synchronous check.
+        """
+        if self._disk_signature is None:
+            return self.refresh()
+        if time.monotonic() >= self._next_disk_check and self._refresh_running.acquire(blocking=False):
+            self._next_disk_check = time.monotonic() + 5.0
+
+            def _run() -> None:
+                try:
+                    self.refresh(force=True)
+                finally:
+                    self._refresh_running.release()
+
+            try:
+                threading.Thread(target=_run, name="skill-revision", daemon=True).start()
+            except RuntimeError:
+                self._refresh_running.release()
+        return self._disk_revision
+
+    def refresh(self, force: bool = False) -> int:
+        """Synchronously check skill roots (at most every five seconds unless ``force``)."""
         with self._lock:
             now = time.monotonic()
-            if now >= self._next_disk_check:
+            if force or now >= self._next_disk_check:
                 signature = {path: self._file_stamp(path) for path in self._disk_signature or ()}
                 if (
                     self._disk_signature is None
@@ -327,9 +353,9 @@ class SkillRegistry:
                     signature = {}
                     directories = {}
                     for root, _, _ in self._layers():
-                        for directory, _ in self._iter_skill_dirs(
+                        for directory, _ in itertools.islice(self._iter_skill_dirs(
                             root, max_depth=self._scan_max_depth, directory_stamps=directories,
-                        ):
+                        ), _MAX_WATCHED_SKILLS):
                             path = str(directory / "SKILL.md")
                             stamp = self._file_stamp(path)
                             if stamp is not None:
@@ -468,7 +494,7 @@ class SkillRegistry:
         invalidations are infrequent and rebuilds short.
         """
         with self._lock:
-            self.revision()
+            self.refresh()
             return self._list_all_locked()
 
     def _list_all_locked(self) -> list[SkillMeta]:
@@ -572,7 +598,7 @@ class SkillRegistry:
         compound-key lookup.
         """
         with self._lock:
-            self.revision()
+            self.refresh()
             if self._by_name is None:
                 self._list_all_locked()
             if source is not None:

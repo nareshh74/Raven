@@ -342,6 +342,35 @@ async def test_semantic_outer_timeout_is_two_seconds(monkeypatch):
     assert waits == [pytest.approx(2.25, abs=0.05)] and waits[0] <= 2.25  # 2.0 inner + 0.25 margin, minus clock ticks
 
 
+def test_compaction_resets_delivered_reload_digests_so_updates_are_reemitted():
+    from raven.agent.loop.organ_glue import OrganGlueMixin
+
+    class Host(OrganGlueMixin):
+        pass
+
+    skill = _skill("ship", path="/tmp/ship/SKILL.md")
+    host = Host()
+    host._skill_engine_mode = "v2"
+    host._skill_read_tracker = SkillReadTracker()
+    host.context = SimpleNamespace(skills=SimpleNamespace(registry=SimpleNamespace(list_all=lambda: [skill])))
+    frozen = {"local/ship": "old"}
+    # (a) reloaded body and (b) revoked skill were already delivered pre-compaction
+    host._active_skill_tail = {"s": ("log", frozen, {"local/ship": skill.content_digest})}
+    host._apply_compaction_skill_survival("s", [{"role": "user", "content": "go"}], active_full_ids=frozen)
+    assert "s" not in host._active_skill_tail
+    # next turn re-emits the update
+    messages = [{"role": "user", "content": "next"}]
+    snap = host._v2_catalog_snapshot("s", log_id="log", active_full_ids=frozen)
+    host._append_active_skill_changes("s", "log", messages, frozen, snap)
+    assert "active_reload" in messages[-1]["content"]
+    # (b) revoked: snapshot without the skill emits the notice
+    host._active_skill_tail = {"s": ("log", frozen, {"local/ship": skill.content_digest})}
+    host._apply_compaction_skill_survival("s", [{"role": "user", "content": "go"}], active_full_ids=frozen)
+    messages = [{"role": "user", "content": "next"}]
+    host._append_active_skill_changes("s", "log", messages, frozen, SimpleNamespace(by_canonical_id={}))
+    assert "revoked" in messages[-1]["content"]
+
+
 def test_v2_compaction_restore_marks_read_and_emits_telemetry(monkeypatch):
     from raven.agent.loop.organ_glue import OrganGlueMixin
     from raven.tracing import trace as _trace

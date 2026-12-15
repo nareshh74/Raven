@@ -29,7 +29,7 @@ def test_revision_bumps_after_skill_edit(tmp_path):
     p = tmp_path / "builtin" / "skill-1" / "SKILL.md"
     p.write_text(p.read_text() + "more content\n", encoding="utf-8")
     reg._next_disk_check = 0.0
-    assert reg.revision() > first
+    assert reg.refresh() > first
 
 
 def test_revision_bumps_after_skill_added(tmp_path):
@@ -37,14 +37,14 @@ def test_revision_bumps_after_skill_added(tmp_path):
     first = reg.revision()
     _mk(tmp_path / "builtin", "brand-new")
     reg._next_disk_check = 0.0
-    assert reg.revision() > first
+    assert reg.refresh() > first
 
 
 def test_revision_stable_when_unchanged(tmp_path):
     reg = _registry(tmp_path, 3)
     first = reg.revision()
     reg._next_disk_check = 0.0
-    assert reg.revision() == first
+    assert reg.refresh() == first
 
 
 def test_warm_check_220_skills_under_10ms(tmp_path):
@@ -61,14 +61,14 @@ def test_warm_check_220_skills_under_10ms(tmp_path):
 
 def test_warm_check_does_not_walk_tree(tmp_path, monkeypatch):
     reg = _registry(tmp_path, 10)
-    reg.revision()
+    reg.refresh()
     reg._next_disk_check = 0.0
 
     def boom(*a, **k):
         raise AssertionError("warm check must not walk the tree")
 
     monkeypatch.setattr(os, "walk", boom)
-    reg.revision()
+    reg.refresh()
 
 
 def test_router_cache_key_includes_blocklist():

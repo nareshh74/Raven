@@ -77,9 +77,16 @@ pub fn succeeded(runtime: &str, event: &str, payload: &Value) -> bool {
             == Some("success");
     }
     if runtime == "opencode" && event == "tool.execute.after" {
-        // shortcut: OpenCode has no universal success flag; require structured output without explicit failures.
-        return result.get("metadata").is_some_and(|meta| meta.is_object() && !has_failure(meta))
-            && nonempty(result.get("output"));
+        // Fail closed: metadata must carry positive success evidence and output must be non-empty.
+        let ok_meta = result.get("metadata").is_some_and(|m| {
+            !has_failure(m)
+                && (m.get("exit").or_else(|| m.get("exitCode")).and_then(Value::as_i64) == Some(0)
+                    || m.get("success") == Some(&Value::Bool(true))
+                    || m.get("directory").is_some_and(Value::is_string)
+                    || m.get("preview").is_some_and(Value::is_string)
+                    || m.get("truncated").is_some_and(Value::is_boolean))
+        });
+        return ok_meta && nonempty(result.get("output"));
     }
     if runtime == "codex" && event == "PostToolUse" {
         let tool = payload
@@ -645,7 +652,7 @@ mod tests {
                     }).to_string()}
                 })),
                 ("opencode", "tool.execute.after", serde_json::json!({
-                    "output":{"metadata":{},"output":content}
+                    "output":{"metadata":{"exit":0},"output":content}
                 })),
             ] {
                 let mut payload = serde_json::json!({
@@ -664,6 +671,19 @@ mod tests {
                 "tool_response":failure
             })));
         }
+    }
+
+    #[test]
+    fn opencode_without_positive_evidence_is_unverified() {
+        for out in [
+            serde_json::json!({"metadata":{},"output":"Error: permission denied"}),
+            serde_json::json!({"metadata":{},"output":"plain text"}),
+        ] {
+            let payload = serde_json::json!({"output": out});
+            assert!(!succeeded("opencode", "tool.execute.after", &payload), "{payload}");
+        }
+        let plain = serde_json::json!({"metadata":{},"output":"Error: permission denied"});
+        assert!(!succeeded("opencode", "tool.execute.after", &plain));
     }
 
     fn json_value(text: &str) -> Value {

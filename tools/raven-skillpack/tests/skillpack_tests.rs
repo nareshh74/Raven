@@ -1788,7 +1788,7 @@ fn test_track_b_all_harnesses_verify_manual_and_reference_reads() {
         (
             "opencode",
             "tool.execute.after",
-            json!({"output":{"output":"Skill body.","metadata":{}}}),
+            json!({"output":{"output":"Skill body.","metadata":{"exit":0}}}),
         ),
     ] {
         for path in [
@@ -1961,12 +1961,12 @@ fn test_opencode_post_tool_call_ids_and_unverified_failures() {
     let mut payload = json!({
         "sessionID": "opencode", "turn_id": "same-turn", "cwd": tmp.path(), "tool": "read",
         "args": {"file_path": tmp.path().join("coding/ship/SKILL.md")},
-        "output": {"output": "Skill body.", "metadata": {}}
+        "output": {"output": "Skill body.", "metadata": {"exit": 0}}
     });
     for (session, call_id, metadata) in [
-        ("opencode", "call-1", json!({})),
-        ("opencode", "call-1", json!({})),
-        ("opencode", "call-2", json!({})),
+        ("opencode", "call-1", json!({"exit": 0})),
+        ("opencode", "call-1", json!({"exit": 0})),
+        ("opencode", "call-2", json!({"exit": 0})),
         ("failed", "call-3", json!({"error": "read failed"})),
     ] {
         payload["sessionID"] = json!(session);

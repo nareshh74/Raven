@@ -523,6 +523,9 @@ class OrganGlueMixin:
         tracker = getattr(self, "_skill_read_tracker", None)
         if tracker is None or read_only:
             return
+        # Compaction may have dropped the user message carrying reload/revocation
+        # notices; forget delivered digests so the next turn re-emits them.
+        getattr(self, "_active_skill_tail", {}).pop(session_key, None)
         if self._skill_engine_mode == "v2":
             snapshot = self._v2_catalog_snapshot(session_key, log_id=log_id, active_full_ids=active_full_ids)
         else:
