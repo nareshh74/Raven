@@ -454,7 +454,7 @@ class OrganGlueMixin:
         if getattr(self, "_skill_read_tracker", None) is not None and (absent or present):
             # Staged, not applied: a turn that never persists must not revoke or mark skills.
             self.__dict__.setdefault("_pending_skill_tracker", {})[session_key] = (
-                absent, present, reload_block)
+                absent, present, reload_block, any(visible[k] != v for k, v in active_full_ids.items()))
 
     def _discard_skill_tracker(self, session_key: str) -> None:
         self.__dict__.get("_pending_skill_tracker", {}).pop(session_key, None)
@@ -464,6 +464,14 @@ class OrganGlueMixin:
         pending = self.__dict__.get("_pending_skill_tracker", {}).get(session_key)
         if pending is None:
             return
+        if pending[3] and not pending[2]:
+            # history-sourced reload state suppressed a new reload: it only counts if that row's block reached the model
+            if not any(
+                'source="active_reload"' in (m.get("content") if isinstance(m.get("content"), str) else str(m.get("content")))
+                for m in messages if m.get("role") == "user"
+            ):
+                self._discard_skill_tracker(session_key)
+                return
         if pending[2]:
             last = next((m for m in reversed(messages) if m.get("role") == "user"), None)
             content = last.get("content") if last else None

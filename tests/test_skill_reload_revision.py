@@ -592,3 +592,82 @@ def test_watch_poll_is_safe_against_concurrent_rearm(tmp_path):
         for f in futures:
             f.result()
     assert not errors
+
+def test_history_reload_state_stripped_from_payload_is_not_committed():
+    host, ns = _host()
+    tracker = host._skill_read_tracker = SkillReadTracker()
+    tracker.mark_read("a", session_key="s", canonical_id="a", content_digest="A")
+    first = _turn(host, ns, [], {"a": "A"}, {"a": "B"})  # turn 1: reload staged, recorded in opening save
+    host._discard_skill_tracker("s")  # call failed / stripped
+    second = _turn(host, ns, [_history_of(first)], {"a": "A"}, {"a": "B"})
+    assert SKILL_RELOAD_STATES not in second  # history state suppressed a new reload
+    host._settle_skill_tracker("s", [{"role": "user", "content": "go"}])  # strategy dropped the old row
+    host._settle_skill_tracker("s", [{"role": "user", "content": "go"}])
+    assert tracker.resident_keys(session_key="s") == {("a", "A")}
+
+
+def _watch(k32, tmp_path):
+    from raven.memory_engine.skill_local.registry import _ChangeWatch
+
+    w = _ChangeWatch()
+    w._k32 = k32
+    return w
+
+
+def test_slow_registration_does_not_block_poll(tmp_path):
+    from threading import Event
+
+    gate, started = Event(), Event()
+
+    class K:
+        def FindFirstChangeNotificationW(self, *a):
+            started.set()
+            gate.wait(5)
+            return 9
+
+        def FindCloseChangeNotification(self, h):
+            pass
+
+        def WaitForSingleObject(self, h, t):
+            return 0x102
+
+    w = _watch(K(), tmp_path)
+    with ThreadPoolExecutor(1) as pool:
+        fut = pool.submit(w.arm, [str(tmp_path)])
+        assert started.wait(5)
+        assert w.poll([str(tmp_path)]) is True  # returns promptly while arm is mid-registration
+        gate.set()
+        fut.result()
+
+
+def test_failed_registration_polls_by_stat_without_rescan_loop(tmp_path):
+    calls = []
+
+    class K:
+        def FindFirstChangeNotificationW(self, *a):
+            calls.append(1)
+            return None
+
+        def FindCloseChangeNotification(self, h):
+            pass
+
+    w = _watch(K(), tmp_path)
+    w.arm([str(tmp_path)])
+    assert w.failed
+    assert [w.poll([str(tmp_path)]) for _ in range(3)] == [False] * 3
+    assert len(calls) == 1
+
+
+def test_failed_registration_still_sees_edits_via_stat(tmp_path, monkeypatch):
+    from raven.memory_engine.skill_local.registry import _ChangeWatch
+
+    monkeypatch.setattr(_ChangeWatch, "arm", lambda self, roots: setattr(self, "_failed", {roots[0]: 1e18}))
+    monkeypatch.setattr(_ChangeWatch, "active", property(lambda self: True))
+    monkeypatch.setattr(_ChangeWatch, "poll", lambda self, roots: False)
+    reg = _registry(tmp_path, 1)
+    first = reg.revision()
+    assert reg.revision() == first
+    manual = tmp_path / "builtin" / "skill-0" / "SKILL.md"
+    time.sleep(0.02)
+    manual.write_text(manual.read_text() + "edit\n", encoding="utf-8")
+    assert reg.revision() > first

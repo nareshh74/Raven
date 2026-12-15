@@ -248,6 +248,7 @@ def build_skill_meta(
 
 
 class _ChangeWatch:
+    _RETRY_SECONDS = 60.0
     """Kernel directory-change notification per root (Windows); inert elsewhere.
 
     ``poll`` is a zero-timeout wait per root: no thread, no stat walk, and an
@@ -256,6 +257,7 @@ class _ChangeWatch:
 
     def __init__(self) -> None:
         self._handles: dict[str, int] = {}
+        self._failed: dict[str, float] = {}
         self._guard = threading.RLock()  # poll runs outside _refresh_lock: serialize against arm/close
         self._k32 = None
         if os.name == "nt":
@@ -277,31 +279,53 @@ class _ChangeWatch:
     def active(self) -> bool:
         return self._k32 is not None
 
+    @property
+    def failed(self) -> bool:
+        """True while an existing root could not be registered (polled by stat instead)."""
+        return bool(self._failed)
+
+    def _detach(self) -> dict[str, int]:
+        with self._guard:
+            old, self._handles = self._handles, {}
+        return old
+
+    def _close_handles(self, handles) -> None:
+        for handle in handles.values():
+            if handle:
+                self._k32.FindCloseChangeNotification(handle)
+
     def close(self) -> None:
         if not self.active:
             return
-        with self._guard:
-            for handle in self._handles.values():
-                if handle:
-                    self._k32.FindCloseChangeNotification(handle)
-            self._handles = {}
+        self._close_handles(self._detach())
 
     def arm(self, roots: list[str]) -> None:
         if not self.active:
             return
+        fresh: dict[str, int] = {}
+        failed: dict[str, float] = {}
+        # file name | dir name | size | last write, whole subtree; slow registration stays outside _guard
+        for root in roots:
+            handle = self._k32.FindFirstChangeNotificationW(root, True, 0x1 | 0x2 | 0x8 | 0x10) if os.path.isdir(root) else None
+            ok = handle not in (None, 0, 2**64 - 1, 2**32 - 1)
+            fresh[root] = handle if ok else 0
+            if not ok and os.path.isdir(root):
+                failed[root] = time.monotonic() + self._RETRY_SECONDS  # existing root that refused a watch
         with self._guard:
-            self.close()
-            # file name | dir name | size | last write, whole subtree
-            for root in roots:
-                handle = self._k32.FindFirstChangeNotificationW(root, True, 0x1 | 0x2 | 0x8 | 0x10) if os.path.isdir(root) else None
-                self._handles[root] = handle if handle not in (None, 0, 2**64 - 1, 2**32 - 1) else 0
+            old, self._handles = self._handles, fresh
+            self._failed = failed
+        self._close_handles(old)
 
     def poll(self, roots: list[str]) -> bool:
         with self._guard:
             if set(roots) != set(self._handles):
                 return True
+            now = time.monotonic()
             for root, handle in self._handles.items():
-                if not handle:
+                if root in self._failed:
+                    if now >= self._failed[root]:  # bounded retry, then back off again in arm()
+                        return True
+                elif not handle:
                     if os.path.isdir(root):  # root appeared since arm
                         return True
                 elif self._k32.WaitForSingleObject(handle, 0) in (0, 0xFFFFFFFF):  # signalled, or WAIT_FAILED: rescan + rearm
@@ -412,7 +436,7 @@ class SkillRegistry:
             self._file_stamp(path) != stamp for path, stamp in self._linked_stamps.items()
         ):
             self._disk_dirty = True
-        elif not self._watch.active and any(
+        elif (not self._watch.active or self._watch.failed) and any(
             self._file_stamp(path) != stamp
             for path, stamp in (*self._disk_signature.items(), *self._directory_stamps.items())
         ):
