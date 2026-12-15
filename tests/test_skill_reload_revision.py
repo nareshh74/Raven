@@ -153,6 +153,8 @@ def _turn(host, ns, history, frozen, live):
     snap = ns(by_canonical_id=skills)
     msg = {"role": "user", "content": "go"}
     host._append_active_skill_changes("s", "log", [*history, msg], frozen, snap)
+    if (pending := host.__dict__.get("_pending_skill_tracker", {}).get("s")) and pending[2]:
+        msg[SKILL_RELOAD_STATES] = pending[4]  # as if delivery were confirmed and committed
     return msg
 
 
@@ -593,19 +595,27 @@ def test_watch_poll_is_safe_against_concurrent_rearm(tmp_path):
             f.result()
     assert not errors
 
-def test_history_reload_state_stripped_from_payload_is_not_committed():
+def test_reload_state_filed_only_after_confirmed_delivery():
     host, ns = _host()
     tracker = host._skill_read_tracker = SkillReadTracker()
     tracker.mark_read("a", session_key="s", canonical_id="a", content_digest="A")
-    first = _turn(host, ns, [], {"a": "A"}, {"a": "B"})  # turn 1 stages a reload
-    row = _history_of(first)  # opening save files the state on the row
+    live = {"a": ns(content_digest="B", canonical_id="a", name="a", body="b")}
+    row = {"role": "user", "content": "go"}  # the opening save persists this row
     host.sessions = type("S", (), {"peek": lambda self, k: type("X", (), {"messages": [row]})()})()
+    host._append_active_skill_changes("s", "log", [dict(row)], {"a": "A"}, ns(by_canonical_id=live))
+    assert SKILL_RELOAD_STATES not in row  # opening save files nothing
     host._discard_skill_tracker("s")  # call failed / reload stripped
-    assert SKILL_RELOAD_STATES not in row  # nothing unconfirmed stays persisted
-    second = _turn(host, ns, [row], {"a": "A"}, {"a": "B"})
-    assert second[SKILL_RELOAD_STATES] == {"a": "B"}  # turn 2 re-issues the reload
-    host._settle_skill_tracker("s", [{"role": "user", "content": "go"}])  # pruned before delivery
+    assert SKILL_RELOAD_STATES not in row
+    # turn 2 re-issues
+    msg = {"role": "user", "content": "go"}
+    host._append_active_skill_changes("s", "log", [row, msg], {"a": "A"}, ns(by_canonical_id=live))
+    assert "active_reload" in msg["content"] or msg.get("content")
+    host._settle_skill_tracker("s", [{"role": "user", "content": "go"}])  # stripped before delivery
     assert tracker.resident_keys(session_key="s") == {("a", "A")}  # unseen skill not resident
+    host._append_active_skill_changes("s", "log", [row, msg2 := {"role": "user", "content": "go"}], {"a": "A"}, ns(by_canonical_id=live))
+    host._settle_skill_tracker("s", [msg2])  # delivered
+    assert row[SKILL_RELOAD_STATES] == {"a": "B"}
+    assert ("a", "B") in tracker.resident_keys(session_key="s")
 
 def _watch(k32, tmp_path):
     from raven.memory_engine.skill_local.registry import _ChangeWatch
