@@ -1278,26 +1278,40 @@ async def test_an_autofill_row_is_sent_as_the_preview_the_session_files(workspac
     assert summary in files[0].read_text(encoding="utf-8")
 
 
-def test_closing_save_files_only_the_reload_state_the_last_call_delivered():
+@pytest.mark.asyncio
+@pytest.mark.parametrize("strip_on_second_call", [False, True])
+async def test_real_closing_save_follows_what_the_last_provider_call_delivered(
+    workspace, monkeypatch, strip_on_second_call
+):
+    import re
     from types import SimpleNamespace
 
     from raven.agent.tools.skill_gates import SkillReadTracker
-    from raven.context_engine.runtime_context import SKILL_RELOAD_STATES
 
-    from tests.test_skill_reload_revision import _host
-
-    host, _ns = _host()
-    tracker = host._skill_read_tracker = SkillReadTracker()
+    provider = _ScriptProvider([_tool_step(1), LLMResponse(content="done", finish_reason="stop")])
+    agent = _agent(workspace, provider, compact=False)
+    tracker = agent._skill_read_tracker = SkillReadTracker()
     tracker.mark_read("b", session_key=_KEY, canonical_id="b", content_digest="B1")
-    row = {"role": "user", "content": "go"}
-    host.sessions = SimpleNamespace(peek=lambda key: SimpleNamespace(messages=[row]))
-    snap = SimpleNamespace(by_canonical_id={"b": SimpleNamespace(content_digest="B2", canonical_id="b", name="b", body="x")})
-    msgs = [{"role": "user", "content": "go"}]
-    host._append_active_skill_changes(_KEY, "log", msgs, {"b": "B1"}, snap)
-    host._settle_skill_tracker(_KEY, msgs)  # call 1 delivered B2: filed on the saved row
-    assert row[SKILL_RELOAD_STATES] == {"b": "B2"}
-    later = [{"role": "user", "content": "go"}]  # call 2: strategy stripped it
-    host._restore_skill_tracker(_KEY, later)
-    host._settle_skill_tracker(_KEY, later)
-    assert SKILL_RELOAD_STATES not in row
-    assert ("b", "B2") not in tracker.resident_keys(session_key=_KEY)
+    snap = SimpleNamespace(by_canonical_id={
+        "b": SimpleNamespace(name="b", canonical_id="b", content_digest="B2", body="B2-BODY")})
+    original = agent.strategies.before_llm_call
+    calls = [0]
+
+    async def hook(messages, tools, model):
+        messages, tools, model = await original(messages, tools, model)
+        calls[0] += 1
+        if calls[0] == 1:
+            agent._append_active_skill_changes(_KEY, "log", messages, {"b": "B1"}, snap)
+        elif strip_on_second_call:
+            for m in messages:
+                if m.get("role") == "user" and isinstance(m.get("content"), str):
+                    m["content"] = re.sub(r"<raven-skill-context.*?</raven-skill-context>", "", m["content"], flags=re.S)
+        return messages, tools, model
+
+    monkeypatch.setattr(agent.strategies, "before_llm_call", hook)
+    await agent._process_message(_turn("next"))
+    assert any("B2-BODY" in t for t in _texts(provider.main_calls[0]))
+    assert (("b", "B2") in tracker.resident_keys(session_key=_KEY)) is not strip_on_second_call
+    rows = [m for m in _reloaded(agent) if m.get("role") == "user"]
+    if strip_on_second_call:  # the last call never delivered it: nothing of it may be filed
+        assert not any("B2-BODY" in str(m) or "_skill_reload_states" in m for m in rows)

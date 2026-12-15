@@ -1420,3 +1420,21 @@ def test_surviving_current_update_is_not_duplicated_onto_a_later_user_row():
     joined = "".join(m["content"] for m in copied if isinstance(m["content"], str))
     assert joined.count("b=B2") == 1 and joined.count("a=A2") == 1
     assert "b=B2" in copied[0]["content"] and "b=B2" not in later["content"]
+
+
+def test_mid_turn_recreated_revoked_skill_is_not_re_revoked():
+    host, ns = _host()
+    tracker = host._skill_read_tracker = SkillReadTracker()
+    tracker.mark_read("r", session_key="s", canonical_id="r", content_digest="R1")
+    first = _turn(host, ns, [], {"r": "R1"}, {})
+    host._settle_skill_tracker("s", [first])
+    _turn(host, ns, [_history_of(first)], {"r": "R1"}, {})
+    one = [{"role": "user", "content": "go"}]
+    host._restore_skill_tracker("s", one)
+    host._settle_skill_tracker("s", one)
+    assert not tracker.has_read("r", session_key="s")
+    tracker.mark_read("r", session_key="s", canonical_id="r", content_digest="R2")  # recreated, read mid-turn
+    two = [{"role": "user", "content": "go"}]
+    host._restore_skill_tracker("s", two)
+    host._settle_skill_tracker("s", two)
+    assert ("r", "R2") in tracker.resident_keys(session_key="s")
