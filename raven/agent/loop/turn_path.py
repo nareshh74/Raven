@@ -435,6 +435,9 @@ def _digest_form(value: Any) -> Any:
     return value
 
 
+_RELOAD_BLOCK = __import__("re").compile(r'<raven-skill-context\s+source="active_reload".*?</raven-skill-context>', __import__("re").DOTALL)
+
+
 def _row_digest(entry: dict[str, Any]) -> str:
     """The display and replay forms a row was filed with.
 
@@ -445,8 +448,11 @@ def _row_digest(entry: dict[str, Any]) -> str:
     """
     from raven.context_engine.runtime_context import WIRE_AFTER_FIELD, WIRE_CONTENT_FIELD
 
+    from raven.context_engine.runtime_context import SKILL_CONTEXT_FIELD, SKILL_RELOAD_STATES
+
     return _content_digest(
-        _digest_form([entry.get("content"), entry.get(WIRE_CONTENT_FIELD), entry.get(WIRE_AFTER_FIELD)])
+        _digest_form([entry.get("content"), entry.get(WIRE_CONTENT_FIELD), entry.get(WIRE_AFTER_FIELD),
+                      entry.get(SKILL_CONTEXT_FIELD), entry.get(SKILL_RELOAD_STATES)])
     )
 
 
@@ -5814,17 +5820,18 @@ class TurnPathMixin:
                     surviving_skill_blocks(content, skill_context_block)
                     if isinstance(skill_context_block, str) and skill_context_block else ""
                 )
+                confirmed = self.__dict__.get("_confirmed_reload", {}).get(session.key) == reload_states
+                if reload_states and not confirmed and kept:
+                    # staged, not yet delivered: neither the reload body nor its state is filed (opening save)
+                    kept = _RELOAD_BLOCK.sub("", kept).strip()
                 if kept:
                     if not carries_skill_blocks(replayed_form, kept):
                         entry[SKILL_CONTEXT_FIELD] = kept
-                    confirmed = self.__dict__.get("_confirmed_reload", {}).get(session.key) == reload_states
                     if reload_states and confirmed and 'source="active_reload"' in kept:
                         entry[SKILL_RELOAD_STATES] = reload_states
-                    elif reload_states and not confirmed:
-                        pass  # staged, not yet delivered: the opening save files no state
-                    elif reload_states:
+                    elif reload_states and confirmed:
                         self._discard_skill_tracker(session.key)
-                elif reload_states:
+                elif reload_states and confirmed:
                     self._discard_skill_tracker(session.key)
             if stored is not None:
                 self._refile_stored_row(session, row_id, entry, stored)

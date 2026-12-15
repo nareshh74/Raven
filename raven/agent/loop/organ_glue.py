@@ -452,11 +452,12 @@ class OrganGlueMixin:
             )
             self._append_to_user_message_tail(messages, reload_block)
             messages[-1][SKILL_RELOAD_STATES] = current  # _save_turn files it only once confirmed (_commit_skill_tracker)
+        hist = {k: v for k, v in visible.items() if k in active_full_ids and v != active_full_ids[k] and k not in current}
         if reload_block or (getattr(self, "_skill_read_tracker", None) is not None and (absent or present)):
             # Staged, not applied: reload state reaches history only at commit (confirmed delivery), so the
             # opening save never files state for a block the model may not see.
             self.__dict__.setdefault("_pending_skill_tracker", {})[session_key] = (
-                absent, present, reload_block, any(visible[k] != v for k, v in active_full_ids.items()), current)
+                absent, present, reload_block, any(visible[k] != v for k, v in active_full_ids.items()), current, hist)
 
     def _discard_skill_tracker(self, session_key: str) -> None:
         self.__dict__.get("_pending_skill_tracker", {}).pop(session_key, None)
@@ -468,13 +469,20 @@ class OrganGlueMixin:
         if pending is None:
             return
         if pending[3] and not pending[2]:
-            # history-sourced reload state suppressed a new reload: it only counts if that row's block reached the model
-            if not any(
-                'source="active_reload"' in (m.get("content") if isinstance(m.get("content"), str) else str(m.get("content")))
-                for m in messages if m.get("role") == "user"
-            ):
+            # History-sourced state suppressed a reload: each skill counts only if a complete reload block
+            # naming exactly that digest reached the model (another skill's block must not vouch for it).
+            blocks = [
+                t for m in messages if m.get("role") == "user"
+                for t in [m.get("content") if isinstance(m.get("content"), str) else str(m.get("content"))]
+                if 'source="active_reload"' in t and "</raven-skill-context>" in t
+            ]
+            unseen = {k for k, v in pending[5].items() if not any(f"{k}={v}" in t for t in blocks)}
+            if unseen and len(unseen) == len(pending[5]):
                 self._discard_skill_tracker(session_key)
                 return
+            if unseen:
+                pending = (pending[0], [s for s in pending[1] if s.canonical_id not in unseen], *pending[2:])
+                self.__dict__["_pending_skill_tracker"][session_key] = pending
         if pending[2]:
             last = next((m for m in reversed(messages) if m.get("role") == "user"), None)
             content = last.get("content") if last else None

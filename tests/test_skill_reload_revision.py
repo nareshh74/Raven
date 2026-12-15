@@ -720,3 +720,126 @@ def test_failed_registration_still_sees_edits_via_stat(tmp_path, monkeypatch):
     time.sleep(0.02)
     manual.write_text(manual.read_text() + "edit\n", encoding="utf-8")
     assert reg.revision() > first
+
+
+def test_history_validation_is_per_skill():
+    host, ns = _host()
+    tracker = host._skill_read_tracker = SkillReadTracker()
+    for k in "xy":
+        tracker.mark_read(k, session_key="s", canonical_id=k, content_digest="A")
+    live = {k: ns(content_digest=v, canonical_id=k, name=k, body="b") for k, v in {"x": "B", "y": "C"}.items()}
+    rows = [{"role": "user", "content": "1", SKILL_RELOAD_STATES: {"x": "B"}},
+            {"role": "user", "content": "2", SKILL_RELOAD_STATES: {"y": "C"}}]
+    kept = {"role": "user", "content": '<raven-skill-context source="active_reload" states="x=B">\nx\n</raven-skill-context>'}
+    msg = {"role": "user", "content": "go"}
+    host._append_active_skill_changes("s", "log", [*rows, msg], {"x": "A", "y": "A"}, ns(by_canonical_id=live))
+    host._settle_skill_tracker("s", [kept, msg])  # y's row was pruned by a strategy
+    assert ("x", "B") in tracker.resident_keys(session_key="s")
+    assert ("y", "C") not in tracker.resident_keys(session_key="s")
+
+
+def test_confirmed_reload_reaches_disk_and_failed_body_is_not_replayed(tmp_path):
+    from datetime import datetime
+    from types import SimpleNamespace as ns
+
+    from raven.agent.loop.turn_path import TurnPathMixin
+    from raven.context_engine.runtime_context import SKILL_CONTEXT_FIELD
+    from raven.session.manager import SessionManager
+
+    host, _ = _host()
+    host._skill_read_tracker = SkillReadTracker()
+    host._skill_read_tracker.mark_read("a", session_key="s", canonical_id="a", content_digest="A")
+    live = {"a": ns(content_digest="B", canonical_id="a", name="a", body="b")}
+    saver = ns(_now_fn=datetime.now, _discard_skill_tracker=host._discard_skill_tracker)
+    saver.__dict__.update(host.__dict__)
+    saver._refile_stored_row = lambda *a: TurnPathMixin._refile_stored_row(saver, *a)
+    mgr = SessionManager(tmp_path)
+    session = mgr.get_or_create("s")
+    msg = {"role": "user", "content": "go"}
+    host._append_active_skill_changes("s", "log", [msg], {"a": "A"}, ns(by_canonical_id=live))
+    TurnPathMixin._save_turn(saver, session, [msg], 0)  # opening save
+    mgr.save(session)
+    row = session.messages[-1]
+    assert SKILL_RELOAD_STATES not in row and "active_reload" not in str(row.get(SKILL_CONTEXT_FIELD, ""))
+    # (3) failed delivery: turn 2 does not see a replayed reload body and re-issues
+    host._discard_skill_tracker("s")
+    again = {"role": "user", "content": "go2"}
+    host._append_active_skill_changes("s", "log", [*session.messages, again], {"a": "A"}, ns(by_canonical_id=live))
+    assert "active_reload" in again["content"] or "active_reload" in str(again.get("_skill_context"))
+    # (2) delivered: closing save rewrites the unchanged-content row with state + block
+    host._settle_skill_tracker("s", [again if "active_reload" in again["content"] else {**again, "content": again["content"] + again["_skill_context"]}])
+    saver.__dict__.update(host.__dict__)
+    TurnPathMixin._save_turn(saver, session, [msg], 0)
+    mgr.save(session)
+    fresh = SessionManager(tmp_path).get_or_create("s")
+    assert fresh.messages[0][SKILL_RELOAD_STATES] == {"a": "B"}
+
+
+def test_duplicate_roots_register_one_handle_and_close_all(tmp_path):
+    opened, closed = [], []
+
+    class K:
+        def FindFirstChangeNotificationW(self, root, *a):
+            opened.append(root)
+            return 100 + len(opened)
+
+        def FindCloseChangeNotification(self, h):
+            closed.append(h)
+
+        def WaitForSingleObject(self, h, t):
+            return 0x102
+
+    w = _watch(K(), tmp_path)
+    roots = [str(tmp_path), str(tmp_path) + os.sep, str(tmp_path)]
+    w.arm(roots)
+    w.arm(roots)
+    w.close()
+    assert len(opened) == 2 and sorted(closed) == [101, 102]
+
+
+def test_replaced_root_and_missed_notification_are_detected(tmp_path):
+    import shutil
+
+    class K:
+        def FindFirstChangeNotificationW(self, *a):
+            return 7
+
+        def FindCloseChangeNotification(self, h):
+            pass
+
+        def WaitForSingleObject(self, h, t):
+            return 0x102  # never signalled
+
+    root = tmp_path / "r"
+    root.mkdir()
+    w = _watch(K(), tmp_path)
+    now = [0.0]
+    w._clock = lambda: now[0]
+    w._reconcile_at = w._clock() + w._RECONCILE_SECONDS
+    w.arm([str(root)])
+    assert w.poll([str(root)]) is False
+    assert w.reconcile_due() is False
+    now[0] += w._RECONCILE_SECONDS + 1  # (b) periodic reconcile fires once per interval
+    assert w.reconcile_due() is True and w.reconcile_due() is False
+    ident = w._ids[w._norm(str(root))]
+    shutil.rmtree(root)
+    root.mkdir()
+    if w._identity(str(root)) != ident:  # (a) replaced at the same path
+        assert w.poll([str(root)]) is True
+
+
+def test_transient_read_failure_is_retried_without_stamp_change(tmp_path, monkeypatch):
+    from raven.memory_engine.skill_local import registry as R
+
+    reg = _registry(tmp_path, 1)
+    real = R.build_skill_meta
+    calls = []
+
+    def flaky(*a, **k):
+        calls.append(1)
+        return None if len(calls) == 1 else real(*a, **k)
+
+    monkeypatch.setattr(R, "build_skill_meta", flaky)
+    assert reg.list_all() == []
+    reg.revision()
+    assert len(reg.list_all()) == 1

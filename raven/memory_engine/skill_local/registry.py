@@ -249,6 +249,7 @@ def build_skill_meta(
 
 class _ChangeWatch:
     _RETRY_SECONDS = 60.0
+    _RECONCILE_SECONDS = 30.0  # notifications can be missed (remote shares): stat-check this often
     """Kernel directory-change notification per root (Windows); inert elsewhere.
 
     ``poll`` is a zero-timeout wait per root: no thread, no stat walk, and an
@@ -258,6 +259,9 @@ class _ChangeWatch:
     def __init__(self) -> None:
         self._handles: dict[str, int] = {}
         self._failed: dict[str, float] = {}
+        self._ids: dict[str, tuple[int, int] | None] = {}
+        self._clock = time.monotonic
+        self._reconcile_at = self._clock() + self._RECONCILE_SECONDS
         self._guard = threading.RLock()  # poll runs outside _refresh_lock: serialize against arm/close
         self._k32 = None
         if os.name == "nt":
@@ -284,6 +288,26 @@ class _ChangeWatch:
         """True while an existing root could not be registered (polled by stat instead)."""
         return bool(self._failed)
 
+    @staticmethod
+    def _norm(root: str) -> str:
+        return os.path.normcase(os.path.normpath(root))
+
+    @staticmethod
+    def _identity(root: str) -> tuple[int, int] | None:
+        try:
+            st = os.stat(root)
+        except OSError:
+            return None
+        return st.st_dev, st.st_ino
+
+    def reconcile_due(self) -> bool:
+        """True once per interval: the caller stat-compares roots in case a notification was missed."""
+        now = self._clock()
+        if now < self._reconcile_at:
+            return False
+        self._reconcile_at = now + self._RECONCILE_SECONDS
+        return True
+
     def _detach(self) -> dict[str, int]:
         with self._guard:
             old, self._handles = self._handles, {}
@@ -304,8 +328,11 @@ class _ChangeWatch:
             return
         fresh: dict[str, int] = {}
         failed: dict[str, float] = {}
+        ids: dict[str, tuple[int, int] | None] = {}
+        roots = list(dict.fromkeys(self._norm(r) for r in roots))  # one handle per root: none overwritten unclosed
         # file name | dir name | size | last write, whole subtree; slow registration stays outside _guard
         for root in roots:
+            ids[root] = self._identity(root)  # before registering: a swap in between shows on the next poll
             handle = self._k32.FindFirstChangeNotificationW(root, True, 0x1 | 0x2 | 0x8 | 0x10) if os.path.isdir(root) else None
             ok = handle not in (None, 0, 2**64 - 1, 2**32 - 1)
             fresh[root] = handle if ok else 0
@@ -314,11 +341,12 @@ class _ChangeWatch:
         with self._guard:
             old, self._handles = self._handles, fresh
             self._failed = failed
+            self._ids = ids
         self._close_handles(old)
 
     def poll(self, roots: list[str]) -> bool:
         with self._guard:
-            if set(roots) != set(self._handles):
+            if {self._norm(r) for r in roots} != set(self._handles):
                 return True
             now = time.monotonic()
             for root, handle in self._handles.items():
@@ -328,6 +356,8 @@ class _ChangeWatch:
                 elif not handle:
                     if os.path.isdir(root):  # root appeared since arm
                         return True
+                elif self._identity(root) != self._ids.get(root):  # replaced at the same path: handle watches the old dir
+                    return True
                 elif self._k32.WaitForSingleObject(handle, 0) in (0, 0xFFFFFFFF):  # signalled, or WAIT_FAILED: rescan + rearm
                     return True
             return False
@@ -339,6 +369,7 @@ class SkillRegistry:
     Two-layer discovery: ``workspace/skills/`` takes precedence over the
     packaged ``builtin`` directory when names collide.
     """
+    _READ_RETRIES = 3
 
     def __init__(
         self,
@@ -384,6 +415,7 @@ class SkillRegistry:
         # Held (never with ``_lock``) while a rebuild does disk I/O, so readers
         # of the published snapshot never wait on the disk.
         self._refresh_lock = threading.Lock()
+        self._unread: dict[str, int] = {}  # path -> failed reads; retried while < _READ_RETRIES
         # Immutable (metas, by_full_key, by_name) triple, swapped atomically.
         self._snapshot: tuple[list[SkillMeta], dict, dict] | None = None
         self._disk_signature: dict[str, tuple[int, ...] | None] | None = None
@@ -431,12 +463,15 @@ class SkillRegistry:
     def _poll_dirty(self) -> bool:
         if self._disk_dirty or self._disk_signature is None:
             return True
+        if any(n < self._READ_RETRIES for n in self._unread.values()):
+            self._disk_dirty = True  # a read failed on an unchanged stamp: rescan so it is retried
+            return True
         roots = [str(root) for root, _, _ in self._layers()]
         if (self._watch.active and self._watch.poll(roots)) or any(
             self._file_stamp(path) != stamp for path, stamp in self._linked_stamps.items()
         ):
             self._disk_dirty = True
-        elif (not self._watch.active or self._watch.failed) and any(
+        elif (not self._watch.active or self._watch.failed or self._watch.reconcile_due()) and any(
             self._file_stamp(path) != stamp
             for path, stamp in (*self._disk_signature.items(), *self._directory_stamps.items())
         ):
@@ -484,7 +519,8 @@ class SkillRegistry:
                         log.warning("Skill revision scan hit the entry cap; keeping the previous revision")
                     self._disk_dirty = True
                     return self._disk_revision
-                if signature != self._disk_signature:
+                retry = any(n < self._READ_RETRIES for n in self._unread.values())
+                if signature != self._disk_signature or retry:
                     self._snapshot = None
                     self._disk_metas = {
                         key: cached for key, cached in self._disk_metas.items()
@@ -903,6 +939,7 @@ class SkillRegistry:
         path = str(skill_dir / "SKILL.md")
         stamp = self._file_stamp(path)
         if stamp is None:
+            self._unread.pop(path, None)
             return None
         key = (path, source, always_enabled)
         with self._lock:
@@ -912,8 +949,14 @@ class SkillRegistry:
             return cached[1]
         meta = build_skill_meta(skill_dir, source, always_enabled=always_enabled)
         with self._lock:
-            if self._disk_revision == generation:
-                self._disk_metas[key] = (stamp, meta)
+            if meta is None:
+                # Possibly a transient read failure (sharing lock): never cache it against the stamp, and
+                # let a bounded number of rescans retry without the file changing.
+                self._unread[path] = self._unread.get(path, 0) + 1
+            else:
+                self._unread.pop(path, None)
+                if self._disk_revision == generation:
+                    self._disk_metas[key] = (stamp, meta)
         return meta
 
 
