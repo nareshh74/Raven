@@ -479,6 +479,9 @@ class OrganGlueMixin:
             self._append_to_user_message_tail(messages, reload_block)
             messages[-1][SKILL_RELOAD_STATES] = current  # _save_turn files it only once confirmed (_commit_skill_tracker)
         hist = {skill_id: block for skill_id, block in history_blocks.items() if skill_id not in current}
+        # Outlives settlement: every provider call of the turn must re-check pruned history (tool loops).
+        self.__dict__.setdefault("_skill_restore", {})[session_key] = (present, {
+            k: b for k, b in {**hist, **{k: reload_block for k in current}}.items() if k not in current}, visible)
         required = {**hist, **{skill_id: reload_block for skill_id in current}}
         if reload_block or (getattr(self, "_skill_read_tracker", None) is not None and (absent or present)):
             # Staged, not applied: reload state reaches history only at commit (confirmed delivery), so the
@@ -489,32 +492,32 @@ class OrganGlueMixin:
 
     def _discard_skill_tracker(self, session_key: str) -> None:
         self.__dict__.get("_pending_skill_tracker", {}).pop(session_key, None)
+        self.__dict__.get("_skill_restore", {}).pop(session_key, None)
         self.__dict__.get("_confirmed_reload", {}).pop(session_key, None)
 
     def _restore_skill_tracker(self, session_key: str, messages: list[dict[str, Any]]) -> None:
         """Reattach pruned historical changes after hooks, before the provider call."""
-        pending = self.__dict__.get("_pending_skill_tracker", {}).get(session_key)
-        if pending is None:
+        keep = self.__dict__.get("_skill_restore", {}).get(session_key)
+        if keep is None:
             return
+        pending = self.__dict__.get("_pending_skill_tracker", {}).get(session_key)
+        present_list, hist, visible = keep
         texts = [t for m in messages if m.get("role") == "user" for t in _message_texts(m)]
-        missing = {
-            k: block for k, block in pending[5].items()
-            if k not in pending[4] and not any(block in t for t in texts)
-        }
+        missing = {k: block for k, block in hist.items() if not any(block in t for t in texts)}
         if not missing:
             return
         last = next((i for i in range(len(messages) - 1, -1, -1) if messages[i].get("role") == "user"), None)
         if last is None:
             return
-        present = {skill.canonical_id: skill for skill in pending[1]}
+        present = {skill.canonical_id: skill for skill in present_list}
         restored = {
             skill_id: self._render_active_skill_changes(
-                [present[skill_id]] if skill_id in present else [], {skill_id: pending[6][skill_id]}
+                [present[skill_id]] if skill_id in present else [], {skill_id: visible[skill_id]}
             )
             for skill_id in missing
         }
         blocks = list(restored.values())
-        if pending[2] and any(pending[2] in text for text in texts):
+        if pending and pending[2] and any(pending[2] in text for text in texts):
             blocks.append(pending[2])
         block = "\n\n".join(blocks)
         self._append_to_user_message_tail(messages[:last + 1], block)
@@ -522,10 +525,13 @@ class OrganGlueMixin:
             return
         from raven.context_engine.runtime_context import SKILL_RELOAD_STATES
 
-        states = {**pending[4], **{k: pending[6][k] for k in missing}}
+        states = {**(pending[4] if pending else messages[last].get(SKILL_RELOAD_STATES) or {}),
+                  **{k: visible[k] for k in missing}}
         messages[last][SKILL_RELOAD_STATES] = states
-        self.__dict__["_pending_skill_tracker"][session_key] = (
-            pending[0], pending[1], block, pending[3], states, {**pending[5], **restored}, *pending[6:])
+        self.__dict__["_skill_restore"][session_key] = (present_list, {**hist, **restored}, visible)
+        if pending:
+            self.__dict__["_pending_skill_tracker"][session_key] = (
+                pending[0], pending[1], block, pending[3], states, {**pending[5], **restored}, *pending[6:])
 
     def _settle_skill_tracker(self, session_key: str, messages: list[dict[str, Any]]) -> None:
         """Commit each staged skill only if its exact required block reached the model."""

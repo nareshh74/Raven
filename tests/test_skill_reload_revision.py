@@ -1293,3 +1293,22 @@ def test_concurrent_revision_and_rebuild_with_unread_entries(tmp_path):
         for f in [pool.submit(churn), pool.submit(reader), pool.submit(reader)]:
             f.result()
     assert not errors
+
+
+@pytest.mark.parametrize("revoked", [False, True])
+def test_history_restoration_survives_successive_provider_calls(revoked):
+    host, ns = _host()
+    tracker = host._skill_read_tracker = SkillReadTracker()
+    tracker.mark_read("id", session_key="s", canonical_id="id", content_digest="A1")
+    live = {} if revoked else {"id": "A2"}
+    first = _turn(host, ns, [], {"id": "A1"}, live)
+    host._settle_skill_tracker("s", [first])
+    _turn(host, ns, [_history_of(first)], {"id": "A1"}, live)
+    for call in range(2):
+        copied = [{"role": "user", "content": "go"}]  # strategy copies and filters history
+        host._restore_skill_tracker("s", copied)
+        assert copied[-1]["content"].count('states="id=') == 1, call
+        host._restore_skill_tracker("s", copied)  # unfiltered second pass: no duplicate
+        assert copied[-1]["content"].count('states="id=') == 1
+        host._settle_skill_tracker("s", copied)
+        assert (("id", "A2") in tracker.resident_keys(session_key="s")) == (not revoked)
