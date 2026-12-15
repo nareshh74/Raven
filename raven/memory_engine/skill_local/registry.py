@@ -361,6 +361,7 @@ class SkillRegistry:
         self._disk_signature: dict[str, tuple[int, ...] | None] | None = None
         self._directory_stamps: dict[str, tuple[int, ...] | None] = {}
         self._linked_stamps: dict[str, tuple[int, ...] | None] = {}
+        self._full_generation = 0
         self._disk_metas: dict[tuple[str, str, bool], tuple[tuple[int, ...], SkillMeta | None]] = {}
         self._disk_revision = 0
         self._disk_dirty = True
@@ -474,6 +475,7 @@ class SkillRegistry:
             self._dirty_sources.clear()
             self._disk_metas.clear()
             self._disk_revision += 1
+            self._full_generation += 1
 
     def invalidate_source(self, source: str) -> None:
         """Mark a single source dirty; next ``list_all`` rebuilds only
@@ -588,6 +590,7 @@ class SkillRegistry:
             return self._build_snapshot(snap, dirty)
 
     def _build_snapshot(self, snap, dirty_sources: dict[str, int]):
+        full_generation = self._full_generation
         _metas_cache = snap[0] if snap is not None else None
         _dirty_sources = dirty_sources
         # Carry over still-valid cached entries (i.e. sources NOT in
@@ -675,6 +678,8 @@ class SkillRegistry:
 
         published = (metas, full_key, by_name)
         with self._lock:
+            if self._full_generation != full_generation:
+                return published  # invalidate_cache() raced this rebuild: don't publish stale metas
             self._snapshot = published
             for source, generation in dirty_sources.items():
                 if self._dirty_sources.get(source) == generation:
@@ -752,6 +757,8 @@ class SkillRegistry:
     # Internal helpers
     # ------------------------------------------------------------------
 
+    _MAX_SCAN_ENTRIES = 50_000
+
     @staticmethod
     def _iter_skill_dirs(
         root: Path,
@@ -767,6 +774,8 @@ class SkillRegistry:
         """
         ignored = {".git", "node_modules", "__pycache__", ".venv", "target", "workspaces"}
         root_linked = linked_stamps is not None and (root.is_symlink() or root.is_junction())
+        max_entries = SkillRegistry._MAX_SCAN_ENTRIES
+        scanned = 0
         level = [(str(root), "", root_linked)]
         for depth in range(max_depth + 1):
             nxt = []
@@ -776,6 +785,11 @@ class SkillRegistry:
                     linked_stamps[directory] = SkillRegistry._file_stamp(directory)
                     linked_stamps[manual] = SkillRegistry._file_stamp(manual)
                 if depth and os.path.isfile(manual):
+                    if linked_stamps is not None and os.path.islink(manual):
+                        # os.stat follows the link, so this stamps the target file
+                        linked_stamps[manual] = SkillRegistry._file_stamp(manual)
+                        real = os.path.realpath(manual)
+                        linked_stamps[real] = SkillRegistry._file_stamp(real)
                     yield Path(directory), (default_source if depth == 1 else top)
                     continue
                 if directory_stamps is not None:
@@ -786,7 +800,12 @@ class SkillRegistry:
                 try:
                     with os.scandir(directory) as it:
                         for entry in it:
-                            if os.path.normcase(entry.name) in ignored:
+                            scanned += 1
+                            if scanned > max_entries:  # shortcut: hard cap on adversarial trees, raise if a real catalog hits it
+                                return
+                            if os.path.normcase(entry.name) in ignored and not os.path.isfile(
+                                os.path.join(entry.path, "SKILL.md")
+                            ):
                                 continue
                             try:
                                 if entry.is_dir(follow_symlinks=True):

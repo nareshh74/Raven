@@ -181,7 +181,7 @@ def test_startup_tracker_recovers_after_unpersisted_revocation():
 
     revoked = _turn(host, ns, [], startup, {})
     session = Session(key="s")
-    TurnPathMixin._save_turn(ns(_now_fn=datetime.now), session, [revoked], 0)
+    TurnPathMixin._save_turn(ns(_now_fn=datetime.now, _commit_skill_tracker=host._commit_skill_tracker), session, [revoked], 0)
     history = HistoryTrimmer.history_from_ids(session.messages, [0])
     replay = _turn(host, ns, history, startup, {})
     assert SKILL_RELOAD_STATES not in replay
@@ -239,3 +239,70 @@ def test_router_cache_key_includes_blocklist():
     assert "blocked" in src.split("revision = ")[1].split("\n")[0]
     src2 = inspect.getsource(OrganGlueMixin._v2_catalog_snapshot)
     assert "blocked" in src2.split("revision = ")[1].split("\n")[0] or "blocklist" in src2
+
+
+def test_unpersisted_reload_keeps_a_read_and_b_unread_until_commit():
+    host, ns = _host()
+    tracker = host._skill_read_tracker = SkillReadTracker()
+    tracker.mark_read("a", session_key="s", canonical_id="a", content_digest="A")
+    _turn(host, ns, [], {"a": "A"}, {"a": "A", "b": "B"} | {"a": "A2"})  # A changed, turn never persisted
+    assert ("a", "A") in tracker.resident_keys(session_key="s")
+    assert ("a", "A2") not in tracker.resident_keys(session_key="s")
+    host._commit_skill_tracker("s")
+    assert ("a", "A2") in tracker.resident_keys(session_key="s")
+
+
+def test_unpersisted_revocation_keeps_startup_skill_and_commit_revokes():
+    host, ns = _host()
+    tracker = host._skill_read_tracker = SkillReadTracker()
+    tracker.mark_read("a", session_key="s", canonical_id="a", content_digest="A")
+    _turn(host, ns, [], {"a": "A"}, {})
+    assert tracker.has_read("a", session_key="s")
+    host._commit_skill_tracker("s")
+    assert not tracker.has_read("a", session_key="s")
+
+
+def test_target_named_skill_dir_is_kept_and_noise_tree_is_bounded(tmp_path, monkeypatch):
+    builtin = tmp_path / "builtin"
+    _mk(builtin, "target")  # skill dir named like an ignored build folder
+    _mk(builtin, "other")
+    found = {d.name for d, _ in SkillRegistry._iter_skill_dirs(builtin)}
+    assert found == {"target", "other"}
+    monkeypatch.setattr(SkillRegistry, "_MAX_SCAN_ENTRIES", 50)
+    noise = tmp_path / "noise"
+    for i in range(200):
+        (noise / f"d{i}").mkdir(parents=True)
+    assert list(SkillRegistry._iter_skill_dirs(noise)) == []  # terminates at the cap
+
+
+def test_symlinked_skill_md_target_edit_invalidates_revision(tmp_path):
+    import pytest
+
+    real = tmp_path / "real.md"
+    real.write_text("---\nname: ln\ndescription: d\n---\nx\n", encoding="utf-8")
+    builtin = tmp_path / "builtin"
+    (builtin / "ln").mkdir(parents=True)
+    try:
+        os.symlink(real, builtin / "ln" / "SKILL.md")
+    except OSError:
+        pytest.skip("symlinks unavailable")
+    reg = SkillRegistry(tmp_path / "ws", builtin_skills_dir=builtin)
+    first = reg.revision()
+    time.sleep(0.02)
+    real.write_text(real.read_text() + "edited more\n", encoding="utf-8")
+    assert reg.revision() > first
+
+
+def test_rebuild_racing_invalidate_cache_is_not_published(tmp_path):
+    reg = _registry(tmp_path, 2)
+    reg.invalidate_source("builtin")
+    gen = reg._full_generation
+    real_build = reg._build_meta
+
+    def racing(*a, **k):
+        reg.invalidate_cache()  # lands mid-rebuild
+        return real_build(*a, **k)
+
+    reg._build_meta = racing
+    reg._build_snapshot(None, dict(reg._dirty_sources))
+    assert reg._full_generation > gen and reg._snapshot is None

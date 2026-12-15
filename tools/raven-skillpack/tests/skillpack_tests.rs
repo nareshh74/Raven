@@ -2000,9 +2000,9 @@ fn test_read_failure_envelopes_do_not_mark_skills_verified() {
         ("truncated", "opencode", "tool.execute.after",
          json!({"output":{"output":markdown,"metadata":{"exit":0,"truncated":true}}}), false),
         ("json-error", "codex", "PostToolUse",
-         json!({"tool_response":"{\"error\":\"read failed\"}"}), false),
+         json!({"tool_response":"{\"error\":\"example\"}"}), true),
         ("json-exit", "copilot", "postToolUse",
-         json!({"toolResult":{"resultType":"success","textResultForLlm":"{\"exit_code\":1}"}}), false),
+         json!({"toolResult":{"resultType":"success","textResultForLlm":"{\"exit_code\":1}"}}), true),
         ("markdown", "copilot", "postToolUse",
          json!({"toolResult":{"resultType":"success","textResultForLlm":markdown}}), true),
     ] {

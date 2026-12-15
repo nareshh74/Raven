@@ -450,15 +450,24 @@ class OrganGlueMixin:
                 f"{notice}\n{block}\n</raven-skill-context>",
             )
             messages[-1][SKILL_RELOAD_STATES] = current
+        if getattr(self, "_skill_read_tracker", None) is not None and (absent or present):
+            # Staged, not applied: a turn that never persists must not revoke or mark skills.
+            self.__dict__.setdefault("_pending_skill_tracker", {})[session_key] = (absent, present)
+
+    def _commit_skill_tracker(self, session_key: str) -> None:
+        """Apply tracker changes staged by ``_append_active_skill_changes`` once the turn row is persisted."""
+        pending = self.__dict__.get("_pending_skill_tracker", {}).pop(session_key, None)
         tracker = getattr(self, "_skill_read_tracker", None)
-        if tracker is not None:
-            if absent:
-                tracker.revoke(absent, session_key=session_key)
-            resident = tracker.resident_keys(session_key=session_key)
-            for skill in present:
-                if (skill.canonical_id, skill.content_digest) not in resident:
-                    tracker.mark_read(skill.name, session_key=session_key, canonical_id=skill.canonical_id,
-                                      content_digest=skill.content_digest)
+        if pending is None or tracker is None:
+            return
+        absent, present = pending
+        if absent:
+            tracker.revoke(absent, session_key=session_key)
+        resident = tracker.resident_keys(session_key=session_key)
+        for skill in present:
+            if (skill.canonical_id, skill.content_digest) not in resident:
+                tracker.mark_read(skill.name, session_key=session_key, canonical_id=skill.canonical_id,
+                                  content_digest=skill.content_digest)
 
     @staticmethod
     def _append_to_user_message_tail(messages: list[dict[str, Any]], block: str) -> None:

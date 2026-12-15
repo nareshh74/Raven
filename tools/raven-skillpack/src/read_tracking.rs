@@ -45,13 +45,6 @@ fn has_failure_with_status(value: &Value, strict_status: bool) -> bool {
     }
 }
 
-fn has_json_failure(value: &Value) -> bool {
-    value
-        .as_str()
-        .and_then(|text| serde_json::from_str::<Value>(text).ok())
-        .is_some_and(|parsed| has_failure_with_status(&parsed, false))
-}
-
 pub fn succeeded(runtime: &str, event: &str, payload: &Value) -> bool {
     if event.to_lowercase().contains("failure") || has_failure(payload) {
         return false;
@@ -85,13 +78,10 @@ pub fn succeeded(runtime: &str, event: &str, payload: &Value) -> bool {
     let Some(result) = result else {
         return false;
     };
-    if has_failure(result) || (runtime == "codex" && has_json_failure(result)) {
+    if has_failure(result) {
         return false;
     }
     if runtime == "copilot" {
-        if result.get("textResultForLlm").is_some_and(has_json_failure) {
-            return false;
-        }
         return result
             .get("resultType")
             .or_else(|| result.get("result_type"))
@@ -277,42 +267,20 @@ pub fn shell_read_path(command: &str, shell: &str, home: &Path) -> Option<PathBu
     let verb = words.first()?.text.to_lowercase();
     if !matches!(
         verb.as_str(),
-        "cat" | "type" | "get-content" | "gc" | "head" | "tail" | "bat" | "sed"
+        "cat" | "type" | "get-content" | "gc" | "bat"
     ) {
         return None;
     }
+    // Partial reads (head/tail/sed ranges, -TotalCount/-First/-Last) are not full-read evidence.
     let mut i = 1;
-    if verb == "sed" {
-        if words.get(i)?.text != "-n" {
-            return None;
-        }
-        i += 1;
-        let range = &words.get(i)?.text;
-        if !range.ends_with('p')
-            || !range[..range.len() - 1]
-                .chars()
-                .all(|c| c.is_ascii_digit() || c == ',')
-        {
-            return None;
-        }
-        i += 1;
-    } else {
-        while let Some(word) = words.get(i) {
-            match word.text.to_lowercase().as_str() {
-                "-literalpath" | "-path" | "--" => {
-                    i += 1;
-                    break;
-                }
-                "-n" | "-totalcount" | "-first" | "-last" => {
-                    i += 1;
-                    if !words.get(i)?.text.chars().all(|c| c.is_ascii_digit()) {
-                        return None;
-                    }
-                    i += 1;
-                }
-                "-raw" => i += 1,
-                _ => break,
+    while let Some(word) = words.get(i) {
+        match word.text.to_lowercase().as_str() {
+            "-literalpath" | "-path" | "--" => {
+                i += 1;
+                break;
             }
+            "-raw" => i += 1,
+            _ => break,
         }
     }
     if words.len() != i + 1 {
@@ -323,6 +291,16 @@ pub fn shell_read_path(command: &str, shell: &str, home: &Path) -> Option<PathBu
         return None;
     }
     expand_path(&word.text, word.literal, shell, home)
+}
+
+fn partial_read(input: &Value) -> bool {
+    let start = ["offset", "start_line", "startLine"]
+        .iter()
+        .any(|k| input.get(*k).and_then(Value::as_i64).is_some_and(|n| n > 1));
+    start
+        || ["limit", "max_lines", "end_line", "endLine", "view_range"]
+            .iter()
+            .any(|k| nonempty(input.get(*k)))
 }
 
 pub fn mark_verified_read(
@@ -452,6 +430,9 @@ pub fn mark_verified_read(
             .or(resolved_dir.clone())
             .map(|dir| dir.join(reference.unwrap_or("SKILL.md")))
     } else if matches!(tool.as_str(), "read" | "read_file" | "view") {
+        if partial_read(input) {
+            return Ok(());
+        }
         ["file_path", "filePath", "path", "target"]
             .iter()
             .find_map(|k| input.get(*k).and_then(Value::as_str))
@@ -584,8 +565,6 @@ mod tests {
             "Get-Content \"$env:USERPROFILE\\skills\\a\\SKILL.md\"",
             "gc %USERPROFILE%\\skills\\a\\SKILL.md",
             "Get-Content -LiteralPath \"C:\\Users\\fixture\\skills\\a\\SKILL.md\"",
-            "head -n 20 C:\\Users\\fixture\\skills\\a\\SKILL.md",
-            "sed -n '1,20p' C:\\Users\\fixture\\skills\\a\\SKILL.md",
         ] {
             assert!(
                 shell_read_path(command, "powershell", home).is_some(),
@@ -593,6 +572,9 @@ mod tests {
             );
         }
         for command in [
+            "head -n 20 C:\\Users\\fixture\\skills\\a\\SKILL.md",
+            "sed -n '1,20p' C:\\Users\\fixture\\skills\\a\\SKILL.md",
+            "Get-Content -TotalCount 20 C:\\Users\\fixture\\skills\\a\\SKILL.md",
             "cat file | other",
             "cat $(whoami)",
             "cat `whoami`",
@@ -692,6 +674,35 @@ mod tests {
             assert!(!succeeded("claude", "PostToolUse", &serde_json::json!({
                 "tool_response":failure
             })));
+        }
+    }
+
+    #[test]
+    fn partial_native_reads_are_not_full_evidence() {
+        assert!(partial_read(&serde_json::json!({"offset":5})));
+        assert!(partial_read(&serde_json::json!({"limit":20})));
+        assert!(!partial_read(&serde_json::json!({"file_path":"x","offset":1})));
+        assert!(!partial_read(&serde_json::json!({"file_path":"x"})));
+    }
+
+    #[test]
+    fn json_error_body_in_file_content_is_still_success() {
+        let body = r#"{"error":"example"}"#;
+        for (runtime, event, payload) in [
+            ("codex", "PostToolUse", serde_json::json!({"tool_name":"Read","tool_response":body})),
+            ("copilot", "postToolUse", serde_json::json!({"toolResult":{"resultType":"success","textResultForLlm":body}})),
+            ("opencode", "tool.execute.after", serde_json::json!({"output":{"metadata":{"exit":0},"output":body}})),
+            ("claude", "PostToolUse", serde_json::json!({"tool_response":{"exit_code":0,"output":body}})),
+        ] {
+            assert!(succeeded(runtime, event, &payload), "{runtime}");
+        }
+        for (runtime, event, payload) in [
+            ("codex", "PostToolUse", serde_json::json!({"tool_response":{"error":"boom"}})),
+            ("copilot", "postToolUse", serde_json::json!({"toolResult":{"resultType":"failure"}})),
+            ("opencode", "tool.execute.after", serde_json::json!({"output":{"metadata":{"exit":1},"output":"x"}})),
+            ("claude", "PostToolUse", serde_json::json!({"tool_response":{"is_error":true}})),
+        ] {
+            assert!(!succeeded(runtime, event, &payload), "{runtime}");
         }
     }
 

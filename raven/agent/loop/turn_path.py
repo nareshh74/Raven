@@ -5801,6 +5801,8 @@ class TurnPathMixin:
                     entry[SKILL_CONTEXT_FIELD] = skill_context_block
                 if reload_states and carries_runtime_context(content, skill_context_block):
                     entry[SKILL_RELOAD_STATES] = reload_states
+            if role == "user":
+                self._commit_skill_tracker(session.key)  # the turn row is being persisted
             if stored is not None:
                 self._refile_stored_row(session, row_id, entry, stored)
                 continue
