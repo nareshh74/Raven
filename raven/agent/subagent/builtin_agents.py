@@ -69,7 +69,9 @@ if TYPE_CHECKING:
 _GENERAL_BOUNDARY = (
     "Use for read-only file, state, and git status or branch checks, quick lookups, and general chores "
     "when no specialist fits. Not for software engineering, editing code, bug fixes, refactoring, "
-    "writing scripts, creating commits or PRs, code reviews, or running test suites. "
+    "writing scripts, creating commits or PRs, code reviews, test suites or standalone verification, "
+    "deep research, trading, marketing/selling, visual design, content/video production, personal logistics, "
+    "freelance work, job search, or on-call jobs; use the owning domain specialist. "
 )
 
 _SEEDS: tuple[dict[str, Any], ...] = (

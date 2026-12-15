@@ -24,12 +24,24 @@ CODING_POOL_NAME = "Coding Pool"
 CODING_POOL_DESCRIPTION = (
     "Software engineering in the workspace: code changes, bug fixes, refactoring, scripts, repository "
     "implementation and configuration, technical docs, creating commits or shipping pull requests, including docs-only PRs. "
-    "Not for read-only repository or git status checks. Use Raven-CodeReviewer for read-only code review "
-    "and Raven-CodeTester for standalone test or build runs. "
-    "Use other specialists for research, general prose, nontechnical documentation, or advice. "
+    "Tests validate the agent's own code changes only. Not for read-only repository or git status checks "
+    "or domain tasks: use Raven-CodeReviewer for read-only code/PR review; Raven-CodeTester for standalone "
+    "test/build/E2E verification; Raven-Trader for trading/markets; Raven-Research for deep research reports; "
+    "Raven-Marketer for marketing/selling/SEO/ads; Raven-Design for visual design/diagrams/UI mocks; "
+    "Raven-Blogger for blogs; Raven-X for X; Raven-YouTube for YouTube; Raven-VideoEditor for video editing; "
+    "Raven-Assistant for personal logistics; Raven-Freelance for freelance work; Raven-JobScout for job search; "
+    "and Raven-Oncall for on-call jobs. Not for general prose, nontechnical documentation, or advice. "
     "The backend harness is selected automatically."
 )
-CODING_POOL_GUIDANCE = "Pass 'auto' by default for unnamed coding tasks. Name a harness only if the user requests it."
+CODING_POOL_GUIDANCE = (
+    "Pass 'auto' by default for unnamed coding tasks, distributed across Coding Pool. "
+    "Name a coding harness only if the user requests it or you resume its instance. "
+    "Route domain tasks to their owning specialist: code/PR review to Raven-CodeReviewer, standalone "
+    "testing/verification to Raven-CodeTester, trading to Raven-Trader, research to Raven-Research, "
+    "marketing/selling to Raven-Marketer, and other domains to their owners. "
+    "Another specialist or harness may also handle a domain task for multiple perspectives or fallback "
+    "only if the owning domain specialist is leveraged at least once."
+)
 AUTO_SUBAGENTS = (None, "", "auto", CODING_POOL_NAME)
 _LOG = logging.getLogger(__name__)
 

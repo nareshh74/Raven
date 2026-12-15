@@ -1,10 +1,18 @@
 ---
 name: multi-agent-coding
-description: Use when the user needs a coding task done - code written, changed, fixed, tested or reviewed - through its follow-ups, and when a coding agent reports its quota or usage limit used up.
+description: Use when the user needs a coding task done - code written, changed or fixed - through its follow-ups, and when a coding agent reports its quota or usage limit used up.
 metadata: {"raven":{"emoji":"💻","always":true,"inject":"description","requires":{"tools":["spawn"]}}}
 ---
 
 # Coding with sub-agents
+
+## Domain-First & At-Least-Once Rule
+
+Only coding tasks distribute across `Coding Pool` (`subagent="auto"`); tests by coding agents validate their own code changes.
+Code/PR review goes to `Raven-CodeReviewer`, standalone testing/verification to `Raven-CodeTester`,
+and other domain tasks to their owning domain specialist.
+Secondary or multi-perspective reviewers/testers and fallback agents are fine only if the owning
+domain specialist is leveraged at least once.
 
 ## 1. A coding agent for the work
 
@@ -16,7 +24,7 @@ and ask how to go on rather than writing the code yourself or sending it to an a
 outside the enum.
 
 When the user names no agent, use `subagent="auto"` for a new coding task so Raven can
-select the appropriate specialist and balance the coding pool. Each role runs on the model
+balance across the coding pool. Each role runs on the model
 pinned in its agent's manifest. A follow-up still goes to its own instance (section 2),
 and an agent out of quota is skipped (section 5).
 

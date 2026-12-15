@@ -160,8 +160,11 @@ def _login_shell() -> str | None:
     return shell if shell and os.path.basename(shell) in _DRIVABLE_SHELLS else None
 
 
+_HOST_ONLY_ENV = ("RAVEN_ADMISSION_SEALED", "RAVEN_GATEWAY_ROLE")
+
+
 def _without_inherited_role_name(source: Mapping[str, str]) -> dict[str, str]:
-    """``source`` without a ``RAVEN_SUBAGENT_NAME`` the shell happens to export.
+    """Copy ``source`` without the inherited subagent name or gateway lifecycle state.
 
     The name says which roster row one process serves as, not what the user's
     shell is. Left in the capture, a profile export (or raven's own environment,
@@ -173,6 +176,10 @@ def _without_inherited_role_name(source: Mapping[str, str]) -> dict[str, str]:
 
     inherited = dict(source)
     inherited.pop(SUBAGENT_NAME_ENV_VAR, None)
+    # Gateway lifecycle state, never a child's: a sealed admission would make every
+    # spawned ACP specialist reject each prompt as "scheduler draining" (-32099).
+    for key in _HOST_ONLY_ENV:
+        inherited.pop(key, None)
     return inherited
 
 
@@ -184,8 +191,8 @@ def login_shell_env() -> dict[str, str]:
     login shell degrades to the previous behaviour instead of making every spawn
     fail -- or, worse, succeeding with a PATH from a shell the user never uses.
 
-    ``RAVEN_SUBAGENT_NAME`` is dropped from either source: an identity a shell
-    exports is not a decision about the child being launched.
+    The inherited subagent name and gateway lifecycle state are dropped from
+    either source so the child does not adopt the parent's identity or drain state.
 
     Once per process is what makes it cheap, and also what makes it go stale;
     `refresh_login_shell_env` is the way to take it again without a restart.
@@ -207,9 +214,10 @@ def login_shell_env() -> dict[str, str]:
             _LOGIN_ENV_FAILED = True
             _remember_launch_path(os.environ)
             return _without_inherited_role_name(os.environ)
+        captured = _without_inherited_role_name(captured)
         _LOGIN_ENV = captured
         _remember_launch_path(captured)
-        return _without_inherited_role_name(captured)
+        return dict(captured)
 
 
 def refresh_login_shell_env() -> bool:
@@ -240,6 +248,7 @@ def refresh_login_shell_env() -> bool:
         captured = _capture_now(consequence="keeping the environment captured earlier")
         if captured is None:
             return False
+        captured = _without_inherited_role_name(captured)
         _LOGIN_ENV = captured
         _remember_launch_path(captured)
         return True
@@ -362,7 +371,7 @@ def _capture_windows(*, consequence: str) -> dict[str, str] | None:
                 seen.add(key)
                 union.append(entry)
         captured["PATH"] = ";".join(union)
-    return captured
+    return _without_inherited_role_name(captured)
 
 
 def _expand_windows(value: str, context: dict[str, str]) -> str:

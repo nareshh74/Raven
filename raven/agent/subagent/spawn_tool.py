@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Any
 
 from raven.agent import workdir
 from raven.agent.subagent.assignment import assign_specialist
-from raven.agent.subagent.pool_balancer import CODING_POOL_GUIDANCE
+from raven.agent.subagent.pool_balancer import CODING_POOL_GUIDANCE, CODING_POOL_NAME
 from raven.agent.subagent.builtin_agents import GENERIC_AGENT
 from raven.agent.subagent.dag_graph import check_node_refs
 from raven.agent.subagent.dag_store import (
@@ -149,9 +149,7 @@ class SpawnTool(Tool):
             )
         if not labels and self._active_decision_binding() is not None:
             base += (
-                " Specialist auto-routing is on: omit `subagent` (or pass 'auto') and the decision "
-                "model picks the specialist. Name one only when the user asked for that agent or "
-                "you are resuming an existing `instance`."
+                f" Specialist auto-routing is on. {CODING_POOL_GUIDANCE}"
             )
         agents = self._agents()
         if agents:
@@ -195,9 +193,8 @@ class SpawnTool(Tool):
                 " The roster describes the underlying agents' capabilities; "
                 "pass a worker label from the parameter enum for this turn. Underlying agent roster: "
                 if labels
-                else " Omit `subagent` or pass 'auto' to let the decision model choose; name an agent "
-                "from this roster only when the user asked for it or you resume an existing "
-                "`instance`. `run_subagent_dag` nodes pick from the same roster: "
+                else " Pass 'auto' for unnamed coding tasks; name the owning specialist for domain tasks. "
+                "Resume follow-ups on their existing `instance`. `run_subagent_dag` nodes pick from the same roster: "
                 if auto
                 else " Pick the agent for the job with `subagent` -- there is no default, so choose "
                 "deliberately from the roster, which `run_subagent_dag` nodes pick from as well: "
@@ -259,7 +256,7 @@ class SpawnTool(Tool):
         agents = self._agents()
         names = sorted(a.name for a in agents)
         labels, worker_lines = self._workers()
-        auto_routing = not labels and (self._active_decision_binding() is not None or self._pool_active())
+        auto_routing = not labels and self._active_decision_binding() is not None
         if labels:
             # This turn's playbook named the workers, so they are what the model
             # picks between: each carries a brief the task written here has to
@@ -274,15 +271,19 @@ class SpawnTool(Tool):
                 ),
             }
         elif names:
-            props["subagent"] = {
-                "type": "string",
-                "enum": ["auto", *names] if auto_routing else names,
-                "description": (
-                    f"Which agent runs this task. Optional: pick one from the list, or pass 'auto' (or omit) to auto-select. {CODING_POOL_GUIDANCE}"
-                    if auto_routing
-                    else "Which agent runs this task. Required: pick one from the list."
-                ),
-            }
+            if auto_routing:
+                enum = ["auto", *names]
+                desc = (
+                    "Which agent runs this task. Optional: pick one from the list, or pass 'auto' "
+                    f"(or omit) to auto-select. {CODING_POOL_GUIDANCE}"
+                )
+            else:
+                enum = names
+                desc = "Which agent runs this task. Required: pick one from the list."
+                if self._pool_active():
+                    enum = [CODING_POOL_NAME, *names]
+                    desc += f" Pass '{CODING_POOL_NAME}' for new coding tasks; name the owning specialist for domain tasks."
+            props["subagent"] = {"type": "string", "enum": enum, "description": desc}
         stateful_names = sorted(a.name for a in agents if a.stateful)
         instance_targets = (
             "Accepted only when the selected worker's underlying agent is tagged [stateful] in the roster"

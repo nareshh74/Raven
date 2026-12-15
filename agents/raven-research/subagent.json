@@ -1,8 +1,8 @@
 {
   "name": "Raven-Research",
   "kind": "acp",
-  "description": "A research agent that answers a question by searching and reading the live web, then commits a sourced report. Built on installed raven (successor to the retired vendored fork). IMPORTANT: Only ask this agent to generate a research report.",
-  "owns": "owns research: anything needing the live web read and a sourced write-up. Do not research it yourself.",
+  "description": "A research agent that answers a question by searching and reading the live web, then commits a sourced report. Built on installed raven (successor to the retired vendored fork). IMPORTANT: Only ask this agent to generate a research report. Not for trading/markets (use Raven-Trader), marketing/SEO/selling (use Raven-Marketer), YouTube (use Raven-YouTube), X (use Raven-X), job search (use Raven-JobScout), freelance work (use Raven-Freelance), or coding (use Coding Pool).",
+  "owns": "deep research reports using the live web and sourced write-ups; excludes trading, marketing/SEO/selling, YouTube, X, job search, freelance work, and coding, which go to their owning specialists.",
   "enabled": true,
   "command": "{PYTHON} {SUBAGENT_DIR}/run.py",
   "cwd": "{SUBAGENT_DIR}",
