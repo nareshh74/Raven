@@ -514,7 +514,7 @@ class OrganGlueMixin:
             for skill_id in missing
         }
         blocks = list(restored.values())
-        if pending[2]:
+        if pending[2] and any(pending[2] in text for text in texts):
             blocks.append(pending[2])
         block = "\n\n".join(blocks)
         self._append_to_user_message_tail(messages[:last + 1], block)

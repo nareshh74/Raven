@@ -1123,6 +1123,38 @@ def test_restored_mixed_history_settles_each_exact_delivered_block(stripped):
     assert host._confirmed_reload["s"] == ({"b": "B2"} if stripped == "a" else {"a": "A3"})
 
 
+@pytest.mark.parametrize("filtering", ["removed", "altered", "kept"])
+def test_history_restoration_respects_current_update_filtering(filtering):
+    from raven.agent.loop.organ_glue import _RELOAD_RE
+
+    host, ns = _host()
+    tracker = host._skill_read_tracker = SkillReadTracker()
+    frozen = {"a": "A1", "b": "B1"}
+    for name, digest in frozen.items():
+        tracker.mark_read(name, session_key="s", canonical_id=name, content_digest=digest)
+    first = _turn(host, ns, [], frozen, {"a": "A2", "b": "B1"})
+    host._settle_skill_tracker("s", [first])
+    current = _turn(host, ns, [_history_of(first)], frozen, {"a": "A2", "b": "B2"})
+    staged = _RELOAD_RE.findall(current["content"])[0]
+    if filtering == "removed":
+        current["content"] = "go"
+    elif filtering == "altered":
+        current["content"] = current["content"].replace('digest="B2"', 'digest="FILTERED"')
+    host._restore_skill_tracker("s", [current])
+    payload = current["content"]
+    assert 'states="a=A2"' in payload
+    assert (staged in payload) == (filtering == "kept")
+    if filtering == "kept":
+        assert payload.index('states="a=A2"') < payload.index('states="b=B2"')
+    host._settle_skill_tracker("s", [current])
+    resident = tracker.resident_keys(session_key="s")
+    assert ("a", "A2") in resident
+    assert (("b", "B2") in resident) == (filtering == "kept")
+    assert host._confirmed_reload["s"] == (
+        {"a": "A2", "b": "B2"} if filtering == "kept" else {"a": "A2"}
+    )
+
+
 @pytest.mark.parametrize("revoked", [False, True])
 def test_stripped_delivered_change_downgrades_stale_residency(revoked):
     host, ns = _host()
