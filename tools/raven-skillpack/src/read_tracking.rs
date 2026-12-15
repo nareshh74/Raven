@@ -33,19 +33,25 @@ fn has_failure(value: &Value) -> bool {
                     "tool_response",
                     "textResultForLlm",
                     "text_result_for_llm",
+                    "output",
+                    "content",
                 ]
                 .iter()
                 .any(|k| {
-                    map.get(*k)
-                        .and_then(Value::as_str)
-                        .and_then(|s| serde_json::from_str::<Value>(s).ok())
-                        .is_some_and(|v| has_failure(&v))
+                    map.get(*k).and_then(Value::as_str).is_some_and(|s| {
+                        let parsed = serde_json::from_str::<Value>(s).ok();
+                        has_failure(parsed.as_ref().unwrap_or(&Value::String(s.to_owned())))
+                    })
                 })
                 || map
                     .values()
                     .any(|v| matches!(v, Value::Object(_) | Value::Array(_)) && has_failure(v))
         }
         Value::Array(a) => a.iter().any(has_failure),
+        Value::String(text) => {
+            let text = text.trim_start().to_ascii_lowercase();
+            text.starts_with("error:") || text.starts_with("<tool_use_error>")
+        }
         _ => false,
     }
 }
@@ -65,13 +71,18 @@ pub fn succeeded(runtime: &str, event: &str, payload: &Value) -> bool {
             let parsed = r
                 .as_str()
                 .and_then(|s| serde_json::from_str::<Value>(s).ok());
-            !has_failure(parsed.as_ref().unwrap_or(r))
+            nonempty(Some(r)) && !has_failure(parsed.as_ref().unwrap_or(r))
         });
     }
     let result = payload
         .get("toolResult")
         .or_else(|| payload.get("tool_result"))
-        .or_else(|| payload.get("tool_response"));
+        .or_else(|| payload.get("tool_response"))
+        .or_else(|| {
+            (runtime == "opencode")
+                .then(|| payload.get("output"))
+                .flatten()
+        });
     let Some(result) = result else {
         return false;
     };
@@ -88,6 +99,27 @@ pub fn succeeded(runtime: &str, event: &str, payload: &Value) -> bool {
             .or_else(|| result.get("result_type"))
             .and_then(Value::as_str)
             == Some("success");
+    }
+    if runtime == "opencode" && event == "tool.execute.after" {
+        return result.get("metadata").is_some_and(Value::is_object)
+            && nonempty(result.get("output"));
+    }
+    if runtime == "codex" && event == "PostToolUse" {
+        let tool = payload
+            .get("tool_name")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if matches!(tool, "Bash" | "exec_command" | "shell_command") {
+            return result.get("exit_code").and_then(Value::as_i64) == Some(0)
+                || result.as_str().is_some_and(|text| {
+                    text.lines().take(6).any(|line| {
+                        matches!(line.trim(), "Process exited with code 0" | "Exit code: 0")
+                    })
+                });
+        }
+        if result.as_str().is_some_and(|text| !text.trim().is_empty()) {
+            return true;
+        }
     }
     result.get("success") == Some(&Value::Bool(true))
         || result
@@ -297,11 +329,34 @@ pub fn mark_verified_read(
         .and_then(Value::as_str)
         .map(PathBuf::from)
         .unwrap_or(std::env::current_dir()?);
-    let Some(input) = input else {
-        return Ok(());
+    let response = if runtime == "hermes" {
+        payload.pointer("/extra/result")
+    } else if runtime == "opencode" {
+        payload.get("output")
+    } else {
+        None
     };
+    let parsed = response
+        .and_then(Value::as_str)
+        .and_then(|text| serde_json::from_str::<Value>(text).ok());
+    let response = parsed.as_ref().or(response);
+    let empty = Value::Null;
+    let input = input.unwrap_or(&empty);
     let tool = tool.to_lowercase();
-    if tool == "skill" {
+    let native = matches!(tool.as_str(), "skill" | "read_skill" | "skill_view");
+    let skill_dir = response.and_then(|result| {
+        ["/skill_dir", "/metadata/dir", "/metadata/directory"]
+            .iter()
+            .find_map(|key| result.pointer(key).and_then(Value::as_str))
+    });
+    let reference = (tool == "skill_view")
+        .then(|| input.get("file_path").and_then(Value::as_str))
+        .flatten();
+    if tool == "skill_view" && reference.is_some_and(|rel| rel != "SKILL.md") && skill_dir.is_none()
+    {
+        return Ok(());
+    }
+    if native && skill_dir.is_none() {
         let Some(raw) = ["skill", "name", "skill_name", "skill_id", "id"]
             .iter()
             .find_map(|k| input.get(*k).and_then(Value::as_str))
@@ -311,26 +366,38 @@ pub fn mark_verified_read(
             return Ok(());
         };
         let norm = raw.trim_start_matches('/').to_lowercase();
-        let short = norm.rsplit(':').next().unwrap_or(&norm);
+        let short = norm.rsplit([':', '/']).next().unwrap_or(&norm);
         let roots = default_roots(&home, &cwd, runtime, extra_dirs);
         let mut skills = release.skills.clone();
         if let Ok(found) = search(db, &roots, short) {
             skills.extend(found);
         }
-        let mut ledger = Ledger::open_hook(db)?;
-        let residency = ledger.list_residency(runtime, session)?;
-        let mut marked = std::collections::HashSet::new();
-        for skill in skills {
+        skills.retain(|skill| {
             let dir_match = Path::new(&skill.source_dir)
                 .file_name()
                 .and_then(|s| s.to_str())
                 .is_some_and(|f| f.eq_ignore_ascii_case(short));
-            let id_match = skill.id.eq_ignore_ascii_case(&norm)
+            dir_match
+                || skill.name.eq_ignore_ascii_case(&norm)
+                || skill.id.eq_ignore_ascii_case(&norm)
                 || skill.id.eq_ignore_ascii_case(short)
-                || skill.id.ends_with(&format!("/{short}"));
-            if !id_match && !dir_match {
-                continue;
-            }
+                || skill.id.ends_with(&format!("/{short}"))
+        });
+        let paths: std::collections::HashSet<_> = skills
+            .iter()
+            .filter_map(|skill| std::fs::canonicalize(&skill.source_dir).ok())
+            .collect();
+        if paths.len() != 1
+            || skills
+                .iter()
+                .any(|skill| std::fs::canonicalize(&skill.source_dir).is_err())
+        {
+            return Ok(());
+        }
+        let mut ledger = Ledger::open_hook(db)?;
+        let residency = ledger.list_residency(runtime, session)?;
+        let mut marked = std::collections::HashSet::new();
+        for skill in skills {
             let routed_id = residency
                 .iter()
                 .find(|r| {
@@ -364,16 +431,18 @@ pub fn mark_verified_read(
         }
         return Ok(());
     }
-    let path = if matches!(tool.as_str(), "read" | "read_file" | "view" | "read_skill") {
-        ["file_path", "path", "target"]
+    let path = if native {
+        skill_dir.map(|dir| Path::new(dir).join(reference.unwrap_or("SKILL.md")))
+    } else if matches!(tool.as_str(), "read" | "read_file" | "view") {
+        ["file_path", "filePath", "path", "target"]
             .iter()
             .find_map(|k| input.get(*k).and_then(Value::as_str))
             .and_then(|s| expand_path(s, false, "", &home))
     } else if matches!(
         tool.as_str(),
-        "bash" | "sh" | "powershell" | "terminal" | "shell"
+        "bash" | "sh" | "powershell" | "terminal" | "shell" | "exec_command" | "shell_command"
     ) {
-        let shell = if tool == "terminal" {
+        let shell = if matches!(tool.as_str(), "terminal" | "exec_command" | "shell_command") {
             input.get("shell").and_then(Value::as_str).unwrap_or("")
         } else {
             &tool
@@ -524,6 +593,7 @@ mod tests {
             json_value(r#"{"resultType":"timeout"}"#),
             json_value(r#"{"resultType":"success","error":"failed"}"#),
             json_value(r#"{"resultType":"success","textResultForLlm":"{\"exit_code\":1}"}"#),
+            json_value(r#"{"resultType":"success","textResultForLlm":"Error: denied"}"#),
             Value::Null,
         ] {
             let payload = serde_json::json!({"toolResult":result});

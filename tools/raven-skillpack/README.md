@@ -38,6 +38,11 @@ cache hits, and verified reads; it does not store prompts or tool output.
 ## Verified invocation
 
 Only successful post-tool events record reads. Pre-tool hooks never do.
+Native `Skill`, `skill`, and `read_skill` calls also record `verified_read`
+for Claude Code, Copilot, OpenCode, Codex, and Hermes when the returned
+directory or skill ID resolves unambiguously. A verified read proves loading,
+not that the model followed the instructions; full-body injection alone is
+not invocation evidence.
 Structured file arguments and a conservative literal shell-read parser support
 manuals and `references` files. Shell commands are never executed by the parser.
 Paths must resolve within an approved skill directory; remote shares, ambiguous

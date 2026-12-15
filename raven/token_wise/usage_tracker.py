@@ -263,7 +263,7 @@ class UsageTracker(TokenStrategy):
             if self._call_count % self.flush_every == 0:
                 self._flush()
 
-    async def record_tool_call(self, name: str, tool_call_id: str | None = None) -> None:
+    async def record_tool_call(self, name: str, tool_call_id: str | None = None, *, ok: bool | None = None) -> None:
         """Persist one tool call with the active usage ownership."""
         from raven.token_wise import usage_context
 
@@ -278,6 +278,7 @@ class UsageTracker(TokenStrategy):
                 "root_session_key": usage_context.root_session_key(session),
                 "name": name,
                 "tool_call_id": tool_call_id,
+                "ok": ok,
             }
         )
         if len(self._buffer) % self.flush_every == 0:

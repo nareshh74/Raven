@@ -34,6 +34,7 @@ import os
 import re
 import shutil
 import threading
+import time
 from collections.abc import Collection
 from pathlib import Path
 
@@ -302,10 +303,37 @@ class SkillRegistry:
         # RLock so a future caller can compose ``invalidate_*`` inside
         # a locked section without deadlocking.
         self._lock = threading.RLock()
+        self._next_disk_check = 0.0
+        self._disk_signature: tuple | None = None
+        self._disk_revision = 0
 
     # ------------------------------------------------------------------
     # Public API
     # ------------------------------------------------------------------
+
+    def revision(self) -> int:
+        """Check skill roots at most once every five seconds."""
+        with self._lock:
+            now = time.monotonic()
+            if now >= self._next_disk_check:
+                signature = []
+                for root, _, _ in self._layers():
+                    for directory, _ in self._iter_skill_dirs(root, max_depth=self._scan_max_depth):
+                        path = directory / "SKILL.md"
+                        try:
+                            stat = path.stat()
+                        except OSError:
+                            continue
+                        signature.append(
+                            (path, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size, stat.st_ino)
+                        )
+                current = tuple(signature)
+                if self._disk_signature is not None and current != self._disk_signature:
+                    self.invalidate_cache()
+                    self._disk_revision += 1
+                self._disk_signature = current
+                self._next_disk_check = now + 5.0
+            return self._disk_revision
 
     def invalidate_cache(self) -> None:
         """Drop the entire cache so the next ``list_all`` re-scans disk.
@@ -423,6 +451,7 @@ class SkillRegistry:
         invalidations are infrequent and rebuilds short.
         """
         with self._lock:
+            self.revision()
             return self._list_all_locked()
 
     def _list_all_locked(self) -> list[SkillMeta]:
@@ -525,11 +554,13 @@ class SkillRegistry:
         first mirror source alphabetical). Pass ``source=`` for an exact
         compound-key lookup.
         """
-        if self._by_name is None:
-            self.list_all()  # populates both indices
-        if source is not None:
-            return (self._by_full_key or {}).get((source, name))
-        return self._by_name.get(name) if self._by_name else None
+        with self._lock:
+            self.revision()
+            if self._by_name is None:
+                self._list_all_locked()
+            if source is not None:
+                return (self._by_full_key or {}).get((source, name))
+            return self._by_name.get(name) if self._by_name else None
 
     def names(self) -> list[str]:
         """Every name a source-less :meth:`get` resolves, as of the last scan.

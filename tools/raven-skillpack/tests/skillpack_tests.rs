@@ -1659,6 +1659,93 @@ fn test_track_b_fts_prompt_hook_cache_and_turn_disambiguation() {
 }
 
 #[test]
+fn test_native_skill_calls_verify_reads_only_after_success() {
+    let tmp = tempdir().unwrap();
+    let (release, db) = build_fixture_release(tmp.path());
+    let directory = tmp.path().join("coding/ship");
+    for (runtime, event, result) in [
+        (
+            "claude",
+            "PostToolUse",
+            json!({"tool_response":{"success":true}}),
+        ),
+        (
+            "codex",
+            "PostToolUse",
+            json!({"tool_response":"Skill body."}),
+        ),
+        (
+            "copilot",
+            "postToolUse",
+            json!({"toolResult":{"resultType":"success"}}),
+        ),
+        (
+            "opencode",
+            "tool.execute.after",
+            json!({"output":{"output":"Skill body.","metadata":{"directory":directory}}}),
+        ),
+        (
+            "hermes",
+            "post_tool_call",
+            json!({"extra":{"status":"ok","result":json!({"skill_dir":directory}).to_string()}}),
+        ),
+    ] {
+        for tool in ["Skill", "skill", "read_skill"] {
+            let session = format!("{runtime}-{tool}");
+            let mut payload = json!({
+                "sessionID":session, "session_id":session, "cwd":tmp.path(),
+                "tool":tool, "tool_name":tool, "args":{"skill":"ship"},
+                "tool_input":{"skill":"ship"}
+            });
+            payload
+                .as_object_mut()
+                .unwrap()
+                .extend(result.as_object().unwrap().clone());
+            let mut failed = payload.clone();
+            failed["session_id"] = json!(format!("{session}-failed"));
+            failed["sessionID"] = failed["session_id"].clone();
+            failed["error"] = json!("Error: skill lookup failed");
+            handle_hook(
+                runtime,
+                event,
+                &failed.to_string(),
+                &release,
+                &db,
+                &HookOptions::default(),
+            )
+            .unwrap();
+            assert!(Ledger::open(&db)
+                .unwrap()
+                .list_residency(runtime, &format!("{session}-failed"))
+                .unwrap()
+                .is_empty());
+
+            handle_hook(
+                runtime,
+                event,
+                &payload.to_string(),
+                &release,
+                &db,
+                &HookOptions::default(),
+            )
+            .unwrap();
+            let rows = Ledger::open(&db)
+                .unwrap()
+                .list_residency(runtime, &session)
+                .unwrap();
+            assert_eq!(rows.len(), 1, "{runtime} {tool}");
+            assert!(rows[0].refs_read.contains(&"SKILL.md".to_string()));
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            let count: i64 = conn.query_row(
+                "SELECT count(*) FROM skill_telemetry WHERE session_id=?1 AND event_name='verified_read'",
+                [&session], |row| row.get(0),
+            ).unwrap();
+            assert_eq!(count, 1, "{runtime} {tool}");
+        }
+    }
+}
+
+#[test]
 fn test_track_b_all_harnesses_verify_manual_and_reference_reads() {
     let tmp = tempdir().unwrap();
     let (release, db) = build_fixture_release(tmp.path());
@@ -1688,6 +1775,11 @@ fn test_track_b_all_harnesses_verify_manual_and_reference_reads() {
             "post_tool_call",
             json!({"extra":{"status":"ok","result":"{\"exit_code\":0}"}}),
         ),
+        (
+            "opencode",
+            "tool.execute.after",
+            json!({"output":{"output":"Skill body.","metadata":{}}}),
+        ),
     ] {
         for path in [
             tmp.path().join("coding/ship/SKILL.md"),
@@ -1709,6 +1801,7 @@ fn test_track_b_all_harnesses_verify_manual_and_reference_reads() {
             )
             .unwrap();
         }
+
         let rows = Ledger::open(&db)
             .unwrap()
             .list_residency(runtime, runtime)
@@ -1725,6 +1818,25 @@ fn test_track_b_all_harnesses_verify_manual_and_reference_reads() {
             "{runtime}"
         );
     }
+}
+
+#[test]
+fn test_native_skill_read_rejects_ambiguous_ids() {
+    let tmp = tempdir().unwrap();
+    let (release, db) = build_fixture_release(tmp.path());
+    let mut manifest = raven_skillpack::router::load_release_manifest(&release).unwrap();
+    let mut duplicate = manifest.skills.iter().find(|skill| skill.id == "ship").unwrap().clone();
+    let directory = tmp.path().join("duplicate/ship");
+    fs::create_dir_all(&directory).unwrap();
+    fs::write(directory.join("SKILL.md"), "# Different ship skill").unwrap();
+    duplicate.source_dir = directory.to_string_lossy().to_string();
+    duplicate.skill_md_path = directory.join("SKILL.md").to_string_lossy().to_string();
+    manifest.skills.push(duplicate);
+    raven_skillpack::read_tracking::mark_verified_read(
+        "copilot", "ambiguous", "turn", "Skill", Some(&json!({"skill":"ship"})),
+        &json!({"cwd":tmp.path()}), &manifest, &db, &[],
+    ).unwrap();
+    assert!(Ledger::open(&db).unwrap().list_residency("copilot", "ambiguous").unwrap().is_empty());
 }
 
 #[test]

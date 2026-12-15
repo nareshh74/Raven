@@ -115,9 +115,7 @@ class LocalPool:
     def _revision_of(self) -> object:
         """The registry's own token for what it would list, or None.
 
-        None for a registry that does not answer, which is every registry but
-        the blocklist view -- those keep the pre-existing behaviour of holding
-        the index until something calls `rebuild_index`.
+        Registries without a revision hold the index until explicitly rebuilt.
         """
         fn = getattr(self._registry, "revision", None)
         return fn() if callable(fn) else None

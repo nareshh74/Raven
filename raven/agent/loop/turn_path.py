@@ -2778,6 +2778,8 @@ class TurnPathMixin:
                 _batch_active = _skill_tracker is not None and len(response.tool_calls) > 1
                 if _batch_active:
                     _skill_tracker.begin_tool_batch(session_key=session_key)
+                pending_usage_call = None
+                usage_ok = None
                 try:
                     for tool_call_index, tool_call in enumerate(response.tool_calls):
                         if report and report.requested.is_set():
@@ -2817,7 +2819,8 @@ class TurnPathMixin:
                         tool_t0 = time.monotonic()
                         tracker = self.strategies.get("usage_tracker")
                         if tracker is not None:
-                            await tracker.record_tool_call(tool_call.name, tool_call.id)
+                            pending_usage_call = (tracker, tool_call.name, tool_call.id)
+                            usage_ok = None
                         preempted = ""
                         call_args = tool_call.arguments if isinstance(tool_call.arguments, dict) else {}
                         producing_tool = self.tools.get(tool_call.name)
@@ -2887,6 +2890,7 @@ class TurnPathMixin:
                                 result = await self.tools.execute(
                                     tool_call.name, tool_call.arguments, run_meta=tool_call.run_meta
                                 )
+                            usage_ok = not call_failed(result)
                             duration_ms = int((time.monotonic() - tool_t0) * 1000)
                             if _ap_guard is not None:
                                 _ap_guard.note_result(produced_name, tool_call.arguments, result)
@@ -2946,6 +2950,10 @@ class TurnPathMixin:
                         # the model-facing text, with the optional display string
                         # riding along on it (ToolOutput). The model always gets the
                         # model text; the UI preview prefers the display string.
+                        if pending_usage_call is not None:
+                            usage_tracker, name, call_id = pending_usage_call
+                            pending_usage_call = None
+                            await usage_tracker.record_tool_call(name, call_id, ok=usage_ok)
                         agent_output = getattr(result, "agent_output", False)
                         model_text = _scrubbed_result(tool_call.arguments, str(result), agent_output=agent_output)
                         display_text = getattr(result, "display_text", None)
@@ -3144,6 +3152,9 @@ class TurnPathMixin:
                             no_progress.record(tool_call.name, tool_call.arguments, model_text, blocks or attach_blocks)
 
                 finally:
+                    if pending_usage_call is not None:
+                        usage_tracker, name, call_id = pending_usage_call
+                        await usage_tracker.record_tool_call(name, call_id, ok=usage_ok)
                     if _batch_active:
                         _skill_tracker.commit_tool_batch(session_key=session_key)
 

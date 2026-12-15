@@ -5,6 +5,8 @@ from __future__ import annotations
 import threading
 from pathlib import Path
 
+import pytest
+
 from raven.memory_engine.skill_local.local_pool import (
     LocalPool,
     _BM25Okapi,
@@ -285,3 +287,35 @@ def test_localpool_against_real_skill_registry(tmp_path: Path) -> None:
     assert hits and hits[0].name == "pdf-gen"
     hits = pool.search("weather", top_k=10)
     assert hits and hits[0].name == "weather-query"
+
+
+@pytest.mark.parametrize("layer", ["workspace", "builtin"])
+def test_localpool_reloads_changed_added_and_removed_skills(tmp_path: Path, monkeypatch, layer: str) -> None:
+    clock = [100.0]
+    monkeypatch.setattr("raven.memory_engine.skill_local.registry.time.monotonic", lambda: clock[0])
+    builtin = tmp_path / "builtin"
+    root = tmp_path / "skills" if layer == "workspace" else builtin
+    manual = root / "probe" / "SKILL.md"
+    manual.parent.mkdir(parents=True)
+    manual.write_text("---\nname: probe\ndescription: quartz\n---\nquartz", encoding="utf-8")
+    registry = SkillRegistry(tmp_path, builtin_skills_dir=builtin)
+    pool = LocalPool(registry)
+    assert [hit.name for hit in pool.search("quartz")] == ["probe"]
+
+    manual.write_text("---\nname: probe\ndescription: zircon\n---\nzircon", encoding="utf-8")
+    assert pool.search("zircon") == []
+    clock[0] += 5.0
+    assert pool.search("quartz") == []
+    assert [hit.name for hit in pool.search("zircon")] == ["probe"]
+    assert registry.get("probe").description == "zircon"
+
+    added = root / "added" / "SKILL.md"
+    added.parent.mkdir()
+    added.write_text("---\nname: added\ndescription: opal\n---\nopal", encoding="utf-8")
+    clock[0] += 5.0
+    assert [hit.name for hit in pool.search("opal")] == ["added"]
+
+    manual.unlink()
+    clock[0] += 5.0
+    assert pool.search("zircon") == []
+    assert registry.get("probe") is None

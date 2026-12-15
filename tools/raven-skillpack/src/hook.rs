@@ -103,16 +103,18 @@ fn handle_hook_inner(
         "PostToolUse"
             | "postToolUse"
             | "post_tool_call"
+            | "tool.execute.after"
             | "PostToolUseFailure"
             | "postToolUseFailure"
     ) {
         if crate::read_tracking::succeeded(&h, ev, &payload) {
             let release = load_release_manifest(release_dir)?;
-            let tool = extract_str(&payload, &["tool_name", "toolName"]).unwrap_or_default();
+            let tool = extract_str(&payload, &["tool_name", "toolName", "tool"]).unwrap_or_default();
             let input = parse_tool_input(
                 payload
                     .get("tool_input")
-                    .or_else(|| payload.get("toolArgs")),
+                    .or_else(|| payload.get("toolArgs"))
+                    .or_else(|| payload.get("args")),
             );
             let session_id = extract_session_id(&h, &payload);
             let epoch = ledger.current_epoch(&h, &session_id).unwrap_or(0);
@@ -159,7 +161,7 @@ fn extract_str(v: &Value, keys: &[&str]) -> Option<String> {
 }
 
 fn extract_session_id(harness: &str, v: &Value) -> String {
-    if let Some(s) = extract_str(v, &["session_id", "sessionId", "thread_id", "conversation_id"]) {
+    if let Some(s) = extract_str(v, &["session_id", "sessionId", "sessionID", "thread_id", "conversation_id"]) {
         return s;
     }
     if harness == "codex" {

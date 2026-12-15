@@ -147,15 +147,16 @@ class LocalSkillCatalog:
         if config is not None and getattr(config, "enabled", False):
             seen_names: dict[str, int] = {}
             for entry in getattr(config, "local_dirs", []) or []:
-                entry_path = Path(os.path.expanduser(getattr(entry, "path", "") or "")).resolve()
+                raw_path = getattr(entry, "path", "") or ""
                 entry_enabled = getattr(entry, "enabled", True)
-                if not entry_enabled or not entry_path or not entry_path.is_dir():
-                    if entry_enabled and getattr(entry, "path", ""):
-                        log.warning(
-                            "local_dirs: path does not exist or is not a directory: %s",
-                            entry_path,
-                        )
+                if not entry_enabled or not raw_path:
                     continue
+                entry_path = Path(os.path.expanduser(raw_path)).resolve()
+                if not entry_path.is_dir():
+                    log.warning(
+                        "local_dirs: path does not exist or is not a directory: %s",
+                        entry_path,
+                    )
                 entry_name = getattr(entry, "name", None) or entry_path.name
                 seen_names[entry_name] = seen_names.get(entry_name, 0) + 1
                 if seen_names[entry_name] > 1:
@@ -685,14 +686,8 @@ class _BlocklistRegistryView:
         self._reader = reader
         self._logged: frozenset[str] | None = None
 
-    def revision(self) -> frozenset[str]:
-        """What a cached view of this registry would have to be rebuilt for.
-
-        The pool holds a BM25 index over what `list_all` returned; the only
-        thing that changes what it returns without a file event is this list,
-        so the list is the token.
-        """
-        return self._reader()
+    def revision(self) -> tuple[int, frozenset[str]]:
+        return self._registry.revision(), self._reader()
 
     def list_all(self) -> list[SkillMeta]:
         blocklist = self._reader()
