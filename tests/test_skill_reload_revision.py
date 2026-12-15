@@ -65,10 +65,20 @@ def test_warm_check_220_skills_under_10ms(tmp_path):
     assert reg.revision() > before  # a real edit is seen immediately, not a stale no-op
 
 
-def test_revision_prunes_large_noise_tree_and_detects_linked_skill_edit(tmp_path, monkeypatch):
+def _directory_link(link, target):
+    if os.name == "nt":
+        subprocess.run(
+            ["cmd.exe", "/c", "mklink", "/J", str(link), str(target)],
+            check=True, capture_output=True,
+        )
+    else:
+        link.symlink_to(target, target_is_directory=True)
+
+
+def test_revision_prunes_workspace_tree_and_detects_linked_skill_edit(tmp_path, monkeypatch):
     reg = _registry(tmp_path, 1)
     builtin = tmp_path / "builtin"
-    noise = builtin / "node_modules"
+    noise = builtin / "workspaces"
     noise.mkdir()
     for index in range(220):
         (noise / f"package-{index}").mkdir()
@@ -76,13 +86,7 @@ def test_revision_prunes_large_noise_tree_and_detects_linked_skill_edit(tmp_path
     _mk(builtin / "source" / "nested" / "skills" / "deep", "nested")
     manual = _mk(tmp_path / "outside", "linked")
     link = builtin / "linked"
-    if os.name == "nt":
-        subprocess.run(
-            ["cmd.exe", "/c", "mklink", "/J", str(link), str(manual.parent)],
-            check=True, capture_output=True,
-        )
-    else:
-        link.symlink_to(manual.parent, target_is_directory=True)
+    _directory_link(link, manual.parent)
 
     scandir = os.scandir
     visited = set()
@@ -101,7 +105,7 @@ def test_revision_prunes_large_noise_tree_and_detects_linked_skill_edit(tmp_path
     assert reg.revision() > before
 
 
-def test_source_invalidation_during_rebuild_survives_publication(tmp_path, monkeypatch):
+def test_source_invalidation_during_rebuild_retries_before_publication(tmp_path, monkeypatch):
     reg = _registry(tmp_path, 1)
     reg.list_all()
     reg.invalidate_source("builtin")
@@ -124,7 +128,7 @@ def test_source_invalidation_during_rebuild_survives_publication(tmp_path, monke
             resume.set()
         published = rebuilding.result(timeout=5)
 
-    assert reg.list_all()[0] is not published[0]
+    assert reg.list_all()[0] is published[0]
 
 
 def _host():
@@ -297,7 +301,7 @@ def test_symlinked_skill_md_target_edit_invalidates_revision(tmp_path):
 def test_rebuild_racing_invalidate_cache_is_not_published(tmp_path):
     reg = _registry(tmp_path, 2)
     reg.invalidate_source("builtin")
-    gen = reg._full_generation
+    gen = reg.revision()
     real_build = reg._build_meta
 
     def racing(*a, **k):
@@ -305,8 +309,8 @@ def test_rebuild_racing_invalidate_cache_is_not_published(tmp_path):
         return real_build(*a, **k)
 
     reg._build_meta = racing
-    reg._build_snapshot(None, dict(reg._dirty_sources))
-    assert reg._full_generation > gen and reg._snapshot is None
+    assert reg._build_snapshot(None, dict(reg._dirty_sources), gen) is None
+    assert reg.revision() > gen and reg._snapshot is None
 
 
 def test_abandoned_turn_staging_is_never_committed_by_later_empty_turn():
@@ -314,6 +318,7 @@ def test_abandoned_turn_staging_is_never_committed_by_later_empty_turn():
     tracker = host._skill_read_tracker = SkillReadTracker()
     tracker.mark_read("a", session_key="s", canonical_id="a", content_digest="A")
     _turn(host, ns, [], {"a": "A"}, {})  # stages a revocation, turn abandoned
+    host._discard_skill_tracker("s")  # turn start (turn_path) drops inherited staging
     _turn(host, ns, [], {}, {})  # next turn: empty startup mapping
     host._commit_skill_tracker("s")
     assert tracker.has_read("a", session_key="s")
@@ -330,19 +335,34 @@ def test_save_failure_or_stripped_reload_leaves_tracker_untouched():
     assert tracker.has_read("a", session_key="s")
 
 
-def test_target_nested_skill_is_discovered(tmp_path):
+def test_skills_in_build_and_dependency_directories_are_discovered(tmp_path):
     _mk(tmp_path / "builtin" / "target", "foo")
+    _mk(tmp_path / "builtin" / ".venv", "venv-skill")
+    _mk(tmp_path / "builtin" / "node_modules", "package-skill")
     found = {d.name for d, _ in SkillRegistry._iter_skill_dirs(tmp_path / "builtin")}
-    assert found == {"foo"}
+    assert found == {"foo", "venv-skill", "package-skill"}
 
 
-def test_entry_cap_keeps_prior_catalog(tmp_path, monkeypatch):
-    reg = _registry(tmp_path, 3)
+def test_entry_cap_never_publishes_an_incomplete_catalog(tmp_path, monkeypatch):
+    reg = _registry(tmp_path, 1)
+    _mk(tmp_path / "builtin" / "z-nested", "deep")
+    with monkeypatch.context() as patch:
+        patch.setattr(SkillRegistry, "_MAX_SCAN_ENTRIES", 2)
+        initial = reg.revision()
+        assert reg.list_all() == []
+        assert reg._snapshot is None and reg._disk_signature is None
     before = reg.list_all()
-    assert len(before) == 3
-    monkeypatch.setattr(SkillRegistry, "_MAX_SCAN_ENTRIES", 1)
-    reg.invalidate_source("builtin")
-    assert len(reg.list_all()) == 3  # truncated scan does not drop skills
+    revision = reg.revision()
+    assert revision > initial
+    signature = reg._disk_signature
+    assert {meta.name for meta in before} == {"skill-0", "deep"}
+    _mk(tmp_path / "builtin" / "z-nested", "new")
+    with monkeypatch.context() as patch:
+        patch.setattr(SkillRegistry, "_MAX_SCAN_ENTRIES", 2)
+        assert reg.refresh(force=True) == revision
+        assert reg.list_all() is before
+        assert reg._disk_signature is signature
+    assert {meta.name for meta in reg.list_all()} == {"skill-0", "deep", "new"}
 
 
 def test_invalidate_cache_between_capture_and_publish_is_retried(tmp_path):
@@ -352,9 +372,10 @@ def test_invalidate_cache_between_capture_and_publish_is_retried(tmp_path):
     calls = []
 
     def racing(*a, **k):
-        if not calls:
+        if len(calls) < 5:
             calls.append(1)
-            _mk(tmp_path / "builtin", "late")
+            if len(calls) == 5:
+                _mk(tmp_path / "builtin", "late")
             reg.invalidate_cache()  # lands mid-rebuild
         return real_build(*a, **k)
 
@@ -363,7 +384,52 @@ def test_invalidate_cache_between_capture_and_publish_is_retried(tmp_path):
     assert "late" in names and reg._snapshot is not None
 
 
-def test_dangling_link_target_stays_tracked_and_recreation_flips_revision(tmp_path, monkeypatch):
+def test_capped_rebuild_does_not_return_an_invalidated_catalog(tmp_path, monkeypatch):
+    reg = _registry(tmp_path, 1)
+    _mk(tmp_path / "builtin" / "z-nested", "deep")
+    assert len(reg.list_all()) == 2
+    reg.invalidate_source("builtin")
+    monkeypatch.setattr(SkillRegistry, "_MAX_SCAN_ENTRIES", 2)
+    build = reg._build_meta
+
+    def invalidate(*args, **kwargs):
+        monkeypatch.setattr(reg, "_build_meta", build)
+        reg.invalidate_cache()
+        return build(*args, **kwargs)
+
+    monkeypatch.setattr(reg, "_build_meta", invalidate)
+    assert reg.list_all() == []
+    assert reg._snapshot is None
+
+
+def test_external_link_target_deletion_and_restoration_flip_polled_revision(tmp_path, monkeypatch):
+    from raven.memory_engine.skill_local.registry import _ChangeWatch
+
+    monkeypatch.setattr(_ChangeWatch, "active", property(lambda self: False))
+    reg = _registry(tmp_path, 1)
+    manual = _mk(tmp_path / "outside", "linked")
+    link = tmp_path / "builtin" / "linked"
+    _directory_link(link, manual.parent)
+    try:
+        assert {meta.name for meta in reg.list_all()} == {"skill-0", "linked"}
+        assert not reg._watch.active
+        first = reg.revision()
+        manual.unlink()
+        manual.parent.rmdir()
+        deleted = reg.revision()
+        assert deleted > first
+        assert {meta.name for meta in reg.list_all()} == {"skill-0"}
+        _mk(tmp_path / "outside", "linked")
+        assert reg.revision() > deleted
+        assert {meta.name for meta in reg.list_all()} == {"skill-0", "linked"}
+    finally:
+        if os.name == "nt":
+            link.rmdir()
+        else:
+            link.unlink()
+
+
+def test_dangling_file_link_target_stays_tracked(tmp_path, monkeypatch):
     stamps = {}
     real = tmp_path / "gone"
     link = tmp_path / "root" / "ln"

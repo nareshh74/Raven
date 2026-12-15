@@ -4164,6 +4164,7 @@ class TurnPathMixin:
             _admit.enter_turn(key)  # under the gate, before the load: recovery sees every origin
             _holder.append(_TurnLeave(_admit, key))
         session = self.sessions.get_or_create(key)
+        self._discard_skill_tracker(session.key)
 
         # Slash commands
         surface: SurfaceName = "cli"
@@ -4460,6 +4461,8 @@ class TurnPathMixin:
                 inbound_original=inbound_original,
                 trace_id=turn_trace_id,
             )
+        else:
+            self._discard_skill_tracker(session.key)
         question = session.messages[question_at:]
         self.sessions.save(session)
         self._commit_skill_tracker(session.key)  # only after the row is durable
@@ -5798,13 +5801,17 @@ class TurnPathMixin:
             else:
                 entry.pop(RUNTIME_CONTEXT_FIELD, None)
             _file_turn_scratch(entry, sent_scratch, slot_parts, recalled)
-            if role == "user" and isinstance(skill_context_block, str) and skill_context_block:
-                if not carries_runtime_context(replayed_form, skill_context_block):
-                    entry[SKILL_CONTEXT_FIELD] = skill_context_block
-                if reload_states and carries_runtime_context(content, skill_context_block):
-                    entry[SKILL_RELOAD_STATES] = reload_states
-            if role == "user" and reload_states and not carries_runtime_context(content, skill_context_block or ""):
-                self._discard_skill_tracker(session.key)  # reload block stripped: nothing delivered to commit
+            if role == "user":
+                if (
+                    isinstance(skill_context_block, str) and skill_context_block
+                    and carries_runtime_context(content, skill_context_block)
+                ):
+                    if not carries_runtime_context(replayed_form, skill_context_block):
+                        entry[SKILL_CONTEXT_FIELD] = skill_context_block
+                    if reload_states:
+                        entry[SKILL_RELOAD_STATES] = reload_states
+                elif reload_states:
+                    self._discard_skill_tracker(session.key)
             if stored is not None:
                 self._refile_stored_row(session, row_id, entry, stored)
                 continue

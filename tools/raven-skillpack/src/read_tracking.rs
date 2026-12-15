@@ -303,12 +303,35 @@ fn partial_read(input: &Value) -> bool {
             .any(|k| nonempty(input.get(*k)))
 }
 
-/// True when a skill-file read was rejected as partial evidence (ranged/native-limited or non-literal shell read).
-pub fn rejected_partial_read(tool: &str, input: Option<&Value>, home: &Path) -> bool {
+fn native_read_path(input: &Value, home: &Path) -> Option<PathBuf> {
+    ["file_path", "filePath", "path", "target"]
+        .iter()
+        .find_map(|key| input.get(*key).and_then(Value::as_str))
+        .and_then(|path| expand_path(path, false, "", home))
+}
+
+fn is_skill_read_path(path: PathBuf, cwd: &Path) -> bool {
+    let Ok(path) = cwd.join(path).canonicalize() else {
+        return false;
+    };
+    path.is_file() && path.parent().is_some_and(|parent| {
+        parent.ancestors().any(|root| {
+            let manual = root.join("SKILL.md");
+            manual.is_file() && (path_key(&path) == path_key(&manual)
+                || contained(&path, &root.join("references")))
+        })
+    })
+}
+
+/// True when a resolved skill manual or reference read was rejected as partial evidence.
+pub fn rejected_partial_read(tool: &str, input: Option<&Value>, payload: &Value, home: &Path) -> bool {
     let Some(input) = input else { return false };
+    let cwd = input.get("workdir").or_else(|| payload.get("cwd"))
+        .and_then(Value::as_str).map(Path::new).unwrap_or(Path::new("."));
     let tool = tool.to_lowercase();
     if matches!(tool.as_str(), "read" | "read_file" | "view") {
-        return partial_read(input);
+        return partial_read(input) && native_read_path(input, home)
+            .is_some_and(|path| is_skill_read_path(path, cwd));
     }
     if !matches!(
         tool.as_str(),
@@ -321,12 +344,23 @@ pub fn rejected_partial_read(tool: &str, input: Option<&Value>, home: &Path) -> 
     } else {
         &tool
     };
-    ["command", "cmd", "script"]
+    let Some(command) = ["command", "cmd", "script"]
         .iter()
         .find_map(|k| input.get(*k).and_then(Value::as_str))
-        .is_some_and(|c| {
-            c.to_lowercase().contains("skill.md") && shell_read_path(c, shell, home).is_none()
-        })
+    else {
+        return false;
+    };
+    if shell_read_path(command, shell, home).is_some() {
+        return false;
+    }
+    let Some(args) = words(command).or_else(|| words(command.split_once('|')?.0)) else {
+        return false;
+    };
+    args.first().is_some_and(|verb| matches!(verb.text.to_lowercase().as_str(),
+        "cat" | "type" | "get-content" | "gc" | "bat" | "head" | "tail" | "sed"
+    )) && args.iter().skip(1).filter(|word| !word.text.starts_with('-'))
+        .filter_map(|word| expand_path(&word.text, word.literal, shell, home))
+        .any(|path| is_skill_read_path(path, cwd))
 }
 
 pub fn mark_verified_read(
@@ -459,10 +493,7 @@ pub fn mark_verified_read(
         if partial_read(input) {
             return Ok(());
         }
-        ["file_path", "filePath", "path", "target"]
-            .iter()
-            .find_map(|k| input.get(*k).and_then(Value::as_str))
-            .and_then(|s| expand_path(s, false, "", &home))
+        native_read_path(input, &home)
     } else if matches!(
         tool.as_str(),
         "bash" | "sh" | "powershell" | "terminal" | "shell" | "exec_command" | "shell_command"
@@ -705,13 +736,23 @@ mod tests {
 
     #[test]
     fn partial_reads_are_flagged_rejected() {
-        let home = Path::new("/h");
-        let sh = serde_json::json!({"command":"head -n 20 /x/a/SKILL.md"});
-        assert!(rejected_partial_read("Bash", Some(&sh), home));
-        let rd = serde_json::json!({"file_path":"/x/SKILL.md","limit":20});
-        assert!(rejected_partial_read("Read", Some(&rd), home));
-        let full = serde_json::json!({"file_path":"/x/SKILL.md"});
-        assert!(!rejected_partial_read("Read", Some(&full), home));
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        std::fs::create_dir_all(home.join("reader/references")).unwrap();
+        std::fs::write(home.join("reader/SKILL.md"), "manual").unwrap();
+        std::fs::write(home.join("reader/references/guide.md"), "guide").unwrap();
+        std::fs::write(home.join("notes.md"), "notes").unwrap();
+        let payload = serde_json::json!({"cwd": home});
+        for (tool, input, rejected) in [
+            ("Bash", serde_json::json!({"command":"head -n 20 reader/references/guide.md"}), true),
+            ("Bash", serde_json::json!({"command":"cat reader/references/guide.md | head -n 20"}), true),
+            ("PowerShell", serde_json::json!({"command":"Get-Content 'reader/references/guide.md' -TotalCount 20"}), true),
+            ("Read", serde_json::json!({"file_path":"reader/SKILL.md","limit":20}), true),
+            ("Read", serde_json::json!({"file_path":"reader/SKILL.md"}), false),
+            ("Read", serde_json::json!({"file_path":"notes.md","limit":20}), false),
+        ] {
+            assert_eq!(rejected_partial_read(tool, Some(&input), &payload, home), rejected, "{input}");
+        }
     }
 
     #[test]

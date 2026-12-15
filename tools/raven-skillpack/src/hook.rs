@@ -83,6 +83,7 @@ pub fn handle_hook(
                                 .or_else(|| payload.get("args")),
                         )
                         .as_ref(),
+                        &payload,
                         &crate::sync::default_home_dir(),
                     ))
             {

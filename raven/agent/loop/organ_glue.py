@@ -409,7 +409,6 @@ class OrganGlueMixin:
         self, session_key: str, log_id: str | None, messages: list[dict[str, Any]],
         active_full_ids: Mapping[str, str] | frozenset[str] | None, snapshot: Any,
     ) -> None:
-        self._discard_skill_tracker(session_key)  # staging is per turn: never inherit an abandoned turn's
         if not isinstance(active_full_ids, Mapping) or not active_full_ids or not messages:
             return
         if messages[-1].get("role") != "user":
