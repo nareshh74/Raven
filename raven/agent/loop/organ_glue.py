@@ -32,6 +32,14 @@ from raven.session.refs import tool_result_view
 
 
 _REVOKED = "revoked"
+_RELOAD_RE = re.compile(r'<raven-skill-context\s+source="active_reload".*?</raven-skill-context>', re.DOTALL)
+
+
+def _message_texts(message: Mapping[str, Any]) -> list[str]:
+    content = message.get("content")
+    if isinstance(content, str):
+        return [content]
+    return [p["text"] for p in content or [] if isinstance(p, Mapping) and isinstance(p.get("text"), str)]
 
 
 class OrganGlueMixin:
@@ -417,10 +425,19 @@ class OrganGlueMixin:
         from raven.context_engine.runtime_context import SKILL_RELOAD_STATES
 
         visible = dict(active_full_ids)
+        history_blocks: dict[str, str] = {}
         for message in messages[:-1]:
             states = message.get(SKILL_RELOAD_STATES)
-            if message.get("role") == "user" and isinstance(states, Mapping):
-                visible.update(states)
+            if message.get("role") != "user" or not isinstance(states, Mapping):
+                continue
+            for text in _message_texts(message):
+                for block in _RELOAD_RE.findall(text):
+                    header = block.partition(">")[0]
+                    recorded = header.partition(' states="')[2].partition('"')[0].split("|")
+                    for skill_id, digest in states.items():
+                        if skill_id in active_full_ids and f"{skill_id}={digest}" in recorded:
+                            visible[skill_id] = digest
+                            history_blocks[skill_id] = block
         current = {}
         updates = []
         revoked = []
@@ -452,7 +469,7 @@ class OrganGlueMixin:
             )
             self._append_to_user_message_tail(messages, reload_block)
             messages[-1][SKILL_RELOAD_STATES] = current  # _save_turn files it only once confirmed (_commit_skill_tracker)
-        hist = {k: v for k, v in visible.items() if k in active_full_ids and v != active_full_ids[k] and k not in current}
+        hist = {skill_id: block for skill_id, block in history_blocks.items() if skill_id not in current}
         if reload_block or (getattr(self, "_skill_read_tracker", None) is not None and (absent or present)):
             # Staged, not applied: reload state reaches history only at commit (confirmed delivery), so the
             # opening save never files state for a block the model may not see.
@@ -468,21 +485,13 @@ class OrganGlueMixin:
         pending = self.__dict__.get("_pending_skill_tracker", {}).get(session_key)
         if pending is None:
             return
-        if pending[3] and not pending[2]:
-            # History-sourced state suppressed a reload: each skill counts only if a complete reload block
-            # naming exactly that digest reached the model (another skill's block must not vouch for it).
-            blocks = [
-                t for m in messages if m.get("role") == "user"
-                for t in [m.get("content") if isinstance(m.get("content"), str) else str(m.get("content"))]
-                if 'source="active_reload"' in t and "</raven-skill-context>" in t
-            ]
-            unseen = {k for k, v in pending[5].items() if not any(f"{k}={v}" in t for t in blocks)}
-            if unseen and len(unseen) == len(pending[5]):
-                self._discard_skill_tracker(session_key)
-                return
-            if unseen:
-                pending = (pending[0], [s for s in pending[1] if s.canonical_id not in unseen], *pending[2:])
-                self.__dict__["_pending_skill_tracker"][session_key] = pending
+        # Every history-derived skill is validated on its own complete block, new reload or not: a skill whose
+        # block was stripped (wholly or to header + closing tag) is not delivered, so it must not turn resident.
+        texts_all = [t for m in messages if m.get("role") == "user" for t in _message_texts(m)]
+        unseen = {k for k, block in pending[5].items() if not any(block in t for t in texts_all)}
+        if unseen:
+            pending = (pending[0], [s for s in pending[1] if s.canonical_id not in unseen], *pending[2:])
+            self.__dict__["_pending_skill_tracker"][session_key] = pending
         if pending[2]:
             last = next((m for m in reversed(messages) if m.get("role") == "user"), None)
             content = last.get("content") if last else None

@@ -728,9 +728,9 @@ def test_history_validation_is_per_skill():
     for k in "xy":
         tracker.mark_read(k, session_key="s", canonical_id=k, content_digest="A")
     live = {k: ns(content_digest=v, canonical_id=k, name=k, body="b") for k, v in {"x": "B", "y": "C"}.items()}
-    rows = [{"role": "user", "content": "1", SKILL_RELOAD_STATES: {"x": "B"}},
-            {"role": "user", "content": "2", SKILL_RELOAD_STATES: {"y": "C"}}]
-    kept = {"role": "user", "content": '<raven-skill-context source="active_reload" states="x=B">\nx\n</raven-skill-context>'}
+    rows = [{"role": "user", "content": "1" + _blk("x", "B"), SKILL_RELOAD_STATES: {"x": "B"}},
+            {"role": "user", "content": "2" + _blk("y", "C"), SKILL_RELOAD_STATES: {"y": "C"}}]
+    kept = {"role": "user", "content": _blk("x", "B")}
     msg = {"role": "user", "content": "go"}
     host._append_active_skill_changes("s", "log", [*rows, msg], {"x": "A", "y": "A"}, ns(by_canonical_id=live))
     host._settle_skill_tracker("s", [kept, msg])  # y's row was pruned by a strategy
@@ -815,31 +815,186 @@ def test_replaced_root_and_missed_notification_are_detected(tmp_path):
     w = _watch(K(), tmp_path)
     now = [0.0]
     w._clock = lambda: now[0]
-    w._reconcile_at = w._clock() + w._RECONCILE_SECONDS
+    w._reconcile_at = w._id_check_at = w._clock() + w._RECONCILE_SECONDS
     w.arm([str(root)])
     assert w.poll([str(root)]) is False
     assert w.reconcile_due() is False
     now[0] += w._RECONCILE_SECONDS + 1  # (b) periodic reconcile fires once per interval
     assert w.reconcile_due() is True and w.reconcile_due() is False
     ident = w._ids[w._norm(str(root))]
+    w._id_check_at = w._clock() + w._RECONCILE_SECONDS  # identity cadence starts fresh
     shutil.rmtree(root)
     root.mkdir()
-    if w._identity(str(root)) != ident:  # (a) replaced at the same path
+    if w._identity(str(root)) != ident:  # (a) replaced at the same path; checked on the reconcile cadence
+        assert w.poll([str(root)]) is False  # hot path does no stat
+        now[0] += w._RECONCILE_SECONDS + 1
         assert w.poll([str(root)]) is True
 
 
-def test_transient_read_failure_is_retried_without_stamp_change(tmp_path, monkeypatch):
+def _blk(k, v, body="body"):
+    return f'<raven-skill-context source="active_reload" states="{k}={v}">\nsup\n{body}\n</raven-skill-context>'
+
+
+def _two_hist(host, ns, tracker):
+    for k in ("a", "b"):
+        tracker.mark_read(k, session_key="s", canonical_id=k, content_digest="1")
+    live = {k: ns(content_digest=v, canonical_id=k, name=k, body="b") for k, v in {"a": "A2", "b": "B2"}.items()}
+    rows = [{"role": "user", "content": "h" + _blk("a", "A2", "A-BODY"), SKILL_RELOAD_STATES: {"a": "A2"}}]
+    msg = {"role": "user", "content": "go"}
+    return live, rows, msg
+
+
+def test_history_a2_stripped_while_new_b2_kept_commits_only_b2():
+    host, ns = _host()
+    tracker = host._skill_read_tracker = SkillReadTracker()
+    live, rows, msg = _two_hist(host, ns, tracker)
+    host._append_active_skill_changes("s", "log", [*rows, msg], {"a": "1", "b": "1"}, ns(by_canonical_id=live))
+    final = [{"role": "user", "content": "h"}, msg]  # hook stripped A2's row, new B2 block stays on msg
+    host._settle_skill_tracker("s", final)
+    res = tracker.resident_keys(session_key="s")
+    assert ("b", "B2") in res and ("a", "A2") not in res
+
+
+def test_history_a2_body_stripped_leaving_header_and_close_does_not_commit():
+    host, ns = _host()
+    tracker = host._skill_read_tracker = SkillReadTracker()
+    live, rows, msg = _two_hist(host, ns, tracker)
+    host._append_active_skill_changes("s", "log", [*rows, msg], {"a": "1", "b": "1"}, ns(by_canonical_id=live))
+    hollow = {"role": "user", "content": "h" + _blk("a", "A2", "")}
+    host._settle_skill_tracker("s", [hollow, msg])
+    assert ("a", "A2") not in tracker.resident_keys(session_key="s")
+
+
+def test_opening_save_strips_unconfirmed_reload_from_display_and_wire(tmp_path):
+    from datetime import datetime
+    from types import SimpleNamespace as N
+
+    from raven.agent.loop.turn_path import TurnPathMixin
+    from raven.context_engine.runtime_context import WIRE_CONTENT_FIELD
+    from raven.session.manager import SessionManager
+
+    host, _ = _host()
+    live = {"a": N(content_digest="B", canonical_id="a", name="a", body="b")}
+    saver = N(_now_fn=datetime.now, _discard_skill_tracker=host._discard_skill_tracker)
+    saver.__dict__.update(host.__dict__)
+    saver._refile_stored_row = lambda *a: TurnPathMixin._refile_stored_row(saver, *a)
+    session = SessionManager(tmp_path).get_or_create("s")
+    msg = {"role": "user", "content": "go"}
+    host._append_active_skill_changes("s", "log", [msg], {"a": "A"}, N(by_canonical_id=live))
+    assert "active_reload" in msg["content"] or "active_reload" in str(msg.get("_skill_context"))
+    TurnPathMixin._save_turn(saver, session, [msg], 0)  # turn 1 fails before delivery
+    row = session.messages[-1]
+    assert "active_reload" not in str(row.get("content"))
+    assert "active_reload" not in str(row.get(WIRE_CONTENT_FIELD))
+    assert "active_reload" in str(msg.get("content")) + str(msg.get("_skill_context"))  # live message untouched
+
+
+def _reg_with_clock(tmp_path, n=1):
+    reg = _registry(tmp_path, n)
+    now = [1000.0]
+    reg._clock = lambda: now[0]
+    return reg, now
+
+
+def test_transient_oserror_retried_with_backoff_past_three_failures(tmp_path, monkeypatch):
     from raven.memory_engine.skill_local import registry as R
 
-    reg = _registry(tmp_path, 1)
+    reg, now = _reg_with_clock(tmp_path)
     real = R.build_skill_meta
-    calls = []
+    fails = [0]
+    lock = [True]
 
-    def flaky(*a, **k):
-        calls.append(1)
-        return None if len(calls) == 1 else real(*a, **k)
+    def flaky(*a, transient=None, **k):
+        if lock[0]:
+            fails[0] += 1
+            transient.append(True)
+            return None
+        return real(*a, **k)
 
     monkeypatch.setattr(R, "build_skill_meta", flaky)
     assert reg.list_all() == []
-    reg.revision()
+    for _ in range(6):  # more than 3 failures, stat unchanged
+        now[0] += 40
+        reg.list_all()
+    assert fails[0] > 3
+    lock[0] = False
+    now[0] += 40
     assert len(reg.list_all()) == 1
+
+
+def test_transient_scandir_error_keeps_catalog_then_recovers(tmp_path, monkeypatch):
+    reg, now = _reg_with_clock(tmp_path, 2)
+    assert len(reg.list_all()) == 2
+    real = os.scandir
+    broken = [True]
+
+    def scandir(p):
+        if broken[0] and "builtin" in str(p):
+            raise PermissionError("busy")
+        return real(p)
+
+    monkeypatch.setattr(os, "scandir", scandir)
+    reg.invalidate_source("builtin")
+    reg.refresh(force=True)
+    assert len(reg.list_all()) == 2  # prior skills stay visible
+    broken[0] = False
+    now[0] += 40
+    assert len(reg.list_all()) == 2
+    assert reg._scan_retry_at is None
+
+
+def test_deleting_unreadable_skill_stops_rescans(tmp_path, monkeypatch):
+    from raven.memory_engine.skill_local import registry as R
+
+    reg, now = _reg_with_clock(tmp_path, 2)
+    real = R.build_skill_meta
+    target = str(tmp_path / "builtin" / "skill-0")
+
+    def flaky(skill_dir, *a, transient=None, **k):
+        if str(skill_dir) == target:
+            transient.append(True)
+            return None
+        return real(skill_dir, *a, **k)
+
+    monkeypatch.setattr(R, "build_skill_meta", flaky)
+    reg.list_all()
+    assert reg._unread
+    import shutil
+
+    shutil.rmtree(target)
+    now[0] += 40
+    reg.list_all()
+    now[0] += 40
+    rev = reg.revision()
+    for _ in range(3):
+        now[0] += 40
+        assert reg.revision() == rev
+    assert not reg._unread
+
+
+def test_concurrent_revision_and_rebuild_with_unread_entries(tmp_path):
+    reg, now = _reg_with_clock(tmp_path)
+    reg.list_all()
+    errors = []
+
+    def churn():
+        try:
+            for i in range(300):
+                with reg._lock:
+                    reg._unread[f"p{i}"] = (1, 1e18)
+                with reg._lock:
+                    reg._unread.pop(f"p{i}", None)
+        except Exception as exc:
+            errors.append(exc)
+
+    def reader():
+        try:
+            for _ in range(300):
+                reg.revision()
+        except Exception as exc:
+            errors.append(exc)
+
+    with ThreadPoolExecutor(4) as pool:
+        for f in [pool.submit(churn), pool.submit(reader), pool.submit(reader)]:
+            f.result()
+    assert not errors

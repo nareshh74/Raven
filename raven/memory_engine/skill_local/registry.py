@@ -156,16 +156,22 @@ def build_skill_meta(
     source: str,
     *,
     always_enabled: bool = True,
+    transient: list[bool] | None = None,
 ) -> SkillMeta | None:
     """Read ``<skill_dir>/SKILL.md`` into a :class:`SkillMeta`.
 
     Returns ``None`` when the file is missing or unreadable (including a
-    non-UTF-8 body), so one broken skill never hides its siblings.
+    non-UTF-8 body), so one broken skill never hides its siblings. ``transient``
+    receives ``True`` when the failure was an ``OSError`` (a sharing lock may clear).
     """
     skill_file = skill_dir / "SKILL.md"
     try:
         body = skill_file.read_text(encoding="utf-8")
-    except (OSError, UnicodeDecodeError):
+    except UnicodeDecodeError:
+        return None
+    except OSError:
+        if transient is not None:
+            transient.append(True)
         return None
 
     frontmatter, content = parse_frontmatter(body, line_fallback=True, preserve_body_whitespace=True)
@@ -247,6 +253,9 @@ def build_skill_meta(
     )
 
 
+_VANISHED = (FileNotFoundError, NotADirectoryError)  # a path that is gone is a complete answer
+
+
 class _ChangeWatch:
     _RETRY_SECONDS = 60.0
     _RECONCILE_SECONDS = 30.0  # notifications can be missed (remote shares): stat-check this often
@@ -261,7 +270,7 @@ class _ChangeWatch:
         self._failed: dict[str, float] = {}
         self._ids: dict[str, tuple[int, int] | None] = {}
         self._clock = time.monotonic
-        self._reconcile_at = self._clock() + self._RECONCILE_SECONDS
+        self._reconcile_at = self._id_check_at = self._clock() + self._RECONCILE_SECONDS
         self._guard = threading.RLock()  # poll runs outside _refresh_lock: serialize against arm/close
         self._k32 = None
         if os.name == "nt":
@@ -348,15 +357,18 @@ class _ChangeWatch:
         with self._guard:
             if {self._norm(r) for r in roots} != set(self._handles):
                 return True
-            now = time.monotonic()
+            now = self._clock()
+            check_ids = now >= self._id_check_at
+            if check_ids:
+                self._id_check_at = now + self._RECONCILE_SECONDS
             for root, handle in self._handles.items():
                 if root in self._failed:
                     if now >= self._failed[root]:  # bounded retry, then back off again in arm()
                         return True
                 elif not handle:
-                    if os.path.isdir(root):  # root appeared since arm
+                    if check_ids and os.path.isdir(root):  # root appeared since arm
                         return True
-                elif self._identity(root) != self._ids.get(root):  # replaced at the same path: handle watches the old dir
+                elif check_ids and self._identity(root) != self._ids.get(root):  # replaced at the same path: handle watches the old dir
                     return True
                 elif self._k32.WaitForSingleObject(handle, 0) in (0, 0xFFFFFFFF):  # signalled, or WAIT_FAILED: rescan + rearm
                     return True
@@ -369,7 +381,10 @@ class SkillRegistry:
     Two-layer discovery: ``workspace/skills/`` takes precedence over the
     packaged ``builtin`` directory when names collide.
     """
-    _READ_RETRIES = 3
+    _BACKOFF_CAP = 30.0
+
+    def _backoff(self, fails: int) -> float:
+        return min(2.0 ** (fails - 1), self._BACKOFF_CAP)
 
     def __init__(
         self,
@@ -415,7 +430,12 @@ class SkillRegistry:
         # Held (never with ``_lock``) while a rebuild does disk I/O, so readers
         # of the published snapshot never wait on the disk.
         self._refresh_lock = threading.Lock()
-        self._unread: dict[str, int] = {}  # path -> failed reads; retried while < _READ_RETRIES
+        self._clock = time.monotonic
+        # path -> (failed reads, next retry time); every access holds _lock
+        self._unread: dict[str, tuple[int, float]] = {}
+        self._scan_fails = 0
+        self._scan_retry_at: float | None = None  # transient directory error: retry then
+        self._force_bump = False
         # Immutable (metas, by_full_key, by_name) triple, swapped atomically.
         self._snapshot: tuple[list[SkillMeta], dict, dict] | None = None
         self._disk_signature: dict[str, tuple[int, ...] | None] | None = None
@@ -461,11 +481,21 @@ class SkillRegistry:
         return self.refresh()
 
     def _poll_dirty(self) -> bool:
-        if self._disk_dirty or self._disk_signature is None:
+        if self._disk_dirty:
             return True
-        if any(n < self._READ_RETRIES for n in self._unread.values()):
-            self._disk_dirty = True  # a read failed on an unchanged stamp: rescan so it is retried
-            return True
+        now = self._clock()
+        with self._lock:
+            if self._scan_retry_at is not None and now < self._scan_retry_at:
+                return False
+            if self._disk_signature is None:
+                return True
+            # a read/scan failed on unchanged stamps: rescan once its backoff window has elapsed
+            if any(due <= now for _, due in self._unread.values()) or (
+                self._scan_retry_at is not None and self._scan_retry_at <= now
+            ):
+                self._force_bump = True
+                self._disk_dirty = True
+                return True
         roots = [str(root) for root, _, _ in self._layers()]
         if (self._watch.active and self._watch.poll(roots)) or any(
             self._file_stamp(path) != stamp for path, stamp in self._linked_stamps.items()
@@ -503,11 +533,12 @@ class SkillRegistry:
             directories: dict[str, tuple[int, ...] | None] = {}
             linked: dict[str, tuple[int, ...] | None] = {}
             trunc: list[bool] = []
+            errs: list[bool] = []
             for root, _, _ in self._layers():
                 for directory, _ in self._iter_skill_dirs(
                     root, max_depth=self._scan_max_depth, directory_stamps=directories,
                     linked_stamps=linked,
-                    truncated=trunc,
+                    truncated=trunc, errors=errs,
                 ):
                     path = str(directory / "SKILL.md")
                     stamp = self._file_stamp(path)
@@ -519,7 +550,20 @@ class SkillRegistry:
                         log.warning("Skill revision scan hit the entry cap; keeping the previous revision")
                     self._disk_dirty = True
                     return self._disk_revision
-                retry = any(n < self._READ_RETRIES for n in self._unread.values())
+                now = self._clock()
+                if errs:
+                    self._scan_fails += 1
+                    self._scan_retry_at = now + self._backoff(self._scan_fails)
+                    log.warning("Skill scan hit a transient directory error; keeping the previous catalog")
+                    return self._disk_revision
+                else:
+                    self._scan_fails, self._scan_retry_at = 0, None
+                    for path in [p for p in self._unread if p not in signature]:
+                        del self._unread[path]  # deleted skills stop forcing rescans
+                retry, self._force_bump = self._force_bump, False
+                for path, (n, due) in list(self._unread.items()):
+                    if due <= now:
+                        self._unread[path] = (n, now + self._backoff(n))
                 if signature != self._disk_signature or retry:
                     self._snapshot = None
                     self._disk_metas = {
@@ -659,6 +703,8 @@ class SkillRegistry:
                     snap = self._snapshot
                     if snap is not None and not self._dirty_sources:
                         return snap
+                    if self._scan_retry_at is not None and self._clock() < self._scan_retry_at:
+                        return self._last_complete or ([], {}, {})
                     dirty = self._dirty_sources.copy()
                     generation = self._disk_revision
                 built = self._build_snapshot(snap, dirty, generation)
@@ -674,6 +720,7 @@ class SkillRegistry:
     def _build_snapshot(self, snap, dirty_sources: dict[str, int], generation: int):
         """Return a complete catalog (if available), or ``None`` to retry after invalidation."""
         truncated: list[bool] = []
+        scan_errors: list[bool] = []
         _metas_cache = snap[0] if snap is not None else None
         _dirty_sources = dirty_sources
         # Carry over still-valid cached entries (i.e. sources NOT in
@@ -698,13 +745,14 @@ class SkillRegistry:
         # Walk layers: workspace → extra_dirs (list order) → builtin.
         # R1: later extra_dirs override earlier on name collision.
         for root, layer_label, layer_always_enabled in self._layers():
-            if root is None or not root.exists():
+            if root is None:
                 continue
             for skill_dir, source in self._iter_skill_dirs(
                 root,
                 default_source=layer_label,
                 max_depth=self._scan_max_depth,
                 truncated=truncated,
+                errors=scan_errors,
             ):
                 if wanted_dirty is not None and source not in wanted_dirty:
                     continue
@@ -764,6 +812,11 @@ class SkillRegistry:
         with self._lock:
             if self._disk_revision != generation:
                 return None
+            if scan_errors:
+                self._scan_fails += 1
+                self._scan_retry_at = self._clock() + self._backoff(self._scan_fails)
+                log.warning("Skill scan hit a transient directory error; serving the last complete catalog")
+                return self._last_complete or ([], {}, {})
             if truncated:
                 if self._last_complete is not None:
                     log.warning("Skill scan hit the entry cap; serving the last complete catalog")
@@ -859,6 +912,7 @@ class SkillRegistry:
         directory_stamps: dict[str, tuple[int, ...] | None] | None = None,
         linked_stamps: dict[str, tuple[int, ...] | None] | None = None,
         truncated: list[bool] | None = None,
+        errors: list[bool] | None = None,
     ):
         """Yield ``(skill_dir, source)`` pairs from a bounded walk for ``SKILL.md``.
 
@@ -912,9 +966,13 @@ class SkillRegistry:
                                 elif linked_stamps is not None and (entry.is_symlink() or entry.is_junction()):
                                     linked_stamps[entry.path] = None  # dangling dir link
                                     linked_stamps[os.path.realpath(entry.path)] = None
-                            except OSError:
+                            except OSError as exc:
+                                if errors is not None and not isinstance(exc, _VANISHED):
+                                    errors.append(True)
                                 continue
-                except OSError:
+                except OSError as exc:
+                    if errors is not None and not isinstance(exc, _VANISHED):
+                        errors.append(True)  # access error, not a vanished path: the walk is incomplete
                     continue
                 nxt.extend((path, top or name, linked) for name, path, linked in sorted(children))
             level = nxt
@@ -939,7 +997,8 @@ class SkillRegistry:
         path = str(skill_dir / "SKILL.md")
         stamp = self._file_stamp(path)
         if stamp is None:
-            self._unread.pop(path, None)
+            with self._lock:
+                self._unread.pop(path, None)
             return None
         key = (path, source, always_enabled)
         with self._lock:
@@ -947,12 +1006,17 @@ class SkillRegistry:
             cached = self._disk_metas.get(key)
         if cached is not None and cached[0] == stamp:
             return cached[1]
-        meta = build_skill_meta(skill_dir, source, always_enabled=always_enabled)
+        transient: list[bool] = []
+        meta = build_skill_meta(skill_dir, source, always_enabled=always_enabled, transient=transient)
         with self._lock:
-            if meta is None:
-                # Possibly a transient read failure (sharing lock): never cache it against the stamp, and
-                # let a bounded number of rescans retry without the file changing.
-                self._unread[path] = self._unread.get(path, 0) + 1
+            if meta is None and transient:
+                # Sharing lock or similar: not cached against the stamp, retried on a capped backoff.
+                n = self._unread.get(path, (0, 0.0))[0] + 1
+                self._unread[path] = (n, self._clock() + self._backoff(n))
+            elif meta is None:
+                self._unread.pop(path, None)  # permanent (decode) failure: the stamp caches it
+                if self._disk_revision == generation:
+                    self._disk_metas[key] = (stamp, None)
             else:
                 self._unread.pop(path, None)
                 if self._disk_revision == generation:

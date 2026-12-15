@@ -435,7 +435,18 @@ def _digest_form(value: Any) -> Any:
     return value
 
 
-_RELOAD_BLOCK = __import__("re").compile(r'<raven-skill-context\s+source="active_reload".*?</raven-skill-context>', __import__("re").DOTALL)
+_RELOAD_BLOCK = __import__("re").compile(
+    r'\n*<raven-skill-context\s+source="active_reload".*?</raven-skill-context>', __import__("re").DOTALL
+)
+
+
+def _drop_reload(value: Any) -> Any:
+    if isinstance(value, str):
+        return _RELOAD_BLOCK.sub("", value)
+    if isinstance(value, list):
+        return [{**p, "text": _RELOAD_BLOCK.sub("", p["text"])} if isinstance(p, dict) and isinstance(p.get("text"), str)
+                else p for p in value]
+    return value
 
 
 def _row_digest(entry: dict[str, Any]) -> str:
@@ -5792,12 +5803,16 @@ class TurnPathMixin:
                     # rewrite a multimodal question as text and lose the
                     # placeholder.
                     inbound_filed[row_id] = entry.get("content")
+            confirmed = self.__dict__.get("_confirmed_reload", {}).get(session.key) == reload_states
             if restored is not None:
                 # Back to the display form now that the sent form is read: the
                 # wire body above is the live row's, so restoring first would
                 # leave nothing for it to be read from on a string inbound.
                 entry["content"] = restored
                 entry.pop(ATTACHMENT_NOTES_KEY, None)
+            if role == "user" and reload_states and not confirmed:
+                wire_content = _drop_reload(wire_content)
+                entry["content"] = _drop_reload(entry["content"])
             _file_wire_content(entry, wire_content)
             # Filed beside the user's words only when the model saw the block
             # and the form that will replay does not already carry it. A hook
@@ -5820,7 +5835,6 @@ class TurnPathMixin:
                     surviving_skill_blocks(content, skill_context_block)
                     if isinstance(skill_context_block, str) and skill_context_block else ""
                 )
-                confirmed = self.__dict__.get("_confirmed_reload", {}).get(session.key) == reload_states
                 if reload_states and not confirmed and kept:
                     # staged, not yet delivered: neither the reload body nor its state is filed (opening save)
                     kept = _RELOAD_BLOCK.sub("", kept).strip()
