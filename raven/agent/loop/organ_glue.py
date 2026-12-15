@@ -177,7 +177,7 @@ class OrganGlueMixin:
         # Invalidate per-session SkillRouter if /clear minted a new log_id.
         router_cache = getattr(self, "_session_skill_routers", None)
         if isinstance(router_cache, dict) and session_key in router_cache:
-            cached_log_id, _ = router_cache[session_key]
+            cached_log_id = router_cache[session_key][0]
             if cached_log_id != log_id:
                 router_cache.pop(session_key, None)
 
@@ -340,22 +340,24 @@ class OrganGlueMixin:
         active_full_ids: frozenset[str] | None = None,
         ignore_switch: bool = False,
     ) -> Any:
-        """Return the immutable per-session SkillRouter, invalidated on ``log_id`` change."""
+        """Return a SkillRouter snapshot for the current log and catalog revision."""
         if not ignore_switch and not getattr(self, "_turn_skill_router_enabled", True):
             return None
         cache = getattr(self, "_session_skill_routers", None)
         if cache is None:
             cache = {}
             self._session_skill_routers = cache
-        cached = cache.get(session_key)
-        if cached is not None:
-            cached_log_id, cached_router = cached
-            if log_id is None or cached_log_id == log_id:
-                return cached_router
         skills_catalog = getattr(getattr(self, "context", None), "skills", None)
         registry = getattr(skills_catalog, "registry", None)
         if registry is None:
             return None
+        revision_fn = getattr(registry, "revision", None)
+        revision = revision_fn() if callable(revision_fn) else None
+        cached = cache.get(session_key)
+        if cached is not None:
+            cached_log_id, cached_router, cached_revision = cached
+            if (log_id is None or cached_log_id == log_id) and cached_revision == revision:
+                return cached_router
         from raven.agent.skills.router import SkillRouter, build_session_snapshot
 
         metas = registry.list_all()
@@ -384,7 +386,7 @@ class OrganGlueMixin:
             blocked_names=blocked,
         )
         router = SkillRouter(snapshot)
-        cache[session_key] = (log_id, router)
+        cache[session_key] = (log_id, router, revision)
         return router
 
     @staticmethod
@@ -846,10 +848,12 @@ class OrganGlueMixin:
         cache = getattr(self, "_v2_skill_snapshots", None)
         if cache is None:
             cache = self._v2_skill_snapshots = {}
+        catalog = getattr(getattr(self, "context", None), "skills", None)
+        registry = getattr(catalog, "registry", None)
+        revision_fn = getattr(registry, "revision", None)
+        revision = revision_fn() if callable(revision_fn) else None
         cached = cache.get(session_key)
-        if cached is None or cached[0] != log_id:
-            catalog = getattr(getattr(self, "context", None), "skills", None)
-            registry = getattr(catalog, "registry", None)
+        if cached is None or cached[0] != log_id or cached[2] != revision:
             if registry is None and type(self)._get_session_skill_router is not OrganGlueMixin._get_session_skill_router:
                 legacy_router = self._get_session_skill_router(
                     session_key, log_id=log_id, active_full_ids=active_full_ids,
@@ -862,7 +866,7 @@ class OrganGlueMixin:
                 specialist_id=getattr(getattr(self, "memory_config", None), "agent_id", None),
                 blocked_names=getattr(catalog, "blocklist", ()) or (),
             )
-            cache[session_key] = (log_id, snapshot)
+            cache[session_key] = (log_id, snapshot, revision)
         else:
             snapshot = cached[1]
         if active_full_ids is not None:

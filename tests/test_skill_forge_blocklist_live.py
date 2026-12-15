@@ -104,3 +104,31 @@ def test_pack_created_after_catalog_start_is_reloaded(tmp_path: Path, monkeypatc
     (pack / "codeword" / "SKILL.md").unlink()
     clock[0] += 5.0
     assert catalog.pool.search("codeword") == []
+
+
+def test_catalog_listing_checks_availability_without_per_skill_lookups(tmp_path: Path, monkeypatch) -> None:
+    workspace = tmp_path / "workspace"
+    for index in range(20):
+        _write_skill(workspace / "skills", f"probe-{index}")
+    catalog = LocalSkillCatalog(
+        workspace, builtin_skills_dir=tmp_path / "no-builtin", start_watcher=False,
+    )
+    monkeypatch.delenv("RAVEN_TEST_MISSING_REQUIREMENT", raising=False)
+    unavailable = catalog.registry.get("probe-0")
+    unavailable.requires = {"env": ["RAVEN_TEST_MISSING_REQUIREMENT"]}
+    unavailable.always = True
+    calls = []
+    original = catalog.registry.get
+
+    def get(*args, **kwargs):
+        calls.append(args)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(catalog.registry, "get", get)
+    assert len(catalog.list_skills()) == 19
+    assert len(catalog.list_skills(filter_unavailable=False)) == 20
+    assert catalog.get_always_skills() == []
+    summary = catalog.build_skills_summary()
+    assert '<skill available="false">' in summary
+    assert "ENV: RAVEN_TEST_MISSING_REQUIREMENT" in summary
+    assert calls == []

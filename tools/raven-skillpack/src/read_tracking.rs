@@ -1,6 +1,6 @@
 //! Conservative post-execution read evidence; never evaluates a shell command.
 
-use crate::catalog::{contained, default_roots, path_key, search};
+use crate::catalog::{contained, default_roots, path_key, search, search_read_candidates};
 use crate::ledger::Ledger;
 use crate::sync::default_home_dir;
 use crate::types::ReleaseManifest;
@@ -28,29 +28,6 @@ fn has_failure(value: &Value) -> bool {
                         .and_then(Value::as_str)
                         .is_some_and(|s| !matches!(s, "ok" | "success" | "completed"))
                 })
-                || [
-                    "result",
-                    "tool_response",
-                    "textResultForLlm",
-                    "text_result_for_llm",
-                    "output",
-                    "content",
-                ]
-                .iter()
-                .any(|k| {
-                    map.get(*k).and_then(Value::as_str).is_some_and(|s| {
-                        let parsed = serde_json::from_str::<Value>(s).ok();
-                        has_failure(parsed.as_ref().unwrap_or(&Value::String(s.to_owned())))
-                    })
-                })
-                || map
-                    .values()
-                    .any(|v| matches!(v, Value::Object(_) | Value::Array(_)) && has_failure(v))
-        }
-        Value::Array(a) => a.iter().any(has_failure),
-        Value::String(text) => {
-            let text = text.trim_start().to_ascii_lowercase();
-            text.starts_with("error:") || text.starts_with("<tool_use_error>")
         }
         _ => false,
     }
@@ -65,6 +42,9 @@ pub fn succeeded(runtime: &str, event: &str, payload: &Value) -> bool {
             return false;
         };
         if extra.get("status").and_then(Value::as_str) != Some("ok") {
+            return false;
+        }
+        if has_failure(extra) {
             return false;
         }
         return extra.get("result").is_some_and(|r| {
@@ -86,10 +66,6 @@ pub fn succeeded(runtime: &str, event: &str, payload: &Value) -> bool {
     let Some(result) = result else {
         return false;
     };
-    let parsed = result
-        .as_str()
-        .and_then(|s| serde_json::from_str::<Value>(s).ok());
-    let result = parsed.as_ref().unwrap_or(result);
     if has_failure(result) {
         return false;
     }
@@ -111,10 +87,17 @@ pub fn succeeded(runtime: &str, event: &str, payload: &Value) -> bool {
             .unwrap_or("");
         if matches!(tool, "Bash" | "exec_command" | "shell_command") {
             return result.get("exit_code").and_then(Value::as_i64) == Some(0)
+                || result.get("exitCode").and_then(Value::as_i64) == Some(0)
                 || result.as_str().is_some_and(|text| {
-                    text.lines().take(6).any(|line| {
-                        matches!(line.trim(), "Process exited with code 0" | "Exit code: 0")
-                    })
+                    text.lines()
+                        .take(6)
+                        .map(str::trim)
+                        .take_while(|line| !matches!(*line, "Output:" | "Final output:"))
+                        .find_map(|line| {
+                            line.strip_prefix("Process exited with code ")
+                                .or_else(|| line.strip_prefix("Exit code: "))
+                        })
+                        == Some("0")
                 });
         }
         if result.as_str().is_some_and(|text| !text.trim().is_empty()) {
@@ -352,10 +335,7 @@ pub fn mark_verified_read(
     let reference = (tool == "skill_view")
         .then(|| input.get("file_path").and_then(Value::as_str))
         .flatten();
-    if tool == "skill_view" && reference.is_some_and(|rel| rel != "SKILL.md") && skill_dir.is_none()
-    {
-        return Ok(());
-    }
+    let mut resolved_dir = None;
     if native && skill_dir.is_none() {
         let Some(raw) = ["skill", "name", "skill_name", "skill_id", "id"]
             .iter()
@@ -369,9 +349,7 @@ pub fn mark_verified_read(
         let short = norm.rsplit([':', '/']).next().unwrap_or(&norm);
         let roots = default_roots(&home, &cwd, runtime, extra_dirs);
         let mut skills = release.skills.clone();
-        if let Ok(found) = search(db, &roots, short) {
-            skills.extend(found);
-        }
+        skills.extend(search_read_candidates(db, &roots, short)?);
         skills.retain(|skill| {
             let dir_match = Path::new(&skill.source_dir)
                 .file_name()
@@ -394,45 +372,53 @@ pub fn mark_verified_read(
         {
             return Ok(());
         }
-        let mut ledger = Ledger::open_hook(db)?;
-        let residency = ledger.list_residency(runtime, session)?;
-        let mut marked = std::collections::HashSet::new();
-        for skill in skills {
-            let routed_id = residency
-                .iter()
-                .find(|r| {
-                    r.pack_digest == release.pack_digest
-                        && r.content_digest == skill.sha256
-                        && (r.skill_id == skill.id || r.skill_id.ends_with(&format!("/{}", skill.id)))
-                })
-                .map(|r| r.skill_id.as_str())
-                .unwrap_or(&skill.id);
-            if !marked.insert(routed_id.to_string()) {
-                continue;
+        if reference.is_some_and(|rel| rel != "SKILL.md") {
+            resolved_dir = paths.into_iter().next();
+        } else {
+            let mut ledger = Ledger::open_hook(db)?;
+            let residency = ledger.list_residency(runtime, session)?;
+            let mut marked = std::collections::HashSet::new();
+            for skill in skills {
+                let routed_id = residency
+                    .iter()
+                    .find(|r| {
+                        r.pack_digest == release.pack_digest
+                            && r.content_digest == skill.sha256
+                            && (r.skill_id == skill.id || r.skill_id.ends_with(&format!("/{}", skill.id)))
+                    })
+                    .map(|r| r.skill_id.as_str())
+                    .unwrap_or(&skill.id);
+                if !marked.insert(routed_id.to_string()) {
+                    continue;
+                }
+                ledger.mark_ref_read(
+                    runtime,
+                    session,
+                    routed_id,
+                    "SKILL.md",
+                    Some(&release.pack_digest),
+                )?;
+                ledger.telemetry_with_ref(
+                    runtime,
+                    session,
+                    turn,
+                    "verified_read",
+                    routed_id,
+                    "skill_tool",
+                    None,
+                    0.0,
+                    "ok",
+                    "SKILL.md",
+                )?;
             }
-            ledger.mark_ref_read(
-                runtime,
-                session,
-                routed_id,
-                "SKILL.md",
-                Some(&release.pack_digest),
-            )?;
-            ledger.telemetry(
-                runtime,
-                session,
-                turn,
-                "verified_read",
-                routed_id,
-                "skill_tool",
-                None,
-                0.0,
-                "ok",
-            )?;
+            return Ok(());
         }
-        return Ok(());
     }
     let path = if native {
-        skill_dir.map(|dir| Path::new(dir).join(reference.unwrap_or("SKILL.md")))
+        skill_dir
+            .map(PathBuf::from)
+            .or(resolved_dir.clone())
+            .map(|dir| dir.join(reference.unwrap_or("SKILL.md")))
     } else if matches!(tool.as_str(), "read" | "read_file" | "view") {
         ["file_path", "filePath", "path", "target"]
             .iter()
@@ -467,6 +453,15 @@ pub fn mark_verified_read(
     };
     if !path.is_file() {
         return Ok(());
+    }
+    if native {
+        let root = skill_dir.map(PathBuf::from).or(resolved_dir);
+        let Some(root) = root.and_then(|dir| std::fs::canonicalize(dir).ok()) else {
+            return Ok(());
+        };
+        if !contained(&path, &root) {
+            return Ok(());
+        }
     }
     let roots = default_roots(&home, &cwd, runtime, extra_dirs);
     let mut skills = release.skills.clone();
@@ -523,16 +518,23 @@ pub fn mark_verified_read(
             &rel,
             Some(&release.pack_digest),
         )?;
-        ledger.telemetry(
+        ledger.telemetry_with_ref(
             runtime,
             session,
             turn,
             "verified_read",
             routed_id,
-            "read",
+            if native {
+                "skill_tool"
+            } else if is_manual {
+                "read"
+            } else {
+                "read_ref"
+            },
             None,
             0.0,
             "ok",
+            &rel,
         )?;
     }
     Ok(())
@@ -592,8 +594,8 @@ mod tests {
             json_value(r#"{"resultType":"denied"}"#),
             json_value(r#"{"resultType":"timeout"}"#),
             json_value(r#"{"resultType":"success","error":"failed"}"#),
-            json_value(r#"{"resultType":"success","textResultForLlm":"{\"exit_code\":1}"}"#),
-            json_value(r#"{"resultType":"success","textResultForLlm":"Error: denied"}"#),
+            json_value(r#"{"resultType":"success","exit_code":1}"#),
+            json_value(r#"{"resultType":"success","is_error":true}"#),
             Value::Null,
         ] {
             let payload = serde_json::json!({"toolResult":result});
@@ -609,6 +611,55 @@ mod tests {
             "post_tool_call",
             &serde_json::json!({"extra":{"status":"ok","result":"{\"exit_code\":3}"}})
         ));
+        assert!(!succeeded(
+            "codex",
+            "PostToolUse",
+            &serde_json::json!({
+                "tool_name":"exec_command",
+                "tool_response":"Process exited with code 1\nOutput:\nExit code: 0"
+            })
+        ));
+    }
+
+    #[test]
+    fn successful_read_content_is_not_a_failure_envelope() {
+        for content in ["Error: example error message", r#"{"status":"draft"}"#] {
+            for (runtime, event, result) in [
+                ("claude", "PostToolUse", serde_json::json!({
+                    "tool_response":{"exit_code":0,"output":content}
+                })),
+                ("codex", "PostToolUse", serde_json::json!({
+                    "tool_response":{"exit_code":0,"output":content}
+                })),
+                ("copilot", "postToolUse", serde_json::json!({
+                    "toolResult":{"resultType":"success","exit_code":0,
+                        "textResultForLlm":content,"content":{"status":"draft"}}
+                })),
+                ("hermes", "post_tool_call", serde_json::json!({
+                    "extra":{"status":"ok","result":serde_json::json!({
+                        "exit_code":0,"output":content
+                    }).to_string()}
+                })),
+                ("opencode", "tool.execute.after", serde_json::json!({
+                    "output":{"metadata":{},"output":content}
+                })),
+            ] {
+                let mut payload = serde_json::json!({
+                    "tool_name":"Bash","tool_input":{"command":"cat SKILL.md"}
+                });
+                payload.as_object_mut().unwrap().extend(result.as_object().unwrap().clone());
+                assert!(succeeded(runtime, event, &payload), "{runtime}: {content}");
+            }
+        }
+        for failure in [
+            serde_json::json!({"exit_code":1,"output":"Error: denied"}),
+            serde_json::json!({"exit_code":0,"is_error":true}),
+            serde_json::json!({"exit_code":0,"status":"failed"}),
+        ] {
+            assert!(!succeeded("claude", "PostToolUse", &serde_json::json!({
+                "tool_response":failure
+            })));
+        }
     }
 
     fn json_value(text: &str) -> Value {

@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable
 
 from raven.memory_engine.skill_local.local_pool import LocalPool
-from raven.memory_engine.skill_local.registry import SkillRegistry
+from raven.memory_engine.skill_local.registry import SkillRegistry, _check_requirements, _missing_requirements
 from raven.memory_engine.skill_local.types import SkillMeta
 from raven.skill_hub.policy import is_blocked, normalize_blocklist
 
@@ -322,7 +322,7 @@ class LocalSkillCatalog:
         """
         metas = self._registry.list_all()
         if filter_unavailable:
-            metas = [m for m in metas if self._registry.check_available(m.name, source=m.source)]
+            metas = [m for m in metas if _check_requirements(m.requires)]
         # One read for the whole listing, like ``_BlocklistRegistryView`` and
         # ``ext_list``: the reader re-reads the file on every ask, and a list
         # that mixed two answers would both cost N reads and hide a skill whose
@@ -368,7 +368,7 @@ class LocalSkillCatalog:
         all_always = [
             m
             for m in self._registry.list_all()
-            if m.always and not self._is_blocked(m.name) and self._registry.check_available(m.name, source=m.source)
+            if m.always and not self._is_blocked(m.name) and _check_requirements(m.requires)
         ]
         all_always.sort(key=self._always_sort_key)
         cap = int(getattr(self._config, "always_max", 5) or 5)
@@ -640,16 +640,13 @@ class LocalSkillCatalog:
         for m in metas:
             name_x = _escape_xml(m.name)
             desc_x = _escape_xml(m.description or m.name)
-            available = self._registry.check_available(m.name, source=m.source)
+            available = _check_requirements(m.requires)
             lines.append(f'  <skill available="{str(available).lower()}">')
             lines.append(f"    <name>{name_x}</name>")
             lines.append(f"    <description>{desc_x}</description>")
             lines.append(f"    <location>{m.path}</location>")
             if not available:
-                missing = self._registry.get_missing_requirements(
-                    m.name,
-                    source=m.source,
-                )
+                missing = _missing_requirements(m.requires)
                 if missing:
                     lines.append(f"    <requires>{_escape_xml(missing)}</requires>")
             lines.append("  </skill>")

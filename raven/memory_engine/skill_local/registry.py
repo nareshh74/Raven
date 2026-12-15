@@ -332,7 +332,7 @@ class SkillRegistry:
                     self.invalidate_cache()
                     self._disk_revision += 1
                 self._disk_signature = current
-                self._next_disk_check = now + 5.0
+                self._next_disk_check = time.monotonic() + 5.0
             return self._disk_revision
 
     def invalidate_cache(self) -> None:
