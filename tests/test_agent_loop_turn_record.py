@@ -1315,3 +1315,52 @@ async def test_real_closing_save_follows_what_the_last_provider_call_delivered(
     rows = [m for m in _reloaded(agent) if m.get("role") == "user"]
     if strip_on_second_call:  # the last call never delivered it: nothing of it may be filed
         assert not any("B2-BODY" in str(m) or "_skill_reload_states" in m for m in rows)
+    else:  # delivered: body and state filed on the live row
+        assert any("B2-BODY" in str(m) and m.get("_skill_reload_states") == {"b": "B2"} for m in rows)
+
+
+@pytest.mark.asyncio
+async def test_real_closing_save_keeps_current_reload_when_history_is_restored_on_a_copy(workspace, monkeypatch):
+    from types import SimpleNamespace
+
+    from raven.agent.tools.skill_gates import SkillReadTracker
+    from raven.context_engine.runtime_context import SKILL_RELOAD_STATES
+
+    provider = _ScriptProvider([LLMResponse(content="done", finish_reason="stop")])
+    agent = _agent(workspace, provider, compact=False)
+    tracker = agent._skill_read_tracker = SkillReadTracker()
+    frozen = {"a": "A1", "b": "B1"}
+    for name, digest in frozen.items():
+        tracker.mark_read(name, session_key=_KEY, canonical_id=name, content_digest=digest)
+    mk = lambda n, d, body: SimpleNamespace(name=n, canonical_id=n, content_digest=d, body=body)
+    first = {"role": "user", "content": "previous"}
+    agent._append_active_skill_changes(_KEY, "log", [first], frozen, SimpleNamespace(
+        by_canonical_id={"a": mk("a", "A2", "A2-BODY"), "b": mk("b", "B1", "x")}))
+    agent._settle_skill_tracker(_KEY, [first])
+    history = {"role": "user", "content": first["content"], SKILL_RELOAD_STATES: first[SKILL_RELOAD_STATES]}
+    snap = SimpleNamespace(by_canonical_id={"a": mk("a", "A2", "A2-BODY"), "b": mk("b", "B2", "B2-BODY")})
+    original = agent.strategies.before_llm_call
+
+    async def hook(messages, tools, model):
+        messages, tools, model = await original(messages, tools, model)
+        agent._append_active_skill_changes(_KEY, "log", [history, *messages], frozen, snap)
+        return messages, tools, model
+
+    monkeypatch.setattr(agent.strategies, "before_llm_call", hook)
+    # the provider payload is a copy of the live row: restoration lands on the copy only
+    real = agent._restore_skill_tracker
+
+    def on_copy(key, messages):
+        copied = [dict(m) for m in messages]
+        real(key, copied)
+        messages[:] = copied
+
+    monkeypatch.setattr(agent, "_restore_skill_tracker", on_copy)
+    await agent._process_message(_turn("next"))
+    sent = "\n".join(_texts(provider.main_calls[0]))
+    assert "A2-BODY" in sent and sent.count("B2-BODY") == 1
+    assert {("a", "A2"), ("b", "B2")} <= tracker.resident_keys(session_key=_KEY)
+    rows = [m for m in _reloaded(agent) if m.get("role") == "user"]
+    live = rows[-1]
+    assert "B2-BODY" in str(live) and live.get(SKILL_RELOAD_STATES, {}).get("b") == "B2"
+    assert str(live).count("A2-BODY") <= 1

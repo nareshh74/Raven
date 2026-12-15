@@ -5805,7 +5805,11 @@ class TurnPathMixin:
                     # rewrite a multimodal question as text and lose the
                     # placeholder.
                     inbound_filed[row_id] = entry.get("content")
-            confirmed = self.__dict__.get("_confirmed_reload", {}).get(session.key) == reload_states
+            # Confirmed states may also cover restored history on a copied row: the live row's own must be among them.
+            delivered = self.__dict__.get("_confirmed_reload", {}).get(session.key)
+            confirmed = delivered == reload_states or (
+                bool(reload_states) and bool(delivered)
+                and all(delivered.get(k) == v for k, v in reload_states.items()))
             if restored is not None:
                 # Back to the display form now that the sent form is read: the
                 # wire body above is the live row's, so restoring first would

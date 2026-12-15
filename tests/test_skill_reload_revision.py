@@ -1400,11 +1400,12 @@ def test_mid_turn_read_skill_residency_survives_later_settlement(revoked):
     host._restore_skill_tracker("s", one)
     host._settle_skill_tracker("s", one)
     tracker.mark_read("id", session_key="s", canonical_id="id", content_digest="A3")  # mid-turn read_skill
-    two = [{"role": "user", "content": "go"}]
-    host._restore_skill_tracker("s", two)
-    host._settle_skill_tracker("s", two)
-    resident = tracker.resident_keys(session_key="s")
-    assert ("id", "A3") in resident and ("id", "A2") not in resident
+    for _ in range(2):  # calls 2 and 3
+        again = [{"role": "user", "content": "go"}]
+        host._restore_skill_tracker("s", again)
+        host._settle_skill_tracker("s", again)
+        resident = tracker.resident_keys(session_key="s")
+        assert ("id", "A3") in resident and ("id", "A2") not in resident
     assert tracker.has_read("id", session_key="s")
 
 
@@ -1434,7 +1435,8 @@ def test_mid_turn_recreated_revoked_skill_is_not_re_revoked():
     host._settle_skill_tracker("s", one)
     assert not tracker.has_read("r", session_key="s")
     tracker.mark_read("r", session_key="s", canonical_id="r", content_digest="R2")  # recreated, read mid-turn
-    two = [{"role": "user", "content": "go"}]
-    host._restore_skill_tracker("s", two)
-    host._settle_skill_tracker("s", two)
-    assert ("r", "R2") in tracker.resident_keys(session_key="s")
+    for _ in range(2):  # calls 2 and 3
+        again = [{"role": "user", "content": "go"}]
+        host._restore_skill_tracker("s", again)
+        host._settle_skill_tracker("s", again)
+        assert ("r", "R2") in tracker.resident_keys(session_key="s")

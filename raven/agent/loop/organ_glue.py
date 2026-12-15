@@ -440,6 +440,8 @@ class OrganGlueMixin:
             return
         from raven.context_engine.runtime_context import SKILL_RELOAD_STATES
 
+        self.__dict__.get("_skill_settled", {}).pop(session_key, None)
+        self.__dict__.get("_skill_superseded", {}).pop(session_key, None)
         visible = dict(active_full_ids)
         history_blocks: dict[str, str] = {}
         for message in messages[:-1]:
@@ -499,6 +501,7 @@ class OrganGlueMixin:
         self.__dict__.get("_skill_restore", {}).pop(session_key, None)
         self.__dict__.get("_confirmed_reload", {}).pop(session_key, None)
         self.__dict__.get("_skill_settled", {}).pop(session_key, None)
+        self.__dict__.get("_skill_superseded", {}).pop(session_key, None)
 
     def _restore_skill_tracker(self, session_key: str, messages: list[dict[str, Any]]) -> None:
         """Reattach pruned historical changes after hooks, before the provider call."""
@@ -543,7 +546,11 @@ class OrganGlueMixin:
         settled = self.__dict__.get("_skill_settled", {}).get(session_key)
         if tracker is None or settled is None:
             return set()
-        return {k for k, digests in settled.items() if self._resident_digests(tracker, session_key, k) != digests}
+        moved = {k for k, digests in settled.items() if self._resident_digests(tracker, session_key, k) != digests}
+        # Turn-scoped: once a read_skill outranked the opening snapshot it does so for every later call.
+        kept = self.__dict__.setdefault("_skill_superseded", {}).setdefault(session_key, set())
+        kept |= moved
+        return set(kept)
 
     @staticmethod
     def _resident_digests(tracker: Any, session_key: str, skill_id: str) -> frozenset[str]:
