@@ -409,6 +409,7 @@ class OrganGlueMixin:
         self, session_key: str, log_id: str | None, messages: list[dict[str, Any]],
         active_full_ids: Mapping[str, str] | frozenset[str] | None, snapshot: Any,
     ) -> None:
+        self._discard_skill_tracker(session_key)  # staging is per turn: never inherit an abandoned turn's
         if not isinstance(active_full_ids, Mapping) or not active_full_ids or not messages:
             return
         if messages[-1].get("role") != "user":
@@ -453,6 +454,9 @@ class OrganGlueMixin:
         if getattr(self, "_skill_read_tracker", None) is not None and (absent or present):
             # Staged, not applied: a turn that never persists must not revoke or mark skills.
             self.__dict__.setdefault("_pending_skill_tracker", {})[session_key] = (absent, present)
+
+    def _discard_skill_tracker(self, session_key: str) -> None:
+        self.__dict__.get("_pending_skill_tracker", {}).pop(session_key, None)
 
     def _commit_skill_tracker(self, session_key: str) -> None:
         """Apply tracker changes staged by ``_append_active_skill_changes`` once the turn row is persisted."""

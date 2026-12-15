@@ -72,7 +72,20 @@ pub fn handle_hook(
             started.elapsed().as_secs_f64() * 1000.0,
             if result.is_err() {
                 "error"
-            } else if post && !crate::read_tracking::succeeded(harness, event, &payload) {
+            } else if post
+                && (!crate::read_tracking::succeeded(harness, event, &payload)
+                    || crate::read_tracking::rejected_partial_read(
+                        &extract_str(&payload, &["tool_name", "toolName", "tool"]).unwrap_or_default(),
+                        parse_tool_input(
+                            payload
+                                .get("tool_input")
+                                .or_else(|| payload.get("toolArgs"))
+                                .or_else(|| payload.get("args")),
+                        )
+                        .as_ref(),
+                        &crate::sync::default_home_dir(),
+                    ))
+            {
                 "unverified"
             } else {
                 "ok"

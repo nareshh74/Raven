@@ -181,7 +181,8 @@ def test_startup_tracker_recovers_after_unpersisted_revocation():
 
     revoked = _turn(host, ns, [], startup, {})
     session = Session(key="s")
-    TurnPathMixin._save_turn(ns(_now_fn=datetime.now, _commit_skill_tracker=host._commit_skill_tracker), session, [revoked], 0)
+    TurnPathMixin._save_turn(ns(_now_fn=datetime.now, _discard_skill_tracker=host._discard_skill_tracker), session, [revoked], 0)
+    host._commit_skill_tracker("s")  # callers commit only after sessions.save succeeds
     history = HistoryTrimmer.history_from_ids(session.messages, [0])
     replay = _turn(host, ns, history, startup, {})
     assert SKILL_RELOAD_STATES not in replay
@@ -306,3 +307,72 @@ def test_rebuild_racing_invalidate_cache_is_not_published(tmp_path):
     reg._build_meta = racing
     reg._build_snapshot(None, dict(reg._dirty_sources))
     assert reg._full_generation > gen and reg._snapshot is None
+
+
+def test_abandoned_turn_staging_is_never_committed_by_later_empty_turn():
+    host, ns = _host()
+    tracker = host._skill_read_tracker = SkillReadTracker()
+    tracker.mark_read("a", session_key="s", canonical_id="a", content_digest="A")
+    _turn(host, ns, [], {"a": "A"}, {})  # stages a revocation, turn abandoned
+    _turn(host, ns, [], {}, {})  # next turn: empty startup mapping
+    host._commit_skill_tracker("s")
+    assert tracker.has_read("a", session_key="s")
+
+
+def test_save_failure_or_stripped_reload_leaves_tracker_untouched():
+    host, ns = _host()
+    tracker = host._skill_read_tracker = SkillReadTracker()
+    tracker.mark_read("a", session_key="s", canonical_id="a", content_digest="A")
+    _turn(host, ns, [], {"a": "A"}, {})
+    # save raised: commit never runs; stripped block: discard runs. Either way no mutation.
+    host._discard_skill_tracker("s")
+    host._commit_skill_tracker("s")
+    assert tracker.has_read("a", session_key="s")
+
+
+def test_target_nested_skill_is_discovered(tmp_path):
+    _mk(tmp_path / "builtin" / "target", "foo")
+    found = {d.name for d, _ in SkillRegistry._iter_skill_dirs(tmp_path / "builtin")}
+    assert found == {"foo"}
+
+
+def test_entry_cap_keeps_prior_catalog(tmp_path, monkeypatch):
+    reg = _registry(tmp_path, 3)
+    before = reg.list_all()
+    assert len(before) == 3
+    monkeypatch.setattr(SkillRegistry, "_MAX_SCAN_ENTRIES", 1)
+    reg.invalidate_source("builtin")
+    assert len(reg.list_all()) == 3  # truncated scan does not drop skills
+
+
+def test_invalidate_cache_between_capture_and_publish_is_retried(tmp_path):
+    reg = _registry(tmp_path, 2)
+    reg.invalidate_source("builtin")
+    real_build = reg._build_meta
+    calls = []
+
+    def racing(*a, **k):
+        if not calls:
+            calls.append(1)
+            _mk(tmp_path / "builtin", "late")
+            reg.invalidate_cache()  # lands mid-rebuild
+        return real_build(*a, **k)
+
+    reg._build_meta = racing
+    names = {m.name for m in reg.list_all()}
+    assert "late" in names and reg._snapshot is not None
+
+
+def test_dangling_link_target_stays_tracked_and_recreation_flips_revision(tmp_path, monkeypatch):
+    stamps = {}
+    real = tmp_path / "gone"
+    link = tmp_path / "root" / "ln"
+    (tmp_path / "root").mkdir()
+    link.mkdir()
+    manual = os.path.join(str(link), "SKILL.md")
+    monkeypatch.setattr(os.path, "islink", lambda p: p == manual)
+    monkeypatch.setattr(os.path, "realpath", lambda p: str(real) if p == manual else p)
+    list(SkillRegistry._iter_skill_dirs(tmp_path / "root", linked_stamps=stamps))
+    assert stamps.get(manual, "absent") is None and stamps.get(str(real), "absent") is None
+    real.write_text("x", encoding="utf-8")
+    assert SkillRegistry._file_stamp(str(real)) != stamps[str(real)]  # recreation is detectable

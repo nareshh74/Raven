@@ -438,15 +438,19 @@ class SkillRegistry:
             signature: dict[str, tuple[int, ...] | None] = {}
             directories: dict[str, tuple[int, ...] | None] = {}
             linked: dict[str, tuple[int, ...] | None] = {}
+            trunc: list[bool] = []
             for root, _, _ in self._layers():
                 for directory, _ in self._iter_skill_dirs(
                     root, max_depth=self._scan_max_depth, directory_stamps=directories,
                     linked_stamps=linked if self._watch.active else None,
+                    truncated=trunc,
                 ):
                     path = str(directory / "SKILL.md")
                     stamp = self._file_stamp(path)
                     if stamp is not None:
                         signature[path] = stamp
+            if trunc:
+                log.warning("Skill revision scan hit the entry cap; catalog may be incomplete")
             with self._lock:
                 if self._disk_signature is not None and signature != self._disk_signature:
                     self._snapshot = None
@@ -582,15 +586,28 @@ class SkillRegistry:
 
     def _rebuild(self) -> tuple[list[SkillMeta], dict, dict]:
         with self._refresh_lock:
-            snap = self._snapshot
-            if snap is not None and not self._dirty_sources:
-                return snap
+            built = None
+            for _ in range(4):  # bounded retry when invalidate_cache() races a rebuild
+                with self._lock:  # snapshot, dirty sources and generation captured together
+                    snap = self._snapshot
+                    if snap is not None and not self._dirty_sources:
+                        return snap
+                    dirty = self._dirty_sources.copy()
+                    generation = self._full_generation
+                built = self._build_snapshot(snap, dirty, generation)
+                if built is not None:
+                    return built
             with self._lock:
+                snap = self._snapshot
                 dirty = self._dirty_sources.copy()
-            return self._build_snapshot(snap, dirty)
+                generation = self._full_generation
+            return self._build_snapshot(snap, dirty, generation, force=True)
 
-    def _build_snapshot(self, snap, dirty_sources: dict[str, int]):
-        full_generation = self._full_generation
+    def _build_snapshot(self, snap, dirty_sources: dict[str, int], full_generation=None, force=False):
+        """Return the published snapshot, or ``None`` when a full invalidation raced it."""
+        if full_generation is None:
+            full_generation = self._full_generation
+        truncated: list[bool] = []
         _metas_cache = snap[0] if snap is not None else None
         _dirty_sources = dirty_sources
         # Carry over still-valid cached entries (i.e. sources NOT in
@@ -621,6 +638,7 @@ class SkillRegistry:
                 root,
                 default_source=layer_label,
                 max_depth=self._scan_max_depth,
+                truncated=truncated,
             ):
                 if wanted_dirty is not None and source not in wanted_dirty:
                     continue
@@ -677,9 +695,14 @@ class SkillRegistry:
         )
 
         published = (metas, full_key, by_name)
+        if truncated and snap is not None:
+            log.warning("Skill scan hit the entry cap; keeping the previous catalog")
+            return snap
+        if truncated:
+            log.warning("Skill scan hit the entry cap; catalog may be incomplete")
         with self._lock:
             if self._full_generation != full_generation:
-                return published  # invalidate_cache() raced this rebuild: don't publish stale metas
+                return published if force else None  # invalidate_cache() raced this rebuild
             self._snapshot = published
             for source, generation in dirty_sources.items():
                 if self._dirty_sources.get(source) == generation:
@@ -695,7 +718,7 @@ class SkillRegistry:
         """
         self.refresh()
         snap = self._snapshot
-        if snap is None or self._dirty_sources:
+        if snap is None:  # a source marked dirty since is served stale until list_all(), as before
             snap = self._rebuild()
         if source is not None:
             return snap[1].get((source, name))
@@ -766,13 +789,14 @@ class SkillRegistry:
         max_depth: int = 5,
         directory_stamps: dict[str, tuple[int, ...] | None] | None = None,
         linked_stamps: dict[str, tuple[int, ...] | None] | None = None,
+        truncated: list[bool] | None = None,
     ):
         """Yield ``(skill_dir, source)`` pairs from a bounded walk for ``SKILL.md``.
 
         Skip noisy subtrees, stop at skill directories and the depth limit,
         and sort only traversable children to preserve discovery precedence.
         """
-        ignored = {".git", "node_modules", "__pycache__", ".venv", "target", "workspaces"}
+        ignored = {".git", "node_modules", "__pycache__", ".venv", "workspaces"}  # target/ is a valid nested layout
         root_linked = linked_stamps is not None and (root.is_symlink() or root.is_junction())
         max_entries = SkillRegistry._MAX_SCAN_ENTRIES
         scanned = 0
@@ -792,6 +816,10 @@ class SkillRegistry:
                         linked_stamps[real] = SkillRegistry._file_stamp(real)
                     yield Path(directory), (default_source if depth == 1 else top)
                     continue
+                if linked_stamps is not None and depth and os.path.islink(manual):
+                    # dangling link: stamp None so recreating the target flips revision()
+                    linked_stamps[manual] = None
+                    linked_stamps[os.path.realpath(manual)] = None
                 if directory_stamps is not None:
                     directory_stamps[directory] = SkillRegistry._file_stamp(directory)
                 if depth == max_depth:
@@ -802,6 +830,8 @@ class SkillRegistry:
                         for entry in it:
                             scanned += 1
                             if scanned > max_entries:  # shortcut: hard cap on adversarial trees, raise if a real catalog hits it
+                                if truncated is not None:
+                                    truncated.append(True)
                                 return
                             if os.path.normcase(entry.name) in ignored and not os.path.isfile(
                                 os.path.join(entry.path, "SKILL.md")
@@ -813,6 +843,9 @@ class SkillRegistry:
                                         linked_stamps is not None and (entry.is_symlink() or entry.is_junction())
                                     )
                                     children.append((entry.name, entry.path, child_linked))
+                                elif linked_stamps is not None and (entry.is_symlink() or entry.is_junction()):
+                                    linked_stamps[entry.path] = None  # dangling dir link
+                                    linked_stamps[os.path.realpath(entry.path)] = None
                             except OSError:
                                 continue
                 except OSError:

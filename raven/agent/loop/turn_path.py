@@ -4462,6 +4462,7 @@ class TurnPathMixin:
             )
         question = session.messages[question_at:]
         self.sessions.save(session)
+        self._commit_skill_tracker(session.key)  # only after the row is durable
         if req.origin == Origin.USER and (store := getattr(self, "_active_turn_store", None)) is not None:
             await store.io(store.write_running, req)
         for _held in [h for h in (_holder or ()) if not isinstance(h, _TurnLeave)]:
@@ -4997,6 +4998,7 @@ class TurnPathMixin:
         live["filed_ids"].update(self._save_turn(session, turn_msgs, filed_upto))
         turn_entries = session.messages[_turn_start() :]
         self.sessions.save(session)
+        self._commit_skill_tracker(session.key)
         if (store := getattr(self, "_active_turn_store", None)) is not None and store.owns():
             await store.io(store.clear, key, req.turn_id)
         # Filing detail only, and popped after the closing save so the answer
@@ -5801,8 +5803,8 @@ class TurnPathMixin:
                     entry[SKILL_CONTEXT_FIELD] = skill_context_block
                 if reload_states and carries_runtime_context(content, skill_context_block):
                     entry[SKILL_RELOAD_STATES] = reload_states
-            if role == "user":
-                self._commit_skill_tracker(session.key)  # the turn row is being persisted
+            if role == "user" and reload_states and not carries_runtime_context(content, skill_context_block or ""):
+                self._discard_skill_tracker(session.key)  # reload block stripped: nothing delivered to commit
             if stored is not None:
                 self._refile_stored_row(session, row_id, entry, stored)
                 continue

@@ -303,6 +303,32 @@ fn partial_read(input: &Value) -> bool {
             .any(|k| nonempty(input.get(*k)))
 }
 
+/// True when a skill-file read was rejected as partial evidence (ranged/native-limited or non-literal shell read).
+pub fn rejected_partial_read(tool: &str, input: Option<&Value>, home: &Path) -> bool {
+    let Some(input) = input else { return false };
+    let tool = tool.to_lowercase();
+    if matches!(tool.as_str(), "read" | "read_file" | "view") {
+        return partial_read(input);
+    }
+    if !matches!(
+        tool.as_str(),
+        "bash" | "sh" | "powershell" | "terminal" | "shell" | "exec_command" | "shell_command"
+    ) {
+        return false;
+    }
+    let shell = if matches!(tool.as_str(), "terminal" | "exec_command" | "shell_command") {
+        input.get("shell").and_then(Value::as_str).unwrap_or("")
+    } else {
+        &tool
+    };
+    ["command", "cmd", "script"]
+        .iter()
+        .find_map(|k| input.get(*k).and_then(Value::as_str))
+        .is_some_and(|c| {
+            c.to_lowercase().contains("skill.md") && shell_read_path(c, shell, home).is_none()
+        })
+}
+
 pub fn mark_verified_read(
     runtime: &str,
     session: &str,
@@ -675,6 +701,17 @@ mod tests {
                 "tool_response":failure
             })));
         }
+    }
+
+    #[test]
+    fn partial_reads_are_flagged_rejected() {
+        let home = Path::new("/h");
+        let sh = serde_json::json!({"command":"head -n 20 /x/a/SKILL.md"});
+        assert!(rejected_partial_read("Bash", Some(&sh), home));
+        let rd = serde_json::json!({"file_path":"/x/SKILL.md","limit":20});
+        assert!(rejected_partial_read("Read", Some(&rd), home));
+        let full = serde_json::json!({"file_path":"/x/SKILL.md"});
+        assert!(!rejected_partial_read("Read", Some(&full), home));
     }
 
     #[test]
