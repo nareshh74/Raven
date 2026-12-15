@@ -457,7 +457,18 @@ class OrganGlueMixin:
                 absent, present, reload_block, any(visible[k] != v for k, v in active_full_ids.items()))
 
     def _discard_skill_tracker(self, session_key: str) -> None:
-        self.__dict__.get("_pending_skill_tracker", {}).pop(session_key, None)
+        pending = self.__dict__.get("_pending_skill_tracker", {}).pop(session_key, None)
+        sessions = getattr(self, "sessions", None)
+        if pending is None or pending[2] is None or sessions is None:
+            return
+        # Undelivered reload: its state was filed by the opening save, so unfile it or it suppresses the re-issue.
+        from raven.context_engine.runtime_context import SKILL_RELOAD_STATES
+
+        session = sessions.peek(session_key)
+        row = next((m for m in reversed(getattr(session, "messages", None) or [])
+                    if m.get("role") == "user"), None)
+        if row is not None:
+            row.pop(SKILL_RELOAD_STATES, None)
 
     def _settle_skill_tracker(self, session_key: str, messages: list[dict[str, Any]]) -> None:
         """Commit staged tracker changes only if the messages sent to the model carry the complete reload block."""

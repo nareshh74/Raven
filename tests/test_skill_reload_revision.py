@@ -597,14 +597,15 @@ def test_history_reload_state_stripped_from_payload_is_not_committed():
     host, ns = _host()
     tracker = host._skill_read_tracker = SkillReadTracker()
     tracker.mark_read("a", session_key="s", canonical_id="a", content_digest="A")
-    first = _turn(host, ns, [], {"a": "A"}, {"a": "B"})  # turn 1: reload staged, recorded in opening save
-    host._discard_skill_tracker("s")  # call failed / stripped
-    second = _turn(host, ns, [_history_of(first)], {"a": "A"}, {"a": "B"})
-    assert SKILL_RELOAD_STATES not in second  # history state suppressed a new reload
-    host._settle_skill_tracker("s", [{"role": "user", "content": "go"}])  # strategy dropped the old row
-    host._settle_skill_tracker("s", [{"role": "user", "content": "go"}])
-    assert tracker.resident_keys(session_key="s") == {("a", "A")}
-
+    first = _turn(host, ns, [], {"a": "A"}, {"a": "B"})  # turn 1 stages a reload
+    row = _history_of(first)  # opening save files the state on the row
+    host.sessions = type("S", (), {"peek": lambda self, k: type("X", (), {"messages": [row]})()})()
+    host._discard_skill_tracker("s")  # call failed / reload stripped
+    assert SKILL_RELOAD_STATES not in row  # nothing unconfirmed stays persisted
+    second = _turn(host, ns, [row], {"a": "A"}, {"a": "B"})
+    assert second[SKILL_RELOAD_STATES] == {"a": "B"}  # turn 2 re-issues the reload
+    host._settle_skill_tracker("s", [{"role": "user", "content": "go"}])  # pruned before delivery
+    assert tracker.resident_keys(session_key="s") == {("a", "A")}  # unseen skill not resident
 
 def _watch(k32, tmp_path):
     from raven.memory_engine.skill_local.registry import _ChangeWatch
