@@ -439,27 +439,28 @@ class OrganGlueMixin:
                     revoked.append(skill_id)
                 else:
                     updates.append(skill)
+        reload_block = None
         if updates or revoked:
             block, _ = render_restored_skills_block(updates, max_skills=len(updates), max_tokens=float("inf"))
             notice = "\n".join(f"- {skill_id}: revoked; disregard its earlier instructions." for skill_id in revoked)
             states = "|".join(f"{k}={v}" for k, v in current.items())
-            self._append_to_user_message_tail(
-                messages,
+            reload_block = (
                 f'<raven-skill-context source="active_reload" states="{states}">\n'
                 'These updates supersede earlier copies of the same skills.\n'
-                f"{notice}\n{block}\n</raven-skill-context>",
+                f"{notice}\n{block}\n</raven-skill-context>"
             )
+            self._append_to_user_message_tail(messages, reload_block)
             messages[-1][SKILL_RELOAD_STATES] = current
         if getattr(self, "_skill_read_tracker", None) is not None and (absent or present):
             # Staged, not applied: a turn that never persists must not revoke or mark skills.
             self.__dict__.setdefault("_pending_skill_tracker", {})[session_key] = (
-                absent, present, bool(updates or revoked))
+                absent, present, reload_block)
 
     def _discard_skill_tracker(self, session_key: str) -> None:
         self.__dict__.get("_pending_skill_tracker", {}).pop(session_key, None)
 
     def _settle_skill_tracker(self, session_key: str, messages: list[dict[str, Any]]) -> None:
-        """Commit staged tracker changes only if the final (hook-modified) user message still carries the reload."""
+        """Commit staged tracker changes only if the messages sent to the model carry the complete reload block."""
         pending = self.__dict__.get("_pending_skill_tracker", {}).get(session_key)
         if pending is None:
             return
@@ -468,7 +469,7 @@ class OrganGlueMixin:
             content = last.get("content") if last else None
             texts = [content] if isinstance(content, str) else [
                 p.get("text", "") for p in content or [] if isinstance(p, dict)]
-            if not any('source="active_reload"' in t for t in texts if isinstance(t, str)):
+            if not any(isinstance(t, str) and pending[2] in t for t in texts):
                 self._discard_skill_tracker(session_key)
                 return
         self._commit_skill_tracker(session_key)

@@ -105,6 +105,14 @@ def carries_skill_blocks(content: Any, blocks: str) -> bool:
     return len(parts) > 1 and all(_block_holding(content, p) is not None for p in parts)
 
 
+def surviving_skill_blocks(content: Any, blocks: str) -> str:
+    """The blocks of ``blocks`` (joined skill blocks) that ``content`` still carries, joined again."""
+    if carries_runtime_context(content, blocks):
+        return blocks
+    parts = [p for p in re.split(r"\n\n(?=<raven-)", blocks) if p.strip()]
+    return "\n\n".join(p for p in parts if carries_runtime_context(content, p))
+
+
 def _block_holding(content: list[Any], lines: str) -> int | None:
     return next(
         (

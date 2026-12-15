@@ -2323,6 +2323,8 @@ class TurnPathMixin:
                     fallback=HookDecision(),
                 )
                 if decision.short_circuit_result is not None:
+                    if session_key:
+                        self._discard_skill_tracker(session_key)  # no model call: nothing delivered
                     final_content = str(decision.short_circuit_result)
                     messages = self.context.add_assistant_message(messages, final_content)
                     break
@@ -2333,8 +2335,6 @@ class TurnPathMixin:
                 # returns a cached list. The registry itself is never touched.
                 if decision.modified_tools is not None:
                     tool_defs = decision.modified_tools
-            if session_key:
-                self._settle_skill_tracker(session_key, messages)
 
             # Nothing to switch off here any more. When CacheOptimizer runs it
             # stamps the request it marked, and the provider reads that stamp on
@@ -2554,6 +2554,11 @@ class TurnPathMixin:
                 # of them can still end the turn on a reply in the preamble's place.
                 await silence_gate.release()
             _log_what_the_model_said(response)
+            if session_key:  # delivered: the provider answered on exactly these messages
+                if getattr(response, "finish_reason", None) == "error":
+                    self._discard_skill_tracker(session_key)
+                else:
+                    self._settle_skill_tracker(session_key, call_messages)
             # TokenWise after-hook: strategies observe the response for
             # usage tracking, budget enforcement, etc. Errors are swallowed.
             usage_snapshot = self._build_usage_snapshot(response, call_model, session_key or "")
@@ -5002,7 +5007,7 @@ class TurnPathMixin:
         live["filed_ids"].update(self._save_turn(session, turn_msgs, filed_upto))
         turn_entries = session.messages[_turn_start() :]
         self.sessions.save(session)
-        self._commit_skill_tracker(session.key)
+        self._discard_skill_tracker(session.key)  # anything still staged was never delivered
         if (store := getattr(self, "_active_turn_store", None)) is not None and store.owns():
             await store.io(store.clear, key, req.turn_id)
         # Filing detail only, and popped after the closing save so the answer
@@ -5558,6 +5563,7 @@ class TurnPathMixin:
             WIRE_CONTENT_FIELD,
             carries_runtime_context,
             carries_skill_blocks,
+            surviving_skill_blocks,
         )
         from raven.context_engine.scratch import TURN_SCRATCH_KEY
         from raven.utils.image_store import IMAGE_REFS_KEY, capture_images
@@ -5804,14 +5810,17 @@ class TurnPathMixin:
                 entry.pop(RUNTIME_CONTEXT_FIELD, None)
             _file_turn_scratch(entry, sent_scratch, slot_parts, recalled)
             if role == "user":
-                if (
-                    isinstance(skill_context_block, str) and skill_context_block
-                    and carries_skill_blocks(content, skill_context_block)
-                ):
-                    if not carries_skill_blocks(replayed_form, skill_context_block):
-                        entry[SKILL_CONTEXT_FIELD] = skill_context_block
-                    if reload_states:
+                kept = (
+                    surviving_skill_blocks(content, skill_context_block)
+                    if isinstance(skill_context_block, str) and skill_context_block else ""
+                )
+                if kept:
+                    if not carries_skill_blocks(replayed_form, kept):
+                        entry[SKILL_CONTEXT_FIELD] = kept
+                    if reload_states and 'source="active_reload"' in kept:
                         entry[SKILL_RELOAD_STATES] = reload_states
+                    elif reload_states:
+                        self._discard_skill_tracker(session.key)
                 elif reload_states:
                     self._discard_skill_tracker(session.key)
             if stored is not None:

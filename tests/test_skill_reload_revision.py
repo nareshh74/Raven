@@ -450,9 +450,11 @@ def test_dangling_file_link_target_stays_tracked(tmp_path, monkeypatch):
 def test_capped_rebuild_after_hard_invalidation_serves_last_complete(tmp_path, monkeypatch):
     reg = _registry(tmp_path, 2)
     complete = reg.list_all()
+    names = reg.names()
     reg.invalidate_cache()
     monkeypatch.setattr(SkillRegistry, "_MAX_SCAN_ENTRIES", 1)
     assert reg.list_all() == complete
+    assert reg.names() == names
 
 
 def test_rebuild_bounded_under_concurrent_invalidation(tmp_path):
@@ -522,3 +524,71 @@ def test_hook_stripped_reload_is_not_committed():
     msg = _turn(host, ns, [], {"a": "A"}, {})
     host._settle_skill_tracker("s", [msg])  # delivered: commits
     assert not tracker.has_read("a", session_key="s")
+
+def test_truncated_reload_body_is_not_committed():
+    host, ns = _host()
+    tracker = host._skill_read_tracker = SkillReadTracker()
+    tracker.mark_read("a", session_key="s", canonical_id="a", content_digest="A")
+    msg = _turn(host, ns, [], {"a": "A"}, {})
+    msg["content"] = msg["content"][: msg["content"].index("These updates")]  # opener kept, body truncated
+    assert 'source="active_reload"' in msg["content"]
+    host._settle_skill_tracker("s", [msg])
+    assert tracker.has_read("a", session_key="s")
+
+
+def test_short_circuit_discards_staging_instead_of_committing():
+    host, ns = _host()
+    tracker = host._skill_read_tracker = SkillReadTracker()
+    tracker.mark_read("a", session_key="s", canonical_id="a", content_digest="A")
+    _turn(host, ns, [], {"a": "A"}, {})  # block intact, but before_iteration short-circuits
+    host._discard_skill_tracker("s")  # turn_path short-circuit + closing save both discard
+    host._commit_skill_tracker("s")
+    assert tracker.has_read("a", session_key="s")
+
+
+def test_surviving_reload_block_persists_when_routed_block_removed():
+    from raven.context_engine.runtime_context import surviving_skill_blocks
+
+    reload_block = '<raven-skill-context source="active_reload" states="a=X">r</raven-skill-context>'
+    routed = "<raven-restored-skills>b</raven-restored-skills>"
+    joined = f"{routed}\n\n{reload_block}"
+    parts = [{"type": "text", "text": "go"}, {"type": "text", "text": reload_block}]
+    assert surviving_skill_blocks(parts, joined) == reload_block
+    assert surviving_skill_blocks([{"type": "text", "text": "go"}], joined) == ""
+
+
+def test_watch_poll_is_safe_against_concurrent_rearm(tmp_path):
+    from raven.memory_engine.skill_local.registry import _ChangeWatch
+
+    watch = _ChangeWatch()
+    n = [0]
+
+    class K:
+        def FindFirstChangeNotificationW(self, *a):
+            n[0] += 1
+            return n[0] + 10
+
+        def FindCloseChangeNotification(self, h):
+            pass
+
+        def WaitForSingleObject(self, h, t):
+            return 0x102
+
+    watch._k32 = K()
+    roots = [str(tmp_path)]
+    errors = []
+
+    def poller():
+        try:
+            for _ in range(2000):
+                watch.poll(roots)
+        except Exception as exc:  # RuntimeError: dict changed size
+            errors.append(exc)
+
+    with ThreadPoolExecutor(4) as pool:
+        futures = [pool.submit(poller) for _ in range(3)]
+        for _ in range(300):
+            watch.arm(roots)
+        for f in futures:
+            f.result()
+    assert not errors

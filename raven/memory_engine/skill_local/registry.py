@@ -256,6 +256,7 @@ class _ChangeWatch:
 
     def __init__(self) -> None:
         self._handles: dict[str, int] = {}
+        self._guard = threading.RLock()  # poll runs outside _refresh_lock: serialize against arm/close
         self._k32 = None
         if os.name == "nt":
             try:
@@ -279,30 +280,33 @@ class _ChangeWatch:
     def close(self) -> None:
         if not self.active:
             return
-        for handle in self._handles.values():
-            if handle:
-                self._k32.FindCloseChangeNotification(handle)
-        self._handles = {}
+        with self._guard:
+            for handle in self._handles.values():
+                if handle:
+                    self._k32.FindCloseChangeNotification(handle)
+            self._handles = {}
 
     def arm(self, roots: list[str]) -> None:
         if not self.active:
             return
-        self.close()
-        # file name | dir name | size | last write, whole subtree
-        for root in roots:
-            handle = self._k32.FindFirstChangeNotificationW(root, True, 0x1 | 0x2 | 0x8 | 0x10) if os.path.isdir(root) else None
-            self._handles[root] = handle if handle not in (None, 0, 2**64 - 1, 2**32 - 1) else 0
+        with self._guard:
+            self.close()
+            # file name | dir name | size | last write, whole subtree
+            for root in roots:
+                handle = self._k32.FindFirstChangeNotificationW(root, True, 0x1 | 0x2 | 0x8 | 0x10) if os.path.isdir(root) else None
+                self._handles[root] = handle if handle not in (None, 0, 2**64 - 1, 2**32 - 1) else 0
 
     def poll(self, roots: list[str]) -> bool:
-        if set(roots) != set(self._handles):
-            return True
-        for root, handle in self._handles.items():
-            if not handle:
-                if os.path.isdir(root):  # root appeared since arm
-                    return True
-            elif self._k32.WaitForSingleObject(handle, 0) in (0, 0xFFFFFFFF):  # signalled, or WAIT_FAILED: rescan + rearm
+        with self._guard:
+            if set(roots) != set(self._handles):
                 return True
-        return False
+            for root, handle in self._handles.items():
+                if not handle:
+                    if os.path.isdir(root):  # root appeared since arm
+                        return True
+                elif self._k32.WaitForSingleObject(handle, 0) in (0, 0xFFFFFFFF):  # signalled, or WAIT_FAILED: rescan + rearm
+                    return True
+            return False
 
 
 class SkillRegistry:
@@ -730,8 +734,11 @@ class SkillRegistry:
         """Every name a source-less :meth:`get` resolves, as of the last scan."""
         snap = self._snapshot
         if snap is None:
-            self.list_all()
-            snap = self._snapshot
+            try:
+                self.list_all()
+            except RuntimeError:
+                pass
+            snap = self._snapshot or self._last_complete  # same last-complete fallback as list_all()/get()
         return list(snap[2]) if snap else []
 
     def get_body(self, name: str, source: str | None = None) -> str | None:
