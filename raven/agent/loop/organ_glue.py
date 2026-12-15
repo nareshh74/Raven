@@ -444,12 +444,14 @@ class OrganGlueMixin:
             block, _ = render_restored_skills_block(updates, max_skills=len(updates), max_tokens=float("inf"))
             notice = "\n".join(f"- {skill_id}: revoked; disregard its earlier instructions." for skill_id in revoked)
             states = "|".join(f"{k}={v}" for k, v in current.items())
+            self.__dict__.get("_confirmed_reload", {}).pop(session_key, None)
             reload_block = (
                 f'<raven-skill-context source="active_reload" states="{states}">\n'
                 'These updates supersede earlier copies of the same skills.\n'
                 f"{notice}\n{block}\n</raven-skill-context>"
             )
             self._append_to_user_message_tail(messages, reload_block)
+            messages[-1][SKILL_RELOAD_STATES] = current  # _save_turn files it only once confirmed (_commit_skill_tracker)
         if reload_block or (getattr(self, "_skill_read_tracker", None) is not None and (absent or present)):
             # Staged, not applied: reload state reaches history only at commit (confirmed delivery), so the
             # opening save never files state for a block the model may not see.
@@ -458,6 +460,7 @@ class OrganGlueMixin:
 
     def _discard_skill_tracker(self, session_key: str) -> None:
         self.__dict__.get("_pending_skill_tracker", {}).pop(session_key, None)
+        self.__dict__.get("_confirmed_reload", {}).pop(session_key, None)
 
     def _settle_skill_tracker(self, session_key: str, messages: list[dict[str, Any]]) -> None:
         """Commit staged tracker changes only if the messages sent to the model carry the complete reload block."""
@@ -488,6 +491,8 @@ class OrganGlueMixin:
         tracker = getattr(self, "_skill_read_tracker", None)
         if pending is None:
             return
+        if pending[2]:
+            self.__dict__.setdefault("_confirmed_reload", {})[session_key] = pending[4]
         if pending[2] and (sessions := getattr(self, "sessions", None)) is not None:
             from raven.context_engine.runtime_context import SKILL_RELOAD_STATES
 

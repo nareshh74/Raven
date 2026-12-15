@@ -153,8 +153,6 @@ def _turn(host, ns, history, frozen, live):
     snap = ns(by_canonical_id=skills)
     msg = {"role": "user", "content": "go"}
     host._append_active_skill_changes("s", "log", [*history, msg], frozen, snap)
-    if (pending := host.__dict__.get("_pending_skill_tracker", {}).get("s")) and pending[2]:
-        msg[SKILL_RELOAD_STATES] = pending[4]  # as if delivery were confirmed and committed
     return msg
 
 
@@ -190,7 +188,10 @@ def test_startup_tracker_recovers_after_unpersisted_revocation():
 
     revoked = _turn(host, ns, [], startup, {})
     session = Session(key="s")
-    TurnPathMixin._save_turn(ns(_now_fn=datetime.now, _discard_skill_tracker=host._discard_skill_tracker), session, [revoked], 0)
+    host._settle_skill_tracker("s", [revoked])  # delivered: state confirmed before the closing save
+    saver = ns(_now_fn=datetime.now, _discard_skill_tracker=host._discard_skill_tracker)
+    saver.__dict__.update(host.__dict__)
+    TurnPathMixin._save_turn(saver, session, [revoked], 0)
     host._commit_skill_tracker("s")  # callers commit only after sessions.save succeeds
     history = HistoryTrimmer.history_from_ids(session.messages, [0])
     replay = _turn(host, ns, history, startup, {})
@@ -616,6 +617,43 @@ def test_reload_state_filed_only_after_confirmed_delivery():
     host._settle_skill_tracker("s", [msg2])  # delivered
     assert row[SKILL_RELOAD_STATES] == {"a": "B"}
     assert ("a", "B") in tracker.resident_keys(session_key="s")
+
+def test_real_save_turn_files_reload_state_only_after_confirmed_delivery():
+    from datetime import datetime
+
+    from raven.agent.loop.turn_path import TurnPathMixin
+    from raven.session.manager import Session
+
+    host, ns = _host()
+    tracker = host._skill_read_tracker = SkillReadTracker()
+    tracker.mark_read("a", session_key="s", canonical_id="a", content_digest="A")
+    live = {"a": ns(content_digest="B", canonical_id="a", name="a", body="b")}
+    saver = ns(_now_fn=datetime.now, _discard_skill_tracker=host._discard_skill_tracker)
+    host._confirmed_reload, host._pending_skill_tracker = {}, {}
+    saver.__dict__.update(host.__dict__)  # shares the same _confirmed_reload / pending dicts
+
+    def stage():
+        msg = {"role": "user", "content": "go"}
+        host._append_active_skill_changes("s", "log", [msg], {"a": "A"}, ns(by_canonical_id=live))
+        return msg
+
+    def save(msg):
+        session = Session(key="s")
+        TurnPathMixin._save_turn(saver, session, [msg], 0)
+        return session.messages[-1]
+
+    # (b) undelivered: neither the opening save nor the closing save files state; turn 2 re-issues
+    assert SKILL_RELOAD_STATES not in save(stage())
+    host._settle_skill_tracker("s", [{"role": "user", "content": "go"}])  # stripped
+    assert SKILL_RELOAD_STATES not in save(stage())  # closing save, still unconfirmed
+    host._discard_skill_tracker("s")
+    again = stage()
+    assert "active_reload" in again["content"] or again.get("_skill_context")
+    # (a) delivered: opening save files nothing, settle confirms, closing save files the state
+    assert SKILL_RELOAD_STATES not in save(again)
+    host._settle_skill_tracker("s", [again])
+    assert save(again)[SKILL_RELOAD_STATES] == {"a": "B"}
+
 
 def _watch(k32, tmp_path):
     from raven.memory_engine.skill_local.registry import _ChangeWatch

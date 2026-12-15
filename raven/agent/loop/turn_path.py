@@ -5817,8 +5817,11 @@ class TurnPathMixin:
                 if kept:
                     if not carries_skill_blocks(replayed_form, kept):
                         entry[SKILL_CONTEXT_FIELD] = kept
-                    if reload_states and 'source="active_reload"' in kept:
+                    confirmed = self.__dict__.get("_confirmed_reload", {}).get(session.key) == reload_states
+                    if reload_states and confirmed and 'source="active_reload"' in kept:
                         entry[SKILL_RELOAD_STATES] = reload_states
+                    elif reload_states and not confirmed:
+                        pass  # staged, not yet delivered: the opening save files no state
                     elif reload_states:
                         self._discard_skill_tracker(session.key)
                 elif reload_states:
