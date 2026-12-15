@@ -95,6 +95,16 @@ def carries_runtime_context(content: Any, lines: str) -> bool:
     return False
 
 
+def carries_skill_blocks(content: Any, blocks: str) -> bool:
+    """``carries_runtime_context`` for ``blocks`` joined from several skill blocks, each its own text part."""
+    if carries_runtime_context(content, blocks):
+        return True
+    if not isinstance(content, list):
+        return False
+    parts = [p for p in re.split(r"\n\n(?=<raven-)", blocks) if p.strip()]
+    return len(parts) > 1 and all(_block_holding(content, p) is not None for p in parts)
+
+
 def _block_holding(content: list[Any], lines: str) -> int | None:
     return next(
         (

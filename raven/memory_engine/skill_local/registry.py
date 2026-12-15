@@ -300,7 +300,7 @@ class _ChangeWatch:
             if not handle:
                 if os.path.isdir(root):  # root appeared since arm
                     return True
-            elif self._k32.WaitForSingleObject(handle, 0) == 0:
+            elif self._k32.WaitForSingleObject(handle, 0) in (0, 0xFFFFFFFF):  # signalled, or WAIT_FAILED: rescan + rearm
                 return True
         return False
 
@@ -364,6 +364,7 @@ class SkillRegistry:
         self._disk_metas: dict[tuple[str, str, bool], tuple[tuple[int, ...], SkillMeta | None]] = {}
         self._disk_revision = 0
         self._disk_dirty = True
+        self._last_complete = None  # last fully scanned catalog; served when a rescan is capped
         self._watch = _ChangeWatch()
 
     def __del__(self) -> None:
@@ -589,7 +590,7 @@ class SkillRegistry:
 
     def _rebuild(self) -> tuple[list[SkillMeta], dict, dict]:
         with self._refresh_lock:
-            while True:
+            for _ in range(4):  # bounded: independent invalidators must not starve readers
                 with self._lock:
                     snap = self._snapshot
                     if snap is not None and not self._dirty_sources:
@@ -599,6 +600,12 @@ class SkillRegistry:
                 built = self._build_snapshot(snap, dirty, generation)
                 if built is not None:
                     return built
+            with self._lock:
+                fallback = self._snapshot or self._last_complete
+            if fallback is None:
+                raise RuntimeError("skill catalog unavailable: rebuild kept racing invalidation")
+            log.warning("Skill rebuild kept racing invalidation; serving the last complete catalog")
+            return fallback
 
     def _build_snapshot(self, snap, dirty_sources: dict[str, int], generation: int):
         """Return a complete catalog (if available), or ``None`` to retry after invalidation."""
@@ -694,9 +701,11 @@ class SkillRegistry:
             if self._disk_revision != generation:
                 return None
             if truncated:
-                log.warning("Skill scan hit the entry cap; keeping the previous catalog")
-                return snap if snap is not None else ([], {}, {})
-            self._snapshot = published
+                if self._last_complete is not None:
+                    log.warning("Skill scan hit the entry cap; serving the last complete catalog")
+                    return self._last_complete
+                raise RuntimeError("skill catalog unavailable: scan hit the entry cap before a complete catalog existed")
+            self._snapshot = self._last_complete = published
             for source, generation in dirty_sources.items():
                 if self._dirty_sources.get(source) == generation:
                     del self._dirty_sources[source]
@@ -825,7 +834,7 @@ class SkillRegistry:
                                 if truncated is not None:
                                     truncated.append(True)
                                 return
-                            if os.path.normcase(entry.name) == "workspaces":
+                            if entry.name == "workspaces" and os.sep == "/":  # the old loader's "/workspaces/" test only ever matched POSIX paths
                                 continue
                             try:
                                 if entry.is_dir(follow_symlinks=True):

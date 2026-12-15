@@ -2333,6 +2333,8 @@ class TurnPathMixin:
                 # returns a cached list. The registry itself is never touched.
                 if decision.modified_tools is not None:
                     tool_defs = decision.modified_tools
+            if session_key:
+                self._settle_skill_tracker(session_key, messages)
 
             # Nothing to switch off here any more. When CacheOptimizer runs it
             # stamps the request it marked, and the provider reads that stamp on
@@ -4464,8 +4466,7 @@ class TurnPathMixin:
         else:
             self._discard_skill_tracker(session.key)
         question = session.messages[question_at:]
-        self.sessions.save(session)
-        self._commit_skill_tracker(session.key)  # only after the row is durable
+        self.sessions.save(session)  # tracker staging commits after before_iteration hooks (_settle_skill_tracker)
         if req.origin == Origin.USER and (store := getattr(self, "_active_turn_store", None)) is not None:
             await store.io(store.write_running, req)
         for _held in [h for h in (_holder or ()) if not isinstance(h, _TurnLeave)]:
@@ -5556,6 +5557,7 @@ class TurnPathMixin:
             SKILL_RELOAD_STATES,
             WIRE_CONTENT_FIELD,
             carries_runtime_context,
+            carries_skill_blocks,
         )
         from raven.context_engine.scratch import TURN_SCRATCH_KEY
         from raven.utils.image_store import IMAGE_REFS_KEY, capture_images
@@ -5804,9 +5806,9 @@ class TurnPathMixin:
             if role == "user":
                 if (
                     isinstance(skill_context_block, str) and skill_context_block
-                    and carries_runtime_context(content, skill_context_block)
+                    and carries_skill_blocks(content, skill_context_block)
                 ):
-                    if not carries_runtime_context(replayed_form, skill_context_block):
+                    if not carries_skill_blocks(replayed_form, skill_context_block):
                         entry[SKILL_CONTEXT_FIELD] = skill_context_block
                     if reload_states:
                         entry[SKILL_RELOAD_STATES] = reload_states

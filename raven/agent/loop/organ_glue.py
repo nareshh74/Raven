@@ -452,18 +452,34 @@ class OrganGlueMixin:
             messages[-1][SKILL_RELOAD_STATES] = current
         if getattr(self, "_skill_read_tracker", None) is not None and (absent or present):
             # Staged, not applied: a turn that never persists must not revoke or mark skills.
-            self.__dict__.setdefault("_pending_skill_tracker", {})[session_key] = (absent, present)
+            self.__dict__.setdefault("_pending_skill_tracker", {})[session_key] = (
+                absent, present, bool(updates or revoked))
 
     def _discard_skill_tracker(self, session_key: str) -> None:
         self.__dict__.get("_pending_skill_tracker", {}).pop(session_key, None)
 
+    def _settle_skill_tracker(self, session_key: str, messages: list[dict[str, Any]]) -> None:
+        """Commit staged tracker changes only if the final (hook-modified) user message still carries the reload."""
+        pending = self.__dict__.get("_pending_skill_tracker", {}).get(session_key)
+        if pending is None:
+            return
+        if pending[2]:
+            last = next((m for m in reversed(messages) if m.get("role") == "user"), None)
+            content = last.get("content") if last else None
+            texts = [content] if isinstance(content, str) else [
+                p.get("text", "") for p in content or [] if isinstance(p, dict)]
+            if not any('source="active_reload"' in t for t in texts if isinstance(t, str)):
+                self._discard_skill_tracker(session_key)
+                return
+        self._commit_skill_tracker(session_key)
+
     def _commit_skill_tracker(self, session_key: str) -> None:
-        """Apply tracker changes staged by ``_append_active_skill_changes`` once the turn row is persisted."""
+        """Apply tracker changes staged by ``_append_active_skill_changes`` once the turn is persisted and delivered."""
         pending = self.__dict__.get("_pending_skill_tracker", {}).pop(session_key, None)
         tracker = getattr(self, "_skill_read_tracker", None)
         if pending is None or tracker is None:
             return
-        absent, present = pending
+        absent, present = pending[0], pending[1]
         if absent:
             tracker.revoke(absent, session_key=session_key)
         resident = tracker.resident_keys(session_key=session_key)

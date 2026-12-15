@@ -1,6 +1,8 @@
 """Regression: registry revision tracks disk edits cheaply (H1/H3) and
 organ_glue router/snapshot cache keys include blocklist (H2)."""
 import os
+
+import pytest
 import subprocess
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -75,6 +77,7 @@ def _directory_link(link, target):
         link.symlink_to(target, target_is_directory=True)
 
 
+@pytest.mark.skipif(os.name == "nt", reason="the old loader's /workspaces/ exclusion never matched Windows paths")
 def test_revision_prunes_workspace_tree_and_detects_linked_skill_edit(tmp_path, monkeypatch):
     reg = _registry(tmp_path, 1)
     builtin = tmp_path / "builtin"
@@ -349,7 +352,8 @@ def test_entry_cap_never_publishes_an_incomplete_catalog(tmp_path, monkeypatch):
     with monkeypatch.context() as patch:
         patch.setattr(SkillRegistry, "_MAX_SCAN_ENTRIES", 2)
         initial = reg.revision()
-        assert reg.list_all() == []
+        with pytest.raises(RuntimeError, match="unavailable"):  # no complete catalog yet: report, never an empty success
+            reg.list_all()
         assert reg._snapshot is None and reg._disk_signature is None
     before = reg.list_all()
     revision = reg.revision()
@@ -398,8 +402,7 @@ def test_capped_rebuild_does_not_return_an_invalidated_catalog(tmp_path, monkeyp
         return build(*args, **kwargs)
 
     monkeypatch.setattr(reg, "_build_meta", invalidate)
-    assert reg.list_all() == []
-    assert reg._snapshot is None
+    assert len(reg.list_all()) == 2  # last complete catalog survives the capped, raced rebuild
 
 
 def test_external_link_target_deletion_and_restoration_flip_polled_revision(tmp_path, monkeypatch):
@@ -442,3 +445,80 @@ def test_dangling_file_link_target_stays_tracked(tmp_path, monkeypatch):
     assert stamps.get(manual, "absent") is None and stamps.get(str(real), "absent") is None
     real.write_text("x", encoding="utf-8")
     assert SkillRegistry._file_stamp(str(real)) != stamps[str(real)]  # recreation is detectable
+
+
+def test_capped_rebuild_after_hard_invalidation_serves_last_complete(tmp_path, monkeypatch):
+    reg = _registry(tmp_path, 2)
+    complete = reg.list_all()
+    reg.invalidate_cache()
+    monkeypatch.setattr(SkillRegistry, "_MAX_SCAN_ENTRIES", 1)
+    assert reg.list_all() == complete
+
+
+def test_rebuild_bounded_under_concurrent_invalidation(tmp_path):
+    reg = _registry(tmp_path, 2)
+    complete = reg.list_all()
+    reg.invalidate_source("builtin")
+    real_build, calls = reg._build_meta, []
+
+    def always_racing(*a, **k):
+        calls.append(1)
+        reg.invalidate_cache()
+        return real_build(*a, **k)
+
+    reg._build_meta = always_racing
+    assert reg.list_all() == complete  # terminates, serves the last complete catalog
+    assert len(calls) < 50
+
+
+def test_rebuild_racing_forever_without_any_catalog_reports_unavailable(tmp_path):
+    reg = _registry(tmp_path, 1)
+    real_build = reg._build_meta
+
+    def racing(*a, **k):
+        reg.invalidate_cache()
+        return real_build(*a, **k)
+
+    reg._build_meta = racing
+    with pytest.raises(RuntimeError, match="unavailable"):
+        reg.list_all()
+
+
+def test_failed_windows_wait_is_treated_as_dirty(tmp_path):
+    from raven.memory_engine.skill_local.registry import _ChangeWatch
+
+    watch = _ChangeWatch()
+    watch._k32 = type("K", (), {"WaitForSingleObject": staticmethod(lambda h, t: 0xFFFFFFFF)})()
+    watch._handles = {str(tmp_path): 7}
+    assert watch.poll([str(tmp_path)]) is True
+
+
+def test_workspaces_directory_is_pruned_only_on_posix_like_the_old_loader(tmp_path, monkeypatch):
+    _mk(tmp_path / "builtin" / "workspaces", "ws-skill")
+    found = {d.name for d, _ in SkillRegistry._iter_skill_dirs(tmp_path / "builtin")}
+    assert found == ({"ws-skill"} if os.sep == "\\" else set())
+
+
+def test_multimodal_reload_plus_routed_block_keeps_bookkeeping():
+    from raven.context_engine.runtime_context import carries_skill_blocks
+
+    reload_block = '<raven-skill-context source="active_reload" states="a=X">r</raven-skill-context>'
+    routed = "<raven-restored-skills>b</raven-restored-skills>"
+    parts = [{"type": "text", "text": "go"}, {"type": "text", "text": reload_block},
+             {"type": "text", "text": routed}]
+    joined = f"{reload_block}\n\n{routed}"
+    assert carries_skill_blocks(parts, joined)
+    assert not carries_skill_blocks(parts[:2], joined)  # one block stripped
+
+
+def test_hook_stripped_reload_is_not_committed():
+    host, ns = _host()
+    tracker = host._skill_read_tracker = SkillReadTracker()
+    tracker.mark_read("a", session_key="s", canonical_id="a", content_digest="A")
+    msg = _turn(host, ns, [], {"a": "A"}, {})  # stages a revocation + reload block
+    msg["content"] = "go"  # before_iteration hook strips the reload
+    host._settle_skill_tracker("s", [msg])
+    assert tracker.has_read("a", session_key="s")
+    msg = _turn(host, ns, [], {"a": "A"}, {})
+    host._settle_skill_tracker("s", [msg])  # delivered: commits
+    assert not tracker.has_read("a", session_key="s")

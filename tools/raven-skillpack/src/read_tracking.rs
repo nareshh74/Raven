@@ -323,11 +323,20 @@ fn is_skill_read_path(path: PathBuf, cwd: &Path) -> bool {
     })
 }
 
+/// Directory relative reads resolve against: `input.workdir` (relative to `fallback`), else `payload.cwd`, else `fallback`.
+fn effective_cwd(input: &Value, payload: &Value, fallback: &Path) -> PathBuf {
+    let base = payload.get("cwd").and_then(Value::as_str).map(PathBuf::from)
+        .unwrap_or_else(|| fallback.to_path_buf());
+    match input.get("workdir").and_then(Value::as_str) {
+        Some(dir) => base.join(dir),
+        None => base,
+    }
+}
+
 /// True when a resolved skill manual or reference read was rejected as partial evidence.
 pub fn rejected_partial_read(tool: &str, input: Option<&Value>, payload: &Value, home: &Path) -> bool {
     let Some(input) = input else { return false };
-    let cwd = input.get("workdir").or_else(|| payload.get("cwd"))
-        .and_then(Value::as_str).map(Path::new).unwrap_or(Path::new("."));
+    let cwd = &effective_cwd(input, payload, Path::new("."));
     let tool = tool.to_lowercase();
     if matches!(tool.as_str(), "read" | "read_file" | "view") {
         return partial_read(input) && native_read_path(input, home)
@@ -516,7 +525,7 @@ pub fn mark_verified_read(
     let path = if path.is_absolute() {
         path
     } else {
-        cwd.join(path)
+        effective_cwd(input, payload, &cwd).join(path)
     };
     let Ok(path) = std::fs::canonicalize(path) else {
         return Ok(());
@@ -732,6 +741,23 @@ mod tests {
                 "tool_response":failure
             })));
         }
+    }
+
+    #[test]
+    fn full_and_partial_reads_share_the_effective_workdir() {
+        let temp = tempfile::tempdir().unwrap();
+        let (cwd, work) = (temp.path().join("cwd"), temp.path().join("cwd/work"));
+        std::fs::create_dir_all(work.join("s/references")).unwrap();
+        std::fs::write(work.join("s/SKILL.md"), "m").unwrap();
+        std::fs::write(work.join("s/references/g.md"), "g").unwrap();
+        let payload = serde_json::json!({"cwd": cwd});
+        for workdir in [serde_json::json!("work"), serde_json::json!(work)] {
+            let input = serde_json::json!({"command": "head -n 3 s/references/g.md", "workdir": workdir});
+            assert_eq!(effective_cwd(&input, &payload, Path::new(".")), cwd.join(input["workdir"].as_str().unwrap()));
+            assert!(rejected_partial_read("Bash", Some(&input), &payload, temp.path()));
+        }
+        let none = serde_json::json!({"command": "cat s/SKILL.md"});
+        assert_eq!(effective_cwd(&none, &payload, Path::new(".")), cwd);
     }
 
     #[test]
