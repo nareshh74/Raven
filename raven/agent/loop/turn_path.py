@@ -1396,6 +1396,7 @@ class TurnPathMixin:
         fallback: str | None = None,
         synthesis_policy: TurnSynthesisPolicy | None = None,
         iteration_cap: Any = _ITERATION_CAP_FROM_LOOP,
+        session_key: str | None = None,
     ) -> str:
         """Wrap up an interrupted turn with tools withheld from the model.
 
@@ -1516,6 +1517,10 @@ class TurnPathMixin:
                     # copy of it would read as the model thinking twice.
                     response = await _invoke(rows, retry_kwargs, stream=stream, stream_reasoning=False)
                     text = (self._strip_think(response.content) or "") if response.finish_reason != "error" else ""
+            if session_key and text and response.finish_reason != "error":
+                # The wrap-up payload is a delivery too: settle against what it actually carried.
+                self._restore_skill_tracker(session_key, [])  # re-stage the turn's staging only
+                self._settle_skill_tracker(session_key, rows)
             return response, text
 
         if synthesis_policy is not None:
@@ -3882,6 +3887,7 @@ class TurnPathMixin:
                 _model_facing(messages),
                 active_model,
                 list(fallbacks_left),
+                session_key=session_key,
                 on_token_delta=wrap_up_gate or on_token_delta,
                 on_reasoning_delta=on_reasoning_delta,
                 reasoning_effort=turn_effort,
@@ -4487,9 +4493,13 @@ class TurnPathMixin:
             )
         else:
             # The resume row is synthetic and never filed: settle the tracker on what it delivers, file no state.
-            pending = self.__dict__.get("_pending_skill_tracker", {}).get(session.key)
-            if pending:
-                self.__dict__["_pending_skill_tracker"][session.key] = (pending[0], pending[1], None, *pending[3:])
+            # Both the pending staging and the copy later calls re-stage from: no historical row may be refiled.
+            for store, slot in (("_pending_skill_tracker", None), ("_skill_restore", 3)):
+                held = self.__dict__.get(store, {}).get(session.key)
+                staged = held if slot is None else (held[slot] if held else None)
+                if staged:
+                    cleared = (staged[0], staged[1], None, *staged[3:])
+                    self.__dict__[store][session.key] = cleared if slot is None else (*held[:3], cleared, *held[4:])
         question = session.messages[question_at:]
         self.sessions.save(session)  # tracker staging commits after before_iteration hooks (_settle_skill_tracker)
         if req.origin == Origin.USER and (store := getattr(self, "_active_turn_store", None)) is not None:

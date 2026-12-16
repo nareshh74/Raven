@@ -1508,6 +1508,30 @@ async def test_overflow_retry_settles_against_the_retry_payload(workspace, monke
         assert not any("A2-BODY" in str(m) or SKILL_RELOAD_STATES in m for m in rows)
 
 
+def _stage_on_assembly(agent, monkeypatch, digest="A2", frozen="A1"):
+    from types import SimpleNamespace
+
+    snap = SimpleNamespace(by_canonical_id={"a": SimpleNamespace(
+        name="a", canonical_id="a", content_digest=digest, body=f"{digest}-BODY")})
+    real = agent._append_active_skill_changes
+    asm = agent._assemble_context_messages
+
+    async def build(*a, **k):
+        msgs = await asm(*a, **k)
+        real(_KEY, "log", msgs, {"a": frozen}, snap)
+        return msgs
+
+    monkeypatch.setattr(agent, "_assemble_context_messages", build)
+
+
+def _a2_on_disk(agent):
+    from raven.context_engine.runtime_context import SKILL_RELOAD_STATES
+
+    rows = [m for m in _reloaded(agent) if m.get("role") == "user"]
+    return any("A2-BODY" in str(m) or SKILL_RELOAD_STATES in m for m in rows)
+
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("after_delivery", [True, False])
 async def test_a_short_circuit_keeps_an_earlier_delivery(workspace, monkeypatch, after_delivery):
@@ -1521,12 +1545,7 @@ async def test_a_short_circuit_keeps_an_earlier_delivery(workspace, monkeypatch,
 
         async def before_iteration(self, ctx):
             Stop.n += 1
-            if Stop.n == 1 and not after_delivery:  # staged on the assembled opening row, before the short-circuit
-                from types import SimpleNamespace
-
-                snap = SimpleNamespace(by_canonical_id={"a": SimpleNamespace(
-                    name="a", canonical_id="a", content_digest="A2", body="A2-BODY")})
-                agent._append_active_skill_changes(_KEY, "log", ctx.messages, {"a": "A1"}, snap)
+            if Stop.n == 1 and not after_delivery:  # staged by the real assembly, before this hook
                 live = ctx.messages[-1]
                 staged_live.append("A2-BODY" in str(live["content"]) and live.get(SKILL_RELOAD_STATES) == {"a": "A2"})
             if Stop.n == (2 if after_delivery else 1):
@@ -1536,6 +1555,8 @@ async def test_a_short_circuit_keeps_an_earlier_delivery(workspace, monkeypatch,
     provider = _ScriptProvider([_tool_step(1), LLMResponse(content="done", finish_reason="stop")])
     agent = _agent(workspace, provider, compact=False, hooks=[Stop()])
     tracker = _a2_setup(agent, monkeypatch, stage_at=1 if after_delivery else 0)
+    if not after_delivery:
+        _stage_on_assembly(agent, monkeypatch)
     await agent._process_message(_turn("go"))
     rows = [m for m in _reloaded(agent) if m.get("role") == "user"]
     if after_delivery:
@@ -1547,35 +1568,56 @@ async def test_a_short_circuit_keeps_an_earlier_delivery(workspace, monkeypatch,
         assert not any("A2-BODY" in str(m) or SKILL_RELOAD_STATES in m for m in rows)
 
 
-class _CancelAfterDelivery(AgentHook):
-    name = "cancel_after_delivery"
-    n = 0
-
-    async def before_iteration(self, ctx):
-        _CancelAfterDelivery.n += 1
-        if _CancelAfterDelivery.n == 2:
-            raise asyncio.CancelledError()
-        return HookDecision()
-
-
 @pytest.mark.asyncio
 @pytest.mark.parametrize("delivered", [True, False])
 async def test_cancelled_turn_files_the_reload_the_tracker_recorded(workspace, monkeypatch, delivered):
     from raven.context_engine.runtime_context import SKILL_RELOAD_STATES
 
-    _CancelAfterDelivery.n = 0 if delivered else 1  # not delivered: cancelled before any call settles
+    seen: dict[str, Any] = {}
+
+    class Cancel(AgentHook):
+        name = "cancel"
+        n = 0
+
+        async def before_iteration(self, ctx):
+            Cancel.n += 1
+            if Cancel.n == 1:
+                live = next(m for m in ctx.messages if m.get("role") == "user" and "A2-BODY" in str(m.get("content")))
+                seen["staged"] = live.get(SKILL_RELOAD_STATES) == {"a": "A2"}
+                seen["on_disk_before"] = _a2_on_disk(agent)  # no save has filed it yet
+                if not delivered:
+                    raise asyncio.CancelledError()
+            return HookDecision()
+
     provider = _ScriptProvider([_tool_step(1), LLMResponse(content="done", finish_reason="stop")])
-    agent = _agent(workspace, provider, compact=False, hooks=[_CancelAfterDelivery()])
-    tracker = _a2_setup(agent, monkeypatch, stage_at=1)
+    agent = _agent(workspace, provider, compact=False, hooks=[Cancel()])
+    tracker = _a2_setup(agent, monkeypatch, stage_at=0)
+    _stage_on_assembly(agent, monkeypatch)
+
+    real_save = agent._save_turn
+
+    def save(*a, **k):  # the first incremental save is cancelled before it files anything
+        if k.get("final") is False and not seen.get("cut"):
+            seen["cut"] = True
+            seen["settled"] = ("a", "A2") in tracker.resident_keys(session_key=_KEY)
+            seen["on_disk_mid"] = _a2_on_disk(agent)
+            raise asyncio.CancelledError()
+        return real_save(*a, **k)
+
+    if delivered:
+        monkeypatch.setattr(agent, "_save_turn", save)
     with pytest.raises(asyncio.CancelledError):
         await agent._process_message(_turn("go"))
+    if delivered:
+        assert seen["settled"] is True and seen["on_disk_mid"] is False
+    assert seen["staged"] is True and seen["on_disk_before"] is False
     rows = [m for m in _reloaded(agent) if m.get("role") == "user"]
     if delivered:
         assert ("a", "A2") in tracker.resident_keys(session_key=_KEY)
         assert any("A2-BODY" in str(m) and m.get(SKILL_RELOAD_STATES) == {"a": "A2"} for m in rows)
     else:
         assert ("a", "A1") in tracker.resident_keys(session_key=_KEY)
-        assert not any("A2-BODY" in str(m) or SKILL_RELOAD_STATES in m for m in rows)
+        assert not _a2_on_disk(agent)
 
 
 @pytest.mark.asyncio
@@ -1624,3 +1666,76 @@ async def test_resume_settles_the_reload_its_synthetic_row_delivers(workspace, m
         assert "A2-BODY" not in sent and ("a", "A1") in resident and ("a", "A2") not in resident
     else:
         assert "A2-BODY" in sent and ("a", "A2") in resident and ("a", "A1") not in resident
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("synthesis_ok", [True, False])
+async def test_exhaustion_synthesis_settles_the_payload_it_delivered(workspace, monkeypatch, synthesis_ok):
+    import re
+
+    err = LLMResponse(content="", finish_reason="error")
+    steps = [_tool_step(i) for i in range(12)] + [LLMResponse(content="wrapped up", finish_reason="stop") if synthesis_ok else err]
+    provider = _ScriptProvider(steps)
+    agent = _agent(workspace, provider, compact=False)
+    tracker = _a2_setup(agent, monkeypatch, stage_at=0)
+    _stage_on_assembly(agent, monkeypatch)
+    original = agent.strategies.before_llm_call
+    kept: dict[int, Any] = {}
+
+    async def strip(messages, tools, model):  # the normal calls never carry A2
+        messages, tools, model = await original(messages, tools, model)
+        for m in messages:
+            if m.get("role") == "user" and isinstance(m.get("content"), str):
+                kept.setdefault(id(m), (m, m["content"]))
+                m["content"] = re.sub(r"<raven-skill-context.*?</raven-skill-context>", "", m["content"], flags=re.S)
+        return messages, tools, model
+
+    monkeypatch.setattr(agent.strategies, "before_llm_call", strip)
+    real_synth = agent._synthesize_final_on_exhaustion
+
+    async def synth(*a, **k):  # the wrap-up carries the turn's own, unfiltered rows
+        for m, content in kept.values():
+            m["content"] = content
+        return await real_synth(*a, **k)
+
+    monkeypatch.setattr(agent, "_synthesize_final_on_exhaustion", synth)
+    if not synthesis_ok:  # tools=None calls bypass the script, so fail the wrap-up explicitly
+        async def refuse(*a, **k):
+            return LLMResponse(content="", finish_reason="error")
+
+        monkeypatch.setattr(agent.provider, "chat_with_retry", refuse)
+    if synthesis_ok:
+        await agent._process_message(_turn("go"))
+    else:
+        with pytest.raises(Exception):  # an answerless turn: nothing was delivered
+            await agent._process_message(_turn("go"))
+    if synthesis_ok:
+        assert ("a", "A2") in tracker.resident_keys(session_key=_KEY)
+        assert _a2_on_disk(agent)
+    else:
+        assert ("a", "A1") in tracker.resident_keys(session_key=_KEY)
+        assert not _a2_on_disk(agent)
+
+
+@pytest.mark.asyncio
+async def test_resume_never_refiles_a_historical_row_on_later_calls(workspace, monkeypatch):
+    import dataclasses
+    from types import SimpleNamespace
+
+    from raven.agent.tools.skill_gates import SkillReadTracker
+    from raven.context_engine.runtime_context import SKILL_RELOAD_STATES
+
+    provider = _ScriptProvider([_tool_step(1), LLMResponse(content="done", finish_reason="stop")])
+    agent = _agent(workspace, provider, compact=False)
+    _seed_history(agent)
+    tracker = agent._skill_read_tracker = SkillReadTracker()
+    tracker.mark_read("a", session_key=_KEY, canonical_id="a", content_digest="A1")
+    mk = lambda d: SimpleNamespace(by_canonical_id={"a": SimpleNamespace(name="a", canonical_id="a", content_digest=d, body=f"{d}-BODY")})
+    hist_row = next(m for m in agent.sessions.get_or_create(_KEY).messages if m.get("role") == "user")
+    hist_row["content"] += "<hist-sentinel>"
+    before = dict(hist_row)
+    _stage_on_assembly(agent, monkeypatch, digest="A3")
+    await agent._process_message(dataclasses.replace(_turn("go"), resume_continuation=True))
+    row = next(m for m in _reloaded(agent) if m.get("role") == "user")
+    assert row.get(SKILL_RELOAD_STATES) == before.get(SKILL_RELOAD_STATES)  # never stamped with the resume digest
+    assert ("a", "A3") in tracker.resident_keys(session_key=_KEY)
