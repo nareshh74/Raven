@@ -1674,42 +1674,39 @@ async def test_exhaustion_synthesis_settles_the_payload_it_delivered(workspace, 
     import re
 
     err = LLMResponse(content="", finish_reason="error")
-    steps = [_tool_step(i) for i in range(12)] + [LLMResponse(content="wrapped up", finish_reason="stop") if synthesis_ok else err]
+    steps = [_tool_step(i) for i in range(12)]
     provider = _ScriptProvider(steps)
     agent = _agent(workspace, provider, compact=False)
     tracker = _a2_setup(agent, monkeypatch, stage_at=0)
     _stage_on_assembly(agent, monkeypatch)
     original = agent.strategies.before_llm_call
-    kept: dict[int, Any] = {}
-
-    async def strip(messages, tools, model):  # the normal calls never carry A2
+    async def strip(messages, tools, model):  # the normal calls never carry A2; the live rows keep it
         messages, tools, model = await original(messages, tools, model)
+        messages = [dict(m) for m in messages]
         for m in messages:
             if m.get("role") == "user" and isinstance(m.get("content"), str):
-                kept.setdefault(id(m), (m, m["content"]))
                 m["content"] = re.sub(r"<raven-skill-context.*?</raven-skill-context>", "", m["content"], flags=re.S)
         return messages, tools, model
 
     monkeypatch.setattr(agent.strategies, "before_llm_call", strip)
-    real_synth = agent._synthesize_final_on_exhaustion
+    wrapups: list[list[dict]] = []
 
-    async def synth(*a, **k):  # the wrap-up carries the turn's own, unfiltered rows
-        for m, content in kept.values():
-            m["content"] = content
-        return await real_synth(*a, **k)
+    scripted = agent.provider.chat_with_retry
 
-    monkeypatch.setattr(agent, "_synthesize_final_on_exhaustion", synth)
-    if not synthesis_ok:  # tools=None calls bypass the script, so fail the wrap-up explicitly
-        async def refuse(*a, **k):
-            return LLMResponse(content="", finish_reason="error")
+    async def wrapup(*a, messages=None, tools=None, **k):  # the tool-less wrap-up call bypasses the script
+        if tools:
+            return await scripted(*a, messages=messages, tools=tools, **k)
+        wrapups.append([dict(m) for m in messages])
+        if synthesis_ok:
+            return LLMResponse(content="wrapped up", finish_reason="stop")
+        return LLMResponse(content="", finish_reason="error")
 
-        monkeypatch.setattr(agent.provider, "chat_with_retry", refuse)
+    monkeypatch.setattr(agent.provider, "chat_with_retry", wrapup)
+    await agent._process_message(_turn("go"))  # a failed wrap-up answers with the static fallback
+    loop_calls = provider.main_calls[:12]
+    assert loop_calls and not any("A2-BODY" in t for c in loop_calls for t in _texts(c))  # the filter really held
     if synthesis_ok:
-        await agent._process_message(_turn("go"))
-    else:
-        with pytest.raises(Exception):  # an answerless turn: nothing was delivered
-            await agent._process_message(_turn("go"))
-    if synthesis_ok:
+        assert any("A2-BODY" in t for t in _texts(wrapups[-1]))  # only the wrap-up carried it
         assert ("a", "A2") in tracker.resident_keys(session_key=_KEY)
         assert _a2_on_disk(agent)
     else:
@@ -1734,8 +1731,19 @@ async def test_resume_never_refiles_a_historical_row_on_later_calls(workspace, m
     hist_row = next(m for m in agent.sessions.get_or_create(_KEY).messages if m.get("role") == "user")
     hist_row["content"] += "<hist-sentinel>"
     before = dict(hist_row)
+    plain_asm = agent._assemble_context_messages
     _stage_on_assembly(agent, monkeypatch, digest="A3")
     await agent._process_message(dataclasses.replace(_turn("go"), resume_continuation=True))
     row = next(m for m in _reloaded(agent) if m.get("role") == "user")
     assert row.get(SKILL_RELOAD_STATES) == before.get(SKILL_RELOAD_STATES)  # never stamped with the resume digest
     assert ("a", "A3") in tracker.resident_keys(session_key=_KEY)
+    # follow-up turn reverts the skill to A1: replay must not resurrect A2, and residency follows A3 -> A1
+    monkeypatch.setattr(agent, "_assemble_context_messages", plain_asm)
+    _stage_on_assembly(agent, monkeypatch, digest="A1", frozen="A3")
+    provider._script.append(LLMResponse(content="next", finish_reason="stop"))
+    mark = len(provider.main_calls)
+    await agent._process_message(_turn("again"))
+    follow = provider.main_calls[mark:]
+    assert follow and not any("A2-BODY" in str(c) or "A3-BODY" in str(c) for c in follow)
+    assert next(m for m in _reloaded(agent) if m.get("role") == "user").get(SKILL_RELOAD_STATES) == before.get(SKILL_RELOAD_STATES)
+    assert ("a", "A1") in tracker.resident_keys(session_key=_KEY) and ("a", "A3") not in tracker.resident_keys(session_key=_KEY)
