@@ -43,6 +43,7 @@ from typing import Any
 _RELATIVE_AGE = re.compile(r"\((?:\d+[smhd] ago|just now)\)")
 _DISCOVERY_TOOLS = frozenset({"read_skill", "read_file", "tool_search", "task_board"})
 _MUTATION_TOOLS = frozenset({"write_file", "edit_file", "apply_patch", "delete_file", "move_file"})
+_READ_ONLY_TOOLS = frozenset({"read_file", "read_skill", "list_dir", "find", "grep", "tool_search", "context_retrieve"})
 
 
 def _answer(result: str, blocks: Any = None) -> str:
@@ -50,7 +51,15 @@ def _answer(result: str, blocks: Any = None) -> str:
     return sha256(f"{_RELATIVE_AGE.sub('(relative age)', result)}\x00{picture}".encode()).hexdigest()
 
 
+def _target(tool: str, arguments: Any) -> tuple[str, Any]:
+    if tool == "tool_call" and isinstance(arguments, dict):
+        name = arguments.get("name")
+        return name if isinstance(name, str) else "", arguments.get("arguments", {})
+    return tool, arguments
+
+
 def _mutation(tool: str, arguments: Any, result: str) -> bool:
+    tool, arguments = _target(tool, arguments)
     if result.lstrip().lower().startswith(("error", "exit code: 1")):
         return False
     return tool in _MUTATION_TOOLS or (
@@ -69,7 +78,10 @@ def _wait(tool: str, arguments: Any) -> bool:
 
 
 def _poll(tool: str, arguments: Any) -> bool:
-    return not _mutation(tool, arguments, "") and not _wait(tool, arguments)
+    tool, arguments = _target(tool, arguments)
+    return tool in _READ_ONLY_TOOLS or (
+        tool == "task_board" and isinstance(arguments, dict) and arguments.get("action") == "recall"
+    )
 
 
 def no_progress_key(tool: str, arguments: Any, result: str, blocks: Any = None) -> str:
@@ -311,7 +323,7 @@ class NoProgressGuard:
                 spend.waited_rechecks += 1
                 return NoProgressAction.RUN, ""
         if (
-            tool in _DISCOVERY_TOOLS
+            _target(tool, arguments)[0] in _DISCOVERY_TOOLS
             and not _mutation(tool, arguments, "")
             and self._repeated_answers >= self._refuse_at + self._max_refusals
         ):
@@ -339,13 +351,16 @@ class NoProgressGuard:
     ) -> None:
         """Count what this call answered, and arm the nudge or freeze the pair."""
         pair = no_progress_pair_key(tool, arguments)
-        answer = _answer(result, blocks)
-        key = no_progress_key(tool, arguments, result, blocks)
+        target, _ = _target(tool, arguments)
+        miss = target == "tool_search" and result.startswith("No tools matched '")
+        fingerprint_result = "No tools matched" if miss else result
+        answer = _answer(fingerprint_result, blocks)
+        key = no_progress_key(tool, arguments, fingerprint_result, blocks)
         previous = self._last_answer.get(pair)
         mutation = _mutation(tool, arguments, result)
         changed = previous is not None and previous != answer
         new_mutation = mutation and key not in self._seen
-        if new_mutation:
+        if mutation:
             for read_key in self._read_answers:
                 self._seen.pop(read_key, None)
                 self._streak.pop(read_key, None)
@@ -381,8 +396,8 @@ class NoProgressGuard:
         if changed:
             self._frozen.pop(pair, None)
             self._waited_seconds = None
-        if tool in _DISCOVERY_TOOLS and not mutation_call:
-            if answer in self._answers:
+        if target in _DISCOVERY_TOOLS and not mutation_call:
+            if miss or answer in self._answers:
                 self._repeated_answers += 1
             elif not result.lstrip().lower().startswith("error"):
                 self._repeated_answers = 0

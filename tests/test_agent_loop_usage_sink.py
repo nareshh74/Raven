@@ -122,19 +122,19 @@ def _make_agent(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "readings, expected_cap, expected_warnings",
+    "readings, estimates, expected_cap, expected_warnings",
     [
-        ([10_000, 10_000, 10_000], 10_000, 1),
-        ([10_000, 10_300, 10_200], 10_300, 1),
-        ([10_000, 40_000, 40_000], 40_000, 1),
-        ([10_000, 40_000, 90_000], 0, 0),
-        ([10_000, 10_000, 90_000], 0, 1),
-        ([10_000, 90_000, 10_000], 0, 0),
-        ([0, 0, 0], 0, 0),
+        ([10_000, 10_000, 10_000], [90_000, 90_000, 90_000], 0, 0),
+        ([88_000, 88_000, 88_000], [160_000, 220_000, 230_000], 88_000, 1),
+        ([10_000, 10_000, 10_300], [90_000, 100_000, 110_000], 0, 1),
+        ([88_000, 88_000, 91_000], [160_000, 220_000, 230_000], 0, 1),
+        ([10_000, 40_000, 40_000], [90_000, 100_000, 110_000], 40_000, 1),
+        ([10_000, 40_000, 90_000], [90_000, 100_000, 110_000], 0, 0),
+        ([0, 0, 0], [90_000, 100_000, 110_000], 0, 0),
     ],
 )
 async def test_silent_truncation_requires_stable_plateau_and_clears_when_disproved(
-    workspace, monkeypatch, readings, expected_cap, expected_warnings
+    workspace, monkeypatch, readings, estimates, expected_cap, expected_warnings
 ):
     class TruncatedProvider(UsageProvider):
         def __init__(self):
@@ -172,7 +172,10 @@ async def test_silent_truncation_requires_stable_plateau_and_clears_when_disprov
     )
     memory = ObservedMemory(agent.harness.memory)
     agent.harness = replace(agent.harness, memory=memory)
-    monkeypatch.setattr(agent_loop_main, "estimate_prompt_tokens", lambda *args, **kwargs: 90_000)
+    monkeypatch.setattr(
+        agent_loop_main, "estimate_prompt_tokens",
+        lambda *args, **kwargs: estimates[min(max(agent.provider.calls - 1, 0), len(estimates) - 1)],
+    )
 
     warnings = []
     sink = logger.add(lambda message: warnings.append(str(message)), level="WARNING")
@@ -241,7 +244,27 @@ async def test_silent_truncation_triggers_real_proactive_compaction(workspace, m
             compaction_config=CompactionConfig(enabled=True, prune=True, reserved_tokens=1_000, trigger_ratio=0.8),
         ),
     )
-    monkeypatch.setattr(agent_loop_main, "estimate_prompt_tokens", lambda *args, **kwargs: 90_000)
+    class ObservedMemory:
+        def __init__(self, wrapped):
+            self.wrapped = wrapped
+            self.proactive = []
+
+        def __getattr__(self, name):
+            return getattr(self.wrapped, name)
+
+        async def shrink(self, messages, *, pressure, state, model):
+            cap = state.upstream_context_cap
+            result = await self.wrapped.shrink(messages, pressure=pressure, state=state, model=model)
+            if pressure == WindowPressure.PROACTIVE:
+                self.proactive.append((cap, result.changed))
+            return result
+
+    memory = ObservedMemory(agent.harness.memory)
+    agent.harness = replace(agent.harness, memory=memory)
+    monkeypatch.setattr(
+        agent_loop_main, "estimate_prompt_tokens",
+        lambda *args, **kwargs: 90_000 + max(0, provider.calls - 1) * 10_000,
+    )
 
     await agent._process_message(
         TurnRequest(
@@ -252,6 +275,8 @@ async def test_silent_truncation_triggers_real_proactive_compaction(workspace, m
         session_key="s1",
     )
 
+    assert memory.proactive[:2] == [(0, False), (0, False)]
+    assert any(cap == 10_000 and changed for cap, changed in memory.proactive[2:])
     final_tool_contents = [str(m.get("content", "")) for m in provider.seen_messages[-1] if m.get("role") == "tool"]
     final_text = " ".join(str(m.get("content", "")) for m in provider.seen_messages[-1])
     assert any(ELIDED_TOOL_OUTPUT in content for content in final_tool_contents) or "compacted brief" in final_text

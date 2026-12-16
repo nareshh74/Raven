@@ -806,6 +806,16 @@ def _web_only_registry() -> tuple[ToolRegistry, ToolSearchController]:
     return reg, ctrl
 
 
+def test_unavailable_exact_match_does_not_hide_offered_match() -> None:
+    reg = ToolRegistry()
+    reg.register(_WebOnlyTool("git", "git operations"))
+    reg.register(_FakeTool("git_status", "git status operations"))
+    ctrl = _controller(reg)
+    ctrl.refresh()
+    reg.set_channel("telegram")
+    assert [hit["name"] for hit in ctrl.search("git")] == ["git_status"]
+
+
 def test_search_hides_a_tool_this_channel_cannot_use() -> None:
     reg, ctrl = _web_only_registry()
     reg.set_channel("whatsapp")

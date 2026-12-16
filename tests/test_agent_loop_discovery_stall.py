@@ -76,6 +76,43 @@ def test_repeated_identical_successful_write_still_trips_guard():
     assert steps == ["run"] * 3 + ["run+nudge"] + ["run"] * 2 + ["refuse"] * 3 + ["end_turn"]
 
 
+def test_repeated_mutation_invalidates_reads_without_resetting_write_count():
+    guard = _guard()
+    write_a = ("write_file", {"path": "a", "content": "same"})
+    guard.record(*write_a, "written")
+    guard.record("write_file", {"path": "b"}, "written")
+    for _ in range(6):
+        guard.record("read_file", {"path": "b"}, "old")
+    assert guard.check("read_file", {"path": "b"})[0] is NoProgressAction.REFUSE
+    guard.record(*write_a, "written")
+    assert guard.check("read_file", {"path": "b"})[0] is NoProgressAction.RUN
+    for _ in range(4):
+        guard.record(*write_a, "written")
+    assert guard.check(*write_a)[0] is NoProgressAction.REFUSE
+
+
+def test_search_misses_do_not_rescue_drifting_reads():
+    guard = _guard()
+    for i in range(5):
+        guard.record("read_file", {"path": "same", "offset": i}, "same")
+        query = f"missing {i}"
+        guard.record("tool_search", {"query": query}, f"No tools matched '{query}'. Try broader or different keywords.")
+    assert guard.check("read_file", {"path": "next"})[0] is NoProgressAction.END_TURN
+
+
+def test_wait_rechecks_only_known_read_only_calls():
+    for call in [
+        ("exec", {"command": "touch output"}),
+        ("unknown", {}),
+        ("tool_call", {"name": "write_file", "arguments": {"path": "a"}}),
+    ]:
+        guard = _guard()
+        for _ in range(6):
+            guard.record(*call, "done")
+        guard.record("exec", {"command": "sleep 5"}, "Exit code: 0", duration_ms=5_000)
+        assert guard.check(*call)[0] is NoProgressAction.REFUSE
+
+
 def test_productive_multi_file_research_resets_discovery_repeat_budget():
     guard = _guard()
     for i in range(12):

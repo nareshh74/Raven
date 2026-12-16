@@ -1877,6 +1877,7 @@ class TurnPathMixin:
             session_key=session_key or "",
         )
         previous_short_reading = 0
+        previous_short_estimate = 0
         truncation_model: str | None = None
 
         async def _shrink(pressure: WindowPressure, at_model: str | None) -> ShrinkResult:
@@ -2673,7 +2674,7 @@ class TurnPathMixin:
             context_used = _call_window(response)
             prompt_used = max(0, context_used - int((response.usage or {}).get("completion_tokens", 0) or 0))
             if truncation_model != call_model:
-                previous_short_reading = 0
+                previous_short_reading = previous_short_estimate = 0
                 window.upstream_context_cap = 0
                 truncation_model = call_model
             local_prompt_tokens = estimate_prompt_tokens(call_messages, call_tools)
@@ -2682,25 +2683,29 @@ class TurnPathMixin:
                 and local_prompt_tokens > prompt_used * 1.35
                 and local_prompt_tokens - prompt_used > 20_000
             )
-            if window.upstream_context_cap and (
+            disproved = window.upstream_context_cap and (
                 prompt_used > window.upstream_context_cap * 1.02
                 or (not short and prompt_used > 0 and local_prompt_tokens > window.upstream_context_cap * 1.02)
-            ):
+            )
+            if disproved:
                 window.upstream_context_cap = 0
-            if short:
-                if (
-                    not window.upstream_context_cap
-                    and previous_short_reading
-                    and abs(prompt_used - previous_short_reading) <= max(prompt_used, previous_short_reading) * 0.05
-                ):
-                    window.upstream_context_cap = max(prompt_used, previous_short_reading)
-                    logger.warning(
-                        "Silent upstream prompt truncation suspected: local prompt {} tokens, effective upstream "
-                        "cap {} tokens on two consecutive calls; proactive compaction before the next call",
-                        local_prompt_tokens,
-                        window.upstream_context_cap,
-                    )
-            previous_short_reading = prompt_used if short else 0
+                previous_short_reading = previous_short_estimate = 0
+            elif not short:
+                previous_short_reading = previous_short_estimate = 0
+            elif (
+                not previous_short_reading
+                or local_prompt_tokens < previous_short_estimate
+                or abs(prompt_used - previous_short_reading) > max(prompt_used, previous_short_reading) * 0.05
+            ):
+                previous_short_reading, previous_short_estimate = prompt_used, local_prompt_tokens
+            elif not window.upstream_context_cap and local_prompt_tokens > previous_short_estimate * 1.05:
+                window.upstream_context_cap = max(prompt_used, previous_short_reading)
+                logger.warning(
+                    "Silent upstream prompt truncation suspected: local prompt {} tokens, effective upstream "
+                    "cap {} tokens on growing calls; proactive compaction before the next call",
+                    local_prompt_tokens,
+                    window.upstream_context_cap,
+                )
             # The stream caller (turn.* handler) may want the
             # final-iteration usage to populate `message.complete.payload.usage`
             # on the wire. Use the wire-contract TurnUsage

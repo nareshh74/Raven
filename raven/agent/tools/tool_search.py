@@ -239,10 +239,12 @@ class ToolSearchController:
         request_names = _REQUEST_VISIBLE_TOOLS.get()
         visible = (request_names if request_names is not None else self.visible_names()) if folded else set()
         exact_name = query.strip()
+        exact_tool = self._registry.get(exact_name)
         if (
             exact_name not in META_TOOL_NAMES
             and exact_name not in self._registry.schema_hidden_names()
-            and self._registry.get(exact_name) is not None
+            and exact_tool is not None
+            and self._registry.offers(exact_tool, withheld)
         ):
             ranked = [exact_name]
         else:

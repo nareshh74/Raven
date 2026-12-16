@@ -679,7 +679,7 @@ def test_a_wait_loop_whose_poll_answers_identically_is_stopped_and_says_so():
     """
     guard = _guard()
     sleep = ("exec", {"command": "sleep 5"})
-    poll = ("exec", {"command": "cat status"})
+    poll = ("read_file", {"path": "status"})
     polls = 0
     ended = None
     for round_no in range(1, 200):
@@ -745,7 +745,7 @@ def test_a_longer_wait_allows_bounded_recheck_of_a_frozen_poll():
     finished job can report DONE, while an eternally unchanging poll still ends.
     """
     guard = _guard()
-    poll = ("exec", {"command": "cat status"})
+    poll = ("read_file", {"path": "status"})
     seconds = 5
     polls = 0
     ended = None
@@ -777,7 +777,7 @@ def test_a_longer_wait_allows_bounded_recheck_of_a_frozen_poll():
 
 def test_a_longer_wait_recheck_observes_completion():
     guard = _guard()
-    poll = ("exec", {"command": "cat status"})
+    poll = ("read_file", {"path": "status"})
     for _ in range(AgentLoop._NO_PROGRESS_REFUSE):
         assert guard.check("exec", {"command": "sleep 5"})[0] is NoProgressAction.RUN
         guard.record("exec", {"command": "sleep 5"}, "Exit code: 0", duration_ms=5_000)
