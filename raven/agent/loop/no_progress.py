@@ -24,11 +24,10 @@ nothing changed the output. The nudge fired at the eighth call and the remaining
 end the turn. The turn is the largest thing this may stop -- an LLM-side fault
 degrades, it does not take the run with it.
 
-Identical answers accumulate despite intervening discovery. Successful mutations
-invalidate the evidence; truly changing answers keep polling alive. Discovery
-also has a turn-wide repeated-answer budget independent of tool arguments, so
-offset drift and query rewording cannot manufacture progress. Unique research
-answers consume none of that budget. Relative task-board ages are not changes.
+Identical exact answers accumulate despite intervening discovery. New mutations
+invalidate read evidence; truly changing answers keep polling alive. Discovery
+has a stalled-streak budget independent of tool arguments, reset by fresh
+answers. Relative task-board ages are not changes.
 """
 
 from __future__ import annotations
@@ -67,6 +66,10 @@ def _wait(tool: str, arguments: Any) -> bool:
         and isinstance(arguments, dict)
         and bool(re.fullmatch(r"\s*sleep\s+\d+(?:\.\d+)?\s*", str(arguments.get("command", ""))))
     )
+
+
+def _poll(tool: str, arguments: Any) -> bool:
+    return not _mutation(tool, arguments, "") and not _wait(tool, arguments)
 
 
 def no_progress_key(tool: str, arguments: Any, result: str, blocks: Any = None) -> str:
@@ -214,6 +217,7 @@ class _Spend:
 
     refusals: int = 0
     establishments: int = 0
+    waited_rechecks: int = 0
 
     @property
     def used(self) -> int:
@@ -222,7 +226,7 @@ class _Spend:
         The first establishment is the evidence itself rather than a chance;
         each one after it says the chance that was granted led back here.
         """
-        return self.refusals + max(0, self.establishments - 1)
+        return self.refusals + self.waited_rechecks + max(0, self.establishments - 1)
 
 
 class NoProgressGuard:
@@ -281,6 +285,10 @@ class NoProgressGuard:
         self._answers: set[str] = set()
         self._last_answer: dict[str, str] = {}
         self._repeated_answers = 0
+        self._read_pairs: set[str] = set()
+        self._read_answers: set[str] = set()
+        self._waited = False
+        self._waited_seconds: float | None = None
 
     def check(self, tool: str, arguments: Any) -> tuple[NoProgressAction, str]:
         """Whether this call may run, and what to answer it with when it may not.
@@ -291,11 +299,17 @@ class NoProgressGuard:
         for two reasons that are not time -- the model reads an error instead of
         a success, and a call with side effects does not make them again.
 
-        Discovery's repeated-answer budget catches argument drift. Established
-        exact calls then spend their refusal budget. Only a sleep can be rescued
-        by a changing poll; mutations explicitly invalidate frozen evidence.
+        Discovery's repeated-answer budget catches argument drift. A completed
+        wait can buy one read recheck from the exact call's refusal budget.
         """
         pair = no_progress_pair_key(tool, arguments)
+        frozen = self._frozen.get(pair)
+        if self._waited and frozen is not None and _poll(tool, arguments):
+            self._waited = False
+            spend = self._spend.setdefault(pair, _Spend())
+            if spend.used < self._max_refusals:
+                spend.waited_rechecks += 1
+                return NoProgressAction.RUN, ""
         if (
             tool in _DISCOVERY_TOOLS
             and not _mutation(tool, arguments, "")
@@ -305,12 +319,11 @@ class NoProgressGuard:
                 "Error: [loop] This turn is ending: discovery tools keep returning answers already "
                 "read, despite changing tools or arguments. Use the existing results and take a real next step."
             )
-        frozen = self._frozen.get(pair)
         if frozen is None:
             return NoProgressAction.RUN, ""
         spend = self._spend.setdefault(pair, _Spend())
         if spend.used >= self._max_refusals:
-            rescues = max(0, spend.establishments - 1)
+            rescues = spend.waited_rechecks + max(0, spend.establishments - 1)
             return NoProgressAction.END_TURN, no_progress_stop(tool, spend.refusals, rescues)
         if _wait(tool, arguments) and frozen.novelty != self._novelty:
             del self._frozen[pair]
@@ -321,33 +334,60 @@ class NoProgressGuard:
             no_progress_refusal(tool, frozen.repeats, self._max_refusals - spend.used),
         )
 
-    def record(self, tool: str, arguments: Any, result: str, blocks: Any = None) -> None:
+    def record(
+        self, tool: str, arguments: Any, result: str, blocks: Any = None, *, duration_ms: int | None = None
+    ) -> None:
         """Count what this call answered, and arm the nudge or freeze the pair."""
         pair = no_progress_pair_key(tool, arguments)
         answer = _answer(result, blocks)
+        key = no_progress_key(tool, arguments, result, blocks)
         previous = self._last_answer.get(pair)
         mutation = _mutation(tool, arguments, result)
         changed = previous is not None and previous != answer
-        if mutation:
-            self._seen.clear()
-            self._streak.clear()
-            self._frozen.clear()
-            self._spend.clear()
+        new_mutation = mutation and key not in self._seen
+        if new_mutation:
+            for read_key in self._read_answers:
+                self._seen.pop(read_key, None)
+                self._streak.pop(read_key, None)
+                self._novelty_at.pop(read_key, None)
+            for read_pair in self._read_pairs:
+                self._frozen.pop(read_pair, None)
+                self._spend.pop(read_pair, None)
+                self._last_answer.pop(read_pair, None)
+            self._read_answers.clear()
+            self._read_pairs.clear()
             self._answers.clear()
-            self._last_answer.clear()
-            self._armed = None
-        if mutation or changed:
+            self._repeated_answers = 0
+            if self._armed and self._armed[0] not in self._seen:
+                self._armed = None
+        mutation_call = _mutation(tool, arguments, "")
+        waiting = _wait(tool, arguments)
+        if not mutation_call and not waiting:
+            self._read_pairs.add(pair)
+            self._read_answers.add(key)
+        if new_mutation or changed:
             self._novelty += 1
-            if mutation or answer not in self._answers:
-                self._repeated_answers = 0
+        if waiting:
+            seconds = float(str(arguments["command"]).split()[1])
+            succeeded = result.strip() == "Exit code: 0"
+            long_enough = duration_ms >= max(1, seconds * 900) if duration_ms is not None else (
+                self._waited_seconds is not None and seconds > self._waited_seconds
+            )
+            self._waited = seconds > 0 and succeeded and long_enough
+            if seconds > 0 and succeeded:
+                self._waited_seconds = seconds
+        else:
+            self._waited = False
         if changed:
             self._frozen.pop(pair, None)
-        if tool in _DISCOVERY_TOOLS:
+            self._waited_seconds = None
+        if tool in _DISCOVERY_TOOLS and not mutation_call:
             if answer in self._answers:
                 self._repeated_answers += 1
+            elif not result.lstrip().lower().startswith("error"):
+                self._repeated_answers = 0
             self._answers.add(answer)
         self._last_answer[pair] = answer
-        key = no_progress_key(tool, arguments, result, blocks)
         seen = self._seen.get(key, 0) + 1
         self._seen[key] = seen
         if seen >= self._nudge_at and key not in self._nudged and len(self._nudged) < self._max_nudges:

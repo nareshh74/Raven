@@ -576,13 +576,17 @@ class TestTheLadder:
     @pytest.mark.parametrize("new_body,resident", [
         ("New alpha instructions", True),
         ("[read_skill already loaded] workspace/alpha: follow the body already in this turn's context.", False),
+        ("Error: read_skill session budget exhausted (1 reads). Use the skills already in context.", False),
     ])
     async def test_pruning_old_copy_checks_new_body_not_reminder(self, tmp_path: Path, new_body, resident) -> None:
         from raven.agent.tools.skill_gates import SkillReadTracker
+        from raven.security.trust import wrap_untrusted
 
         session = _tool_heavy()
         session[1:3] = _tool_exchange("big-1", "read_skill", BIG_RESULT, '{"skill_id": "local/alpha"}')
-        session += _tool_exchange("big-1", "read_skill", new_body, '{"skill_id": "workspace/alpha"}')
+        session += _tool_exchange(
+            "big-2", "read_skill", wrap_untrusted(new_body, source="read_skill"), '{"skill_id": "workspace/alpha"}'
+        )
         tracker = SkillReadTracker()
         tracker.mark_read("alpha", canonical_id="workspace/alpha", session_key="s1")
         builder = _builder(tmp_path)
@@ -590,6 +594,60 @@ class TestTheLadder:
         segment = await builder.build(_ctx(session))
         assert segment.meta["pruned_skill_ids"] == ("workspace/alpha",)
         assert tracker.is_resident("alpha", session_key="s1") is resident
+
+    @pytest.mark.parametrize("with_metadata", [True, False])
+    async def test_pruning_bare_dir_key_evicts_when_display_name_differs(self, tmp_path: Path, with_metadata: bool) -> None:
+        from raven.agent.tools.skill_gates import SkillReadTracker
+
+        session = _tool_heavy()
+        session[1:3] = _tool_exchange("big-1", "read_skill", BIG_RESULT, '{"skill_id": "dirkey"}')
+        if with_metadata:
+            session[2]["metadata"] = {"skill_delivery": {"skill_id": "workspace/dirkey", "section": ""}}
+        tracker = SkillReadTracker()
+        tracker.mark_read("Pretty Name", canonical_id="workspace/dirkey", session_key="s1")
+        builder = _builder(tmp_path)
+        builder.bind_skill_compaction(tracker=tracker)
+        segment = await builder.build(_ctx(session))
+        assert segment.meta["pruned_skill_ids"] == ("workspace/dirkey",)
+        assert not tracker.is_resident("Pretty Name", session_key="s1")
+
+    async def test_pruning_full_body_retains_surviving_section_and_preserves_layer0(self, tmp_path: Path) -> None:
+        from raven.agent.tools.skill_gates import SkillReadTracker
+
+        session = _tool_heavy()
+        session[1:3] = _tool_exchange("big-1", "read_skill", BIG_RESULT, '{"skill_id": "local/alpha"}')
+        session[2]["metadata"] = {"skill_delivery": {"skill_id": "workspace/alpha", "section": ""}}
+        section_exchange = _tool_exchange(
+            "sec-1", "read_skill", "## Setup\nSteps.", '{"skill_id": "local/alpha", "section": "## Setup"}'
+        )
+        section_exchange[1]["metadata"] = {"skill_delivery": {"skill_id": "workspace/alpha", "section": "setup"}}
+        session += section_exchange
+        tracker = SkillReadTracker()
+        tracker.mark_read("alpha", canonical_id="workspace/alpha", session_key="s1")
+        builder = _builder(tmp_path)
+        builder.bind_skill_compaction(tracker=tracker)
+        await builder.build(_ctx(session))
+        assert not tracker.is_resident("alpha", session_key="s1")
+        assert not tracker.has_read("alpha", session_key="s1")
+        rec = next(r for r in tracker.records(session_key="s1") if r.canonical_id == "workspace/alpha")
+        assert rec.loaded_sections == ("setup",)
+        assert rec.resident_in_context is True
+
+        layer0 = SkillReadTracker()
+        layer0.reconcile_startup_skills(
+            mandatory_names=("alpha",),
+            full_deltas=(("alpha", "workspace/alpha", "d-alpha"),),
+            session_key="s1",
+        )
+        layer0.mark_read("alpha", canonical_id="workspace/alpha", content_digest="d-alpha", session_key="s1")
+        session_only_full = _tool_heavy()
+        session_only_full[1:3] = _tool_exchange("big-1", "read_skill", BIG_RESULT, '{"skill_id": "local/alpha"}')
+        session_only_full[2]["metadata"] = {"skill_delivery": {"skill_id": "workspace/alpha", "section": ""}}
+        builder2 = _builder(tmp_path / "layer0")
+        builder2.bind_skill_compaction(tracker=layer0)
+        await builder2.build(_ctx(session_only_full))
+        assert layer0.is_resident("alpha", session_key="s1")
+        assert layer0.has_read("alpha", session_key="s1")
 
     async def test_shortening_one_result_is_enough_to_stay_whole(self, tmp_path: Path) -> None:
         session = _tool_heavy()

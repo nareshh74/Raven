@@ -12801,7 +12801,7 @@ def _backend_builder(backends: dict[str, Any], built: list[DagNodeSpec] | None =
 
 
 @pytest.mark.parametrize("scenario", [
-    "failover", "lazy", "quota", "no_eligible", "no_members", "explicit", "cancel", "cancel_build", "second_fault",
+    "failover", "lazy", "quota", "no_eligible", "no_members", "pinned", "explicit", "auto_instance", "cancel", "cancel_build", "second_fault",
 ])
 async def test_pool_fault_retries_once_before_judge(monkeypatch, scenario):
     from raven.acp_client.protocol import AcpRemoteError
@@ -12817,6 +12817,7 @@ async def test_pool_fault_retries_once_before_judge(monkeypatch, scenario):
     cancel = asyncio.Event()
     calls = []
     judged = []
+    judged_instances = []
 
     class Harness:
         def __init__(self, name):
@@ -12833,6 +12834,7 @@ async def test_pool_fault_retries_once_before_judge(monkeypatch, scenario):
 
     async def judge_node(**kwargs):
         judged.append(kwargs["node"].subagent)
+        judged_instances.append(kwargs["node"].instance)
         return Verdict(accomplished=True)
 
     if scenario == "no_eligible":
@@ -12840,7 +12842,7 @@ async def test_pool_fault_retries_once_before_judge(monkeypatch, scenario):
         balancer.release(cooled, pb.Outcome(pb.OutcomeKind.GROUP_LIMIT, 600))
     lease = (
         balancer.reserve_pinned("Hermes Agent", "hermes")[0]
-        if scenario == "explicit" else balancer.reserve({"Hermes Agent": "hermes"})[0]
+        if scenario == "pinned" else balancer.reserve({"Hermes Agent": "hermes"})[0]
     )
     harnesses = {name: Harness(name) for name in groups}
     built = []
@@ -12853,27 +12855,36 @@ async def test_pool_fault_retries_once_before_judge(monkeypatch, scenario):
         return result
 
     async def acquire(node, backend):
+        if scenario == "explicit":
+            assert node.instance == "owner"
+            assert not lease.pinned
         return node, backend, lease
     spec = parse_dag_spec({
         "task_summary": "exercise automatic harness failover",
         "nodes": [{
             "id": "a", "subagent": "Hermes Agent", "node_summary": "fix the node",
             "prompt_template": "fix the node",
+            **({"instance": "owner"} if scenario in {"explicit", "auto_instance"} else {}),
         }],
     })
     result = await run_dag(
         spec, resolve=_by_name(harnesses), backend=_InMemBackend(),
         workdir="/w", run_root="/hist/mas_dag", nodes_root="/hist/nodes", history_root="/hist",
-        pool_leases=None if scenario == "lazy" else {"a": lease},
-        pool_acquire=acquire if scenario == "lazy" else None, build_reassigned=build,
+        auto_instances=frozenset({"a"}) if scenario == "auto_instance" else frozenset(),
+        pool_leases=None if scenario in {"lazy", "explicit", "auto_instance"} else {"a": lease},
+        pool_acquire=acquire if scenario in {"lazy", "explicit", "auto_instance"} else None, build_reassigned=build,
         capabilities={name: AgentCapabilities() for name in groups}, cancel=cancel, judge_node=judge_node,
     )
-    retry = scenario in {"failover", "lazy", "quota", "second_fault"}
+    retry = scenario in {"failover", "lazy", "quota", "auto_instance", "second_fault"}
     assert calls == (["Hermes Agent", "Codex"] if retry else ["Hermes Agent"])
     assert len(built) == int(retry or scenario == "cancel_build")
+    if scenario == "explicit":
+        assert judged_instances == ["owner"]
+    if scenario == "auto_instance":
+        assert built[0].instance is None
     assert judged == (["Codex"] if retry else [] if scenario in {"cancel", "cancel_build"} else ["Hermes Agent"])
     assert balancer.snapshot()["leases"] == 0
-    if scenario in {"failover", "lazy", "quota"}:
+    if scenario in {"failover", "lazy", "quota", "auto_instance"}:
         assert result.summary["completed"] == 1
 
 

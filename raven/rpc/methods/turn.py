@@ -18,6 +18,7 @@ single-argument dispatcher handlers.
 from __future__ import annotations
 
 import asyncio
+from contextlib import nullcontext
 from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
@@ -902,6 +903,13 @@ async def turn_cancel(
         loop = _safe_invoke_factory(agent_loop_factory)
         manager = getattr(loop, "subagents", None) if loop is not None else None
         if manager is not None:
+            if parsed.target is not None:
+                cancel_instance = getattr(manager, "cancel_by_instance", None)
+                if not callable(cancel_instance):
+                    return 0
+                return int(await cancel_instance(
+                    parsed.session_key, parsed.target.agent, parsed.target.handle
+                ))
             count = await manager.cancel_by_session(parsed.session_key)
             logger.info("turn.cancel on {}: cancelled {} session subagents", parsed.session_key, count)
             return count
@@ -912,6 +920,18 @@ async def turn_cancel(
         if parsed.target is not None
         else parsed.session_key
     )
+
+    async def stop(handle: TurnHandle | None = None) -> int:
+        hold = (
+            _scheduler.hold_subagent_reports(lane)
+            if parsed.target is None and isinstance(_scheduler, Scheduler)
+            else nullcontext()
+        )
+        with hold:
+            if handle is None:
+                return await cancel_children()
+            _, count = await asyncio.gather(handle.cancel(), cancel_children())
+            return count
 
     turn_id = parsed.turn_id
     if turn_id is None and linked_turn_id is not None:
@@ -925,8 +945,7 @@ async def turn_cancel(
             return _refused(lane)
         handle = running[1]
         measured = _stopped_usage(live_usages, turn_id)
-        await handle.cancel()
-        await cancel_children()
+        await stop(handle)
         if emitter is not None:
             await emitter.emit(
                 parsed.session_key,
@@ -943,15 +962,16 @@ async def turn_cancel(
 
     reach = _cancellable(lane)
     if reach is None:
-        if await cancel_children():
+        if parsed.target is None and await stop():
             return {"cancelled": True}
         return _refused(lane)
     handle, inject_id = reach
     measured = _stopped_usage(live_usages, inject_id or (turn_ids or {}).get(lane, ""))
 
-    await handle.cancel()
     if inject_id is None:
-        await cancel_children()
+        await stop(handle)
+    else:
+        await handle.cancel()
 
     if emitter is not None:
         # Tagged from the live map rather than from ``parsed.target``: the map is

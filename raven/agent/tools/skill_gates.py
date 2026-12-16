@@ -275,6 +275,24 @@ class SkillReadTracker:
                 loaded_sections=loaded_sections,
             )
 
+    def prune_deliveries(
+        self, retained: dict[str, set[str]], *, session_key: str
+    ) -> None:
+        with self._lock:
+            for name, record in self._records_by_session.get(session_key, {}).items():
+                sections = retained.get(record.canonical_id)
+                if sections is None:
+                    continue
+                if "" in sections:
+                    continue
+                self._tail_read_by_session.get(session_key, set()).discard(name)
+                if name in self._startup_seeded_by_session.get(session_key, ()):
+                    continue
+                self._read_by_session.get(session_key, set()).discard(name)
+                self._pending_batch_reads.get(session_key, set()).discard(name)
+                record.loaded_sections = tuple(sorted(sections))
+                record.resident_in_context = bool(sections)
+
     def revoke(self, canonical_ids: Collection[str], *, session_key: str | None = None) -> None:
         key = self._resolve_session_key(session_key)
         with self._lock:

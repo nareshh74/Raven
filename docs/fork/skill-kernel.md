@@ -40,7 +40,7 @@ Note: `skillForge.blocklist` is read live per turn (`raven/config/live.py`); sta
 
 - **`raven/agent/skills/router.py` (`SkillRouter`, `build_session_snapshot`):** Stdlib-only BM25F + path-cue router (`MatchTier`: `EXPLICIT > TRIGGER_OR_NAME_AUTO > PATH_AND_LEXICAL_AUTO > PATH_SHORTLIST > LEXICAL_SHORTLIST`). Appends `<raven-skill-context source="harness">` at user-message tail, neutralizes forged closing tags inside untrusted `SKILL.md` bodies, guards UNC realpath stalls, and runs snapshot diffs off-loop (PR #82).
 - **`raven/agent/tools/skill_hub.py` (`read_skill`):** Accepts qualified IDs (`local/<slug>`, `hub/<slug>`), bare on-disk directory keys when display name differs, cross-prefix normalization with ambiguity detection, and `'## '` section headings (PR #83, #91).
-- **Read budgets:** `skillForge.budgets.read_skill_max_per_session` bounds skill-body deliveries. Repeating a resident canonical skill/section within a turn returns a short reminder instead of another full body; an evicted body can be loaded again.
+- **Read budgets:** `skillForge.budgets.read_skill_max_per_session` bounds skill-body deliveries. Repeating a resident canonical skill/section within a turn returns a short reminder instead of another full body; an evicted body can be loaded again if the session `read_skill` budget has not been exhausted.
 
 ## Activation Ledger, Residency & Compaction Survival
 

@@ -64,6 +64,53 @@ async def test_cancel_active_drops_subagent_queue_but_preserves_user_turn(busy):
     assert ran == ["active", "correction"]
 
 
+async def test_cancel_active_rejects_late_subagent_report_during_sweep_yield():
+    started = asyncio.Event()
+    in_yield = asyncio.Event()
+    release_yield = asyncio.Event()
+    ran = []
+
+    class Runner:
+        async def run(self, req, emit, drain):
+            ran.append(req.text)
+            if req.text == "active":
+                started.set()
+                await asyncio.Event().wait()
+            return TurnOutcome(usage=Usage(0, 0, 0), explicit_reply=True)
+
+    async def sink(event):
+        if isinstance(event, TurnFailed) and event.cancelled and event.turn_id == "queued-sub":
+            in_yield.set()
+            await release_yield.wait()
+
+    scheduler = Scheduler(Runner(), OriginPools(user=1, system=1), sink)
+    try:
+        active = scheduler.submit(_req(text="active"))
+        await started.wait()
+        queued = scheduler.submit(
+            TurnRequest(
+                origin=Origin.SUBAGENT,
+                source=Source(channel="t", chat_id="c", sender_id="u", chat_type=ChatType.DM),
+                text="queued",
+                turn_id="queued-sub",
+                busy=BusyPolicy.APPEND,
+            )
+        )
+        cancelling = asyncio.create_task(active.cancel())
+        await asyncio.wait_for(in_yield.wait(), 2)
+        with pytest.raises(SchedulerDrainingError):
+            scheduler.submit(_req(text="late-report", origin=Origin.SUBAGENT))
+        user = scheduler.submit(_req(text="user-followup"))
+        release_yield.set()
+        await asyncio.wait_for(cancelling, 2)
+        assert await queued.result() is None
+        await asyncio.wait_for(user.result(), 2)
+        assert ran == ["active", "user-followup"]
+    finally:
+        release_yield.set()
+        await scheduler.shutdown(grace=0)
+
+
 class SuccessRunner:
     def __init__(self, outcome=None):
         self.outcome = outcome or TurnOutcome(usage=Usage(1, 2, 3), explicit_reply=True)

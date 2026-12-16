@@ -3890,6 +3890,7 @@ async def _run_node(
                 if (
                     attempt != 1 or lease is None or lease.pinned or state is None
                     or node.id in state.reassigned
+                    or ((node.instance is not None or by_id[node.id].instance is not None) and node.id not in state.auto_instances)
                     or build_reassigned is None or pool_leases is None
                     or (cancel is not None and cancel.is_set())
                 ):

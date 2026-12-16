@@ -1021,8 +1021,9 @@ def register(app: typer.Typer) -> None:  # noqa: C901 (cc 87: pre-existing, abov
                     cmd = req.text.strip().lower()
                     cid = req.conversation or f"{req.source.channel}:{req.source.chat_id}"
                     if cmd == "/stop":
-                        stopped = gw_scheduler.cancel_conversation(cid)
-                        stopped += await agent.subagents.cancel_by_session(cid, reason="the user sent /stop")
+                        stopped = await gw_scheduler.cancel_conversation_reported(
+                            cid, cancel_children=lambda: agent.subagents.cancel_by_session(cid, reason="the user sent /stop")
+                        )
                         content = f"Stopped {stopped} task(s)." if stopped else "No active task to stop."
                         await gw_hub.dispatch(Text(content=content, source=req.source))
                     elif cmd == "/restart":

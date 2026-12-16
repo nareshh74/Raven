@@ -246,6 +246,7 @@ class ToolOutput(str):
     removed: tuple["FileRemoval", ...]
     written: tuple["FileWrite", ...]
     agent_output: bool
+    metadata: dict[str, Any]
 
     def __new__(
         cls,
@@ -262,6 +263,7 @@ class ToolOutput(str):
         removed: tuple["FileRemoval", ...] = (),
         written: tuple["FileWrite", ...] = (),
         agent_output: bool = False,
+        metadata: dict[str, Any] | None = None,
     ) -> "ToolOutput":
         out = super().__new__(cls, model_text)
         out.display_text = display_text
@@ -275,6 +277,7 @@ class ToolOutput(str):
         out.removed = removed
         out.written = written
         out.agent_output = agent_output
+        out.metadata = metadata or {}
         return out
 
 

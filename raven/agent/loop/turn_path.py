@@ -1876,7 +1876,7 @@ class TurnPathMixin:
             image_budget=self._recovery_limits.image_window_budget_bytes or None,
             session_key=session_key or "",
         )
-        truncated_prompt_streak = 0
+        previous_short_reading = 0
         truncation_model: str | None = None
 
         async def _shrink(pressure: WindowPressure, at_model: str | None) -> ShrinkResult:
@@ -2671,27 +2671,36 @@ class TurnPathMixin:
                 )
             spend.note(usage_snapshot.cost_usd)
             context_used = _call_window(response)
+            prompt_used = max(0, context_used - int((response.usage or {}).get("completion_tokens", 0) or 0))
             if truncation_model != call_model:
-                truncated_prompt_streak = 0
+                previous_short_reading = 0
                 window.upstream_context_cap = 0
                 truncation_model = call_model
             local_prompt_tokens = estimate_prompt_tokens(call_messages, call_tools)
-            if (
-                context_used > 0
-                and local_prompt_tokens > context_used * 1.35
-                and local_prompt_tokens - context_used > 20_000
+            short = (
+                prompt_used > 0
+                and local_prompt_tokens > prompt_used * 1.35
+                and local_prompt_tokens - prompt_used > 20_000
+            )
+            if window.upstream_context_cap and (
+                prompt_used > window.upstream_context_cap * 1.02
+                or (not short and prompt_used > 0 and local_prompt_tokens > window.upstream_context_cap * 1.02)
             ):
-                truncated_prompt_streak += 1
-                if truncated_prompt_streak == 2:
-                    window.upstream_context_cap = context_used
+                window.upstream_context_cap = 0
+            if short:
+                if (
+                    not window.upstream_context_cap
+                    and previous_short_reading
+                    and abs(prompt_used - previous_short_reading) <= max(prompt_used, previous_short_reading) * 0.05
+                ):
+                    window.upstream_context_cap = max(prompt_used, previous_short_reading)
                     logger.warning(
                         "Silent upstream prompt truncation suspected: local prompt {} tokens, effective upstream "
                         "cap {} tokens on two consecutive calls; proactive compaction before the next call",
                         local_prompt_tokens,
-                        context_used,
+                        window.upstream_context_cap,
                     )
-            else:
-                truncated_prompt_streak = 0
+            previous_short_reading = prompt_used if short else 0
             # The stream caller (turn.* handler) may want the
             # final-iteration usage to populate `message.complete.payload.usage`
             # on the wire. Use the wire-contract TurnUsage
@@ -3108,6 +3117,8 @@ class TurnPathMixin:
                             else None
                         )
                         tool_metadata = metadata_owner.take_metadata() if metadata_owner is not None else None
+                        if result_metadata := getattr(result, "metadata", None):
+                            tool_metadata = {**(tool_metadata or {}), **result_metadata}
                         if agent_output:
                             # Overwritten, not merged: the key is derived from the
                             # result's own provenance and the spec it ran under, and
@@ -3272,7 +3283,10 @@ class TurnPathMixin:
                         # The routed blocks, not the raw ones: what the model receives is
                         # what decides whether this call answered anything new.
                         if stalled_verdict is NoProgressAction.RUN:
-                            no_progress.record(tool_call.name, tool_call.arguments, model_text, blocks or attach_blocks)
+                            no_progress.record(
+                                tool_call.name, tool_call.arguments, model_text, blocks or attach_blocks,
+                                duration_ms=duration_ms,
+                            )
 
                 finally:
                     if pending_usage_call is not None:

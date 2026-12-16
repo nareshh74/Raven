@@ -225,6 +225,7 @@ class Lane:
         # tool-loop gap. Once drained, an inject is chained to the running turn
         # inside _run_turn (a per-turn local), not held here.
         self._inject_mailbox: deque[tuple[TurnRequest, asyncio.Future]] = deque()
+        self._dropping_subagent_reports = 0
 
     def submit(self, req: TurnRequest, policy: BusyPolicy = BusyPolicy.APPEND) -> asyncio.Future:
         # Identity is resolved on the way in, not at run time: a turn can end
@@ -309,19 +310,23 @@ class Lane:
                 fut.set_result(None)
                 return
         if fut is self._running_fut and self._run_task is not None and not self._run_task.done():
-            self._run_task.cancel()
-            dropped = [(req, queued) for req, queued in self._pending if req.origin is Origin.SUBAGENT]
-            self._pending = deque((req, queued) for req, queued in self._pending if req.origin is not Origin.SUBAGENT)
-            mailboxed = [queued for req, queued in self._inject_mailbox if req.origin is Origin.SUBAGENT]
-            self._inject_mailbox = deque(
-                (req, queued) for req, queued in self._inject_mailbox if req.origin is not Origin.SUBAGENT
-            )
-            logger.info("stop on {}: dropped {} queued subagent turns", self._conversation_id, len(dropped) + len(mailboxed))
-            for queued in mailboxed:
-                if not queued.done():
-                    queued.set_result(None)
-            for req, queued in dropped:
-                await self._report_queued_cancel(req, queued)
+            self._dropping_subagent_reports += 1
+            try:
+                self._run_task.cancel()
+                dropped = [(req, queued) for req, queued in self._pending if req.origin is Origin.SUBAGENT]
+                self._pending = deque((req, queued) for req, queued in self._pending if req.origin is not Origin.SUBAGENT)
+                mailboxed = [queued for req, queued in self._inject_mailbox if req.origin is Origin.SUBAGENT]
+                self._inject_mailbox = deque(
+                    (req, queued) for req, queued in self._inject_mailbox if req.origin is not Origin.SUBAGENT
+                )
+                logger.info("stop on {}: dropped {} queued subagent turns", self._conversation_id, len(dropped) + len(mailboxed))
+                for queued in mailboxed:
+                    if not queued.done():
+                        queued.set_result(None)
+                for req, queued in dropped:
+                    await self._report_queued_cancel(req, queued)
+            finally:
+                self._dropping_subagent_reports -= 1
 
     async def _report_queued_cancel(self, req: TurnRequest, fut: asyncio.Future) -> None:
         try:
@@ -670,6 +675,7 @@ class Scheduler:
         self._lanes: dict[str, Lane] = {}
         self._draining = False
         self._stopping: set[str] = set()
+        self._holding_reports: dict[str, int] = {}
         self._reaper: asyncio.Task | None = None
 
     def submit(self, req: TurnRequest) -> TurnHandle:
@@ -685,6 +691,11 @@ class Scheduler:
         if conversation_id in self._stopping:
             raise SchedulerDrainingError("conversation is stopping; new turns are not accepted")
         lane = self._lanes.get(conversation_id)
+        if req.origin is Origin.SUBAGENT and (
+            conversation_id in self._holding_reports
+            or (lane is not None and lane._dropping_subagent_reports > 0)
+        ):
+            raise SchedulerDrainingError("conversation is stopping; subagent reports are not accepted")
         if lane is None:
             lane = Lane(self._runner, self._pools, self._sink, conversation_id, self._home)
             self._lanes[conversation_id] = lane
@@ -703,6 +714,16 @@ class Scheduler:
         lane = self._lanes.get(conversation_id)
         return lane.cancel() if lane is not None else 0
 
+    @contextlib.contextmanager
+    def hold_subagent_reports(self, conversation_id: str):
+        self._holding_reports[conversation_id] = self._holding_reports.get(conversation_id, 0) + 1
+        try:
+            yield
+        finally:
+            self._holding_reports[conversation_id] -= 1
+            if not self._holding_reports[conversation_id]:
+                del self._holding_reports[conversation_id]
+
     async def cancel_conversation_reported(
         self,
         conversation_id: str,
@@ -713,6 +734,7 @@ class Scheduler:
         if conversation_id in self._stopping:
             raise SchedulerDrainingError("conversation is already stopping")
         self._stopping.add(conversation_id)
+        child_task = None
         try:
             lane = self._lanes.get(conversation_id)
             reports = []
@@ -723,27 +745,31 @@ class Scheduler:
                 if (running := lane.running_future()) is not None:
                     reports.append(asyncio.shield(running))
             if cancel_children is not None:
-                reports.append(cancel_children())
+                child_task = asyncio.create_task(cancel_children())
             try:
                 results = await asyncio.wait_for(
                     asyncio.gather(*reports, return_exceptions=True), timeout=_STOP_REPORT_TIMEOUT_S
                 )
             except TimeoutError:
-                # The cancellation landed before this wait; only the UI's
-                # acknowledgement is missing. Release the conversation instead
-                # of leaving it closed for a page that never reads.
                 logger.warning(
-                    "stop on {}: delivery did not settle within {}s; releasing admission",
+                    "stop on {}: delivery did not settle within {}s",
                     conversation_id,
                     _STOP_REPORT_TIMEOUT_S,
                 )
-                return stopped
+                results = []
             for result in results:
                 if isinstance(result, BaseException):
                     raise result
-            return stopped + (results[-1] if cancel_children is not None else 0)
+            return stopped + (await asyncio.shield(child_task) if child_task is not None else 0)
         finally:
-            self._stopping.remove(conversation_id)
+            if child_task is not None and not child_task.done():
+                def release(task: asyncio.Task) -> None:
+                    self._stopping.discard(conversation_id)
+                    if not task.cancelled():
+                        task.exception()
+                child_task.add_done_callback(release)
+            else:
+                self._stopping.discard(conversation_id)
 
     def running_turn(self, conversation_id: str) -> tuple[str, TurnHandle] | None:
         """The turn running on a conversation's lane, as its id and a handle,

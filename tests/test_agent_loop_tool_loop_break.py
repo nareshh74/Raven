@@ -737,13 +737,12 @@ def test_a_stable_wait_loop_and_a_stuck_read_pair_are_one_transcript():
     assert wait_loop[-1] == "END_TURN"
 
 
-def test_a_longer_wait_does_not_rescue_an_unchanging_poll():
+def test_a_longer_wait_allows_bounded_recheck_of_a_frozen_poll():
     """What the wait loop gets instead of a rule that cannot exist.
 
-    The refusal tells the model to wait for it in one longer wait. A wait of a
-    different length is a first sighting, which is exactly the evidence the
-    poll's freeze rests on being absent -- so the poll runs again, three times
-    over, and a backing-off wait outlives its own refusal.
+    The refusal tells the model to wait for it in one longer wait. An actual
+    longer wait buys one bounded recheck from the poll's refusal budget so a
+    finished job can report DONE, while an eternally unchanging poll still ends.
     """
     guard = _guard()
     poll = ("exec", {"command": "cat status"})
@@ -772,8 +771,25 @@ def test_a_longer_wait_does_not_rescue_an_unchanging_poll():
         else:
             seconds *= 2
 
-    assert polls == 6, "a new wait spelling is discovery, not a changing polling answer"
-    assert ended <= 14
+    assert polls == 8, "a longer wait allows bounded rechecks from the refusal budget"
+    assert ended == 11
+
+
+def test_a_longer_wait_recheck_observes_completion():
+    guard = _guard()
+    poll = ("exec", {"command": "cat status"})
+    for _ in range(AgentLoop._NO_PROGRESS_REFUSE):
+        assert guard.check("exec", {"command": "sleep 5"})[0] is NoProgressAction.RUN
+        guard.record("exec", {"command": "sleep 5"}, "Exit code: 0", duration_ms=5_000)
+        assert guard.check(*poll)[0] is NoProgressAction.RUN
+        guard.record(*poll, "status: RUNNING")
+
+    assert guard.check(*poll)[0] is NoProgressAction.REFUSE
+    assert guard.check("exec", {"command": "sleep 15"})[0] is NoProgressAction.RUN
+    guard.record("exec", {"command": "sleep 15"}, "Exit code: 0", duration_ms=15_000)
+    assert guard.check(*poll)[0] is NoProgressAction.RUN
+    guard.record(*poll, "status: DONE")
+    assert guard.check(*poll)[0] is NoProgressAction.RUN
 
 
 def test_the_measured_identical_call_loop_is_stopped_where_it_always_was():

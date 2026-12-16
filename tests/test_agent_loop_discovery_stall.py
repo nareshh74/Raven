@@ -58,3 +58,55 @@ def test_alternating_known_answers_do_not_reset_turn_wide_budget():
     for i in range(11):
         guard.record("read_skill", {"name": "orchestration"}, f"Known section {i % 2}")
     assert guard.check("tool_search", {"query": "one more spelling"})[0] is NoProgressAction.END_TURN
+
+
+def test_repeated_identical_successful_write_still_trips_guard():
+    guard = _guard()
+    call = ("write_file", {"path": "out.txt", "content": "same"})
+    steps = []
+    for _ in range(15):
+        action, _ = guard.check(*call)
+        if action is not NoProgressAction.RUN:
+            steps.append(action.name.lower())
+            if action is NoProgressAction.END_TURN:
+                break
+            continue
+        guard.record(*call, "Wrote 4 bytes to out.txt")
+        steps.append("run+nudge" if guard.take_nudge() else "run")
+    assert steps == ["run"] * 3 + ["run+nudge"] + ["run"] * 2 + ["refuse"] * 3 + ["end_turn"]
+
+
+def test_productive_multi_file_research_resets_discovery_repeat_budget():
+    guard = _guard()
+    for i in range(12):
+        guard.record("read_file", {"path": "shared.md", "offset": i}, "shared header")
+        guard.record("read_file", {"path": f"fresh-{i}.md"}, f"unique content {i}")
+        assert guard.check("read_file", {"path": f"next-{i}.md"})[0] is NoProgressAction.RUN
+
+
+def test_real_task_board_recall_clock_ticking_ages_do_not_bypass_guard():
+    from raven.agent.task_board.board import Board, TaskGroup
+    from raven.agent.task_board.recall import list_groups
+
+    board = Board(
+        groups=[
+            TaskGroup(
+                id="g1",
+                title="Sync",
+                summary="Waiting for worker",
+                status="running",
+                created_at=0,
+                updated_at=0,
+            )
+        ],
+        unassigned=[],
+    )
+    guard = _guard()
+    for minute in range(1, 12):
+        text = list_groups(board, now_ms=minute * 60_000)
+        action, _ = guard.check("task_board", {"action": "recall"})
+        if action is NoProgressAction.END_TURN:
+            break
+        if action is NoProgressAction.RUN:
+            guard.record("task_board", {"action": "recall"}, text)
+    assert guard.check("task_board", {"action": "recall"})[0] is NoProgressAction.END_TURN

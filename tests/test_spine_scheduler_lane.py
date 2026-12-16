@@ -5,6 +5,7 @@ import contextvars
 from collections import defaultdict
 from contextvars import ContextVar
 
+import pytest
 from loguru import logger
 
 from raven.spine import (
@@ -708,6 +709,54 @@ async def test_a_reported_stop_releases_admission_when_delivery_never_settles(mo
     finally:
         blocked.set()
         await asyncio.wait_for(running.result(), 2)
+        await sched.shutdown(grace=0)
+
+
+@pytest.mark.parametrize("cancel_caller", [False, True])
+async def test_stop_seals_admission_until_children_finish(monkeypatch, cancel_caller):
+    from raven.spine import scheduler as scheduler_module
+    from raven.spine.scheduler import Scheduler, SchedulerDrainingError
+
+    monkeypatch.setattr(scheduler_module, "_STOP_REPORT_TIMEOUT_S", 0.01)
+    runner = HangingRunner()
+    blocked, child_started, child_release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def sink(event):
+        if isinstance(event, TurnFailed):
+            await blocked.wait()
+
+    async def children():
+        child_started.set()
+        await child_release.wait()
+        return 1
+
+    sched = Scheduler(runner, OriginPools(user=1, system=1), sink)
+    running = sched.submit(_req())
+    await runner.started.wait()
+    stopping = asyncio.create_task(sched.cancel_conversation_reported("t:c", cancel_children=children))
+    try:
+        await child_started.wait()
+        if cancel_caller:
+            stopping.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await stopping
+        else:
+            await asyncio.sleep(0.05)
+            assert not stopping.done()
+        with pytest.raises(SchedulerDrainingError):
+            sched.submit(_req("rejected"))
+        child_release.set()
+        if not cancel_caller:
+            assert await stopping == 2
+        else:
+            await asyncio.sleep(0)
+            await asyncio.sleep(0)
+        assert "t:c" not in sched._stopping
+        sched.submit(_req("accepted"))
+    finally:
+        child_release.set()
+        blocked.set()
+        await running.result()
         await sched.shutdown(grace=0)
 
 

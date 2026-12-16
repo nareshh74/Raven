@@ -278,11 +278,21 @@ class ReadSkillTool(Tool):
         self._skill_read_tracker = skill_read_tracker
         self._read_counts: dict[str, int] = {}
         self._turn_reads: dict[str, tuple[str | None, set[tuple[str, str, str]]]] = {}
+        self._pending_delivery: dict[str, dict[str, str]] = {}
         self._policy = SkillPolicy.create(min_safety=min_safety, blocklist=blocklist, blocklist_reader=blocklist_reader)
         # A sub-agent's effective skill list: None reads every skill, an empty
         # list none, a list only the names on it -- the same narrowing its menu
         # applies, so the tool cannot read what the menu withholds.
         self._allow = None if allow is None else frozenset(allow)
+
+    def _session_key(self) -> str:
+        tracker = self._skill_read_tracker
+        trace = current()
+        return tracker._resolve_session_key() if tracker is not None else getattr(trace, "session_key", None) or ""
+
+    def take_metadata(self) -> dict[str, Any] | None:
+        delivery = self._pending_delivery.pop(self._session_key(), None)
+        return {"skill_delivery": delivery} if delivery is not None else None
 
     @property
     def name(self) -> str:
@@ -330,6 +340,8 @@ class ReadSkillTool(Tool):
         }
 
     async def execute(self, skill_id: Any = None, section: Any = None, **_: Any) -> str | ToolResult:
+        session_key = self._session_key()
+        self._pending_delivery.pop(session_key, None)
         result = await self._read_full(skill_id)
         full, path, meta = result if isinstance(result, tuple) else (result, None, None)
         if full.startswith("Error:"):
@@ -354,7 +366,6 @@ class ReadSkillTool(Tool):
         canonical_id = getattr(meta, "id", None) or f"{source}/{native}"
         tracker = self._skill_read_tracker
         trace = current()
-        session_key = tracker._resolve_session_key() if tracker is not None else getattr(trace, "session_key", None) or ""
         turn_id = getattr(trace, "trace_id", None)
         previous_turn, reads = self._turn_reads.get(session_key, (turn_id, set()))
         if previous_turn != turn_id:
@@ -403,6 +414,8 @@ class ReadSkillTool(Tool):
                 "skill.injection_source": "read_skill_tool",
                 "injection_source": "read_skill_tool",
             })
+        delivery = {"skill_id": canonical_id, "section": section_key}
+        self._pending_delivery[session_key] = delivery
         if self._skill_forge_cfg is None or getattr(self._skill_forge_cfg, "engine", "v2") != "v2":
             return body
 
@@ -428,6 +441,7 @@ class ReadSkillTool(Tool):
             "supporting_files_total": total,
             "loaded_sections": loaded_sections,
             "injection_source": "read_skill_tool",
+            "skill_delivery": delivery,
         })
 
     async def _read_full(self, skill_id: Any) -> str | tuple[str, Path | None, SkillMeta]:

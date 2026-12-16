@@ -1801,6 +1801,7 @@ class ToolRegistry:
                 removed=removed,
                 written=written,
                 agent_output=agent_output,
+                metadata=getattr(result, "metadata", None),
             )
         except asyncio.TimeoutError:
             return f"Error: Tool '{name}' timed out after {ceiling:.0f}s." + _hint

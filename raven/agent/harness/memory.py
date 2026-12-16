@@ -187,14 +187,14 @@ class DefaultMemory:
         raise ValueError(f"unknown window pressure {pressure!r}")
 
     async def _summarize_head(
-        self, messages: list[dict[str, Any]], model: str | None, cfg: Any
+        self, messages: list[dict[str, Any]], model: str | None, cfg: Any, *, window: int | None = None
     ) -> tuple[list[dict[str, Any]], str]:
         chosen = model or self._model()
         summarized, verdict = await shrink.summarize_head(
             messages,
             provider=self._provider(),
             model=chosen,
-            window=self._window(),
+            window=self._window() if window is None else window,
             ceiling=self._output_ceiling(chosen),
             cfg=cfg,
         )
@@ -250,7 +250,7 @@ class DefaultMemory:
             compaction.should_compact(projected, limit, reserved, cfg.trigger_ratio)
             and state.compress_retries < shrink.MAX_COMPRESS_RETRIES
         ):
-            summarized, verdict = await self._summarize_head(messages, model, cfg)
+            summarized, verdict = await self._summarize_head(messages, model, cfg, window=limit)
             if verdict != "skipped":
                 state.compress_retries += 1
             if verdict == "failed":

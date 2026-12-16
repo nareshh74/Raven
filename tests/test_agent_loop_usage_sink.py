@@ -122,10 +122,20 @@ def _make_agent(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "readings, expected_cap",
-    [([10_000, 10_000, 10_000], 10_000), ([10_000, 90_000, 10_000], 0), ([0, 0, 0], 0)],
+    "readings, expected_cap, expected_warnings",
+    [
+        ([10_000, 10_000, 10_000], 10_000, 1),
+        ([10_000, 10_300, 10_200], 10_300, 1),
+        ([10_000, 40_000, 40_000], 40_000, 1),
+        ([10_000, 40_000, 90_000], 0, 0),
+        ([10_000, 10_000, 90_000], 0, 1),
+        ([10_000, 90_000, 10_000], 0, 0),
+        ([0, 0, 0], 0, 0),
+    ],
 )
-async def test_silent_truncation_requires_two_consecutive_readings(workspace, monkeypatch, readings, expected_cap):
+async def test_silent_truncation_requires_stable_plateau_and_clears_when_disproved(
+    workspace, monkeypatch, readings, expected_cap, expected_warnings
+):
     class TruncatedProvider(UsageProvider):
         def __init__(self):
             super().__init__("stub", 0, 0)
@@ -180,9 +190,120 @@ async def test_silent_truncation_requires_two_consecutive_readings(workspace, mo
     assert memory.caps[:2] == [0, 0]
     assert memory.caps[-1] == expected_cap
     truncation_warnings = [warning for warning in warnings if "Silent upstream prompt truncation" in warning]
-    assert len(truncation_warnings) == int(expected_cap > 0)
+    assert len(truncation_warnings) == expected_warnings
     if expected_cap:
         assert f"effective upstream cap {expected_cap}" in truncation_warnings[0]
+
+
+@pytest.mark.asyncio
+async def test_silent_truncation_triggers_real_proactive_compaction(workspace, monkeypatch):
+    from raven.agent.window.shrink import ELIDED_TOOL_OUTPUT
+    from raven.config.schema import CompactionConfig
+
+    for i in range(5):
+        (workspace / f"chunk_{i}.txt").write_text(f"payload {i} " * 400, encoding="utf-8")
+
+    class CompactingProvider(UsageProvider):
+        def __init__(self):
+            super().__init__("stub", 0, 0)
+            self.calls = 0
+            self.seen_messages: list[list[dict]] = []
+
+        async def chat(self, messages, tools=None, **kwargs):
+            self.calls += 1
+            self.seen_messages.append([dict(m) for m in messages])
+            if tools is None:
+                return LLMResponse(content="compacted brief", finish_reason="stop")
+            if self.calls <= 4:
+                return LLMResponse(
+                    content="",
+                    tool_calls=[
+                        ToolCallRequest(
+                            id=f"c{self.calls}",
+                            name="read_file",
+                            arguments={"path": f"chunk_{self.calls - 1}.txt"},
+                        )
+                    ],
+                    finish_reason="tool_calls",
+                    usage={"prompt_tokens": 10_000, "completion_tokens": 0},
+                )
+            return LLMResponse(content="done", finish_reason="stop", usage={"prompt_tokens": 10_000})
+
+    provider = CompactingProvider()
+    agent = AgentLoop(
+        provider=provider,
+        workspace=workspace,
+        model="stub",
+        policy=TurnPolicy(max_iterations=6),
+        tools=ToolWiring(restrict_to_workspace=True),
+        engine=EngineWiring(
+            context_window_tokens=200_000,
+            compaction_config=CompactionConfig(enabled=True, prune=True, reserved_tokens=1_000, trigger_ratio=0.8),
+        ),
+    )
+    monkeypatch.setattr(agent_loop_main, "estimate_prompt_tokens", lambda *args, **kwargs: 90_000)
+
+    await agent._process_message(
+        TurnRequest(
+            origin=Origin.USER,
+            source=Source(channel="test", chat_id="c1", sender_id="user", chat_type=ChatType.DM),
+            text="read chunks",
+        ),
+        session_key="s1",
+    )
+
+    final_tool_contents = [str(m.get("content", "")) for m in provider.seen_messages[-1] if m.get("role") == "tool"]
+    final_text = " ".join(str(m.get("content", "")) for m in provider.seen_messages[-1])
+    assert any(ELIDED_TOOL_OUTPUT in content for content in final_tool_contents) or "compacted brief" in final_text
+
+
+@pytest.mark.asyncio
+async def test_small_real_prompt_does_not_trigger_truncation_or_compaction(workspace):
+    from raven.config.schema import CompactionConfig
+
+    class NormalProvider(UsageProvider):
+        def __init__(self):
+            super().__init__("stub", 0, 0)
+            self.calls = 0
+
+        async def chat(self, messages, tools=None, **kwargs):
+            self.calls += 1
+            if self.calls <= 2:
+                return LLMResponse(
+                    content="",
+                    tool_calls=[ToolCallRequest(id=f"c{self.calls}", name="list_dir", arguments={"path": "."})],
+                    finish_reason="tool_calls",
+                    usage={"prompt_tokens": 500, "completion_tokens": 50},
+                )
+            return LLMResponse(content="done", finish_reason="stop", usage={"prompt_tokens": 600, "completion_tokens": 20})
+
+    agent = AgentLoop(
+        provider=NormalProvider(),
+        workspace=workspace,
+        model="stub",
+        policy=TurnPolicy(max_iterations=4),
+        tools=ToolWiring(restrict_to_workspace=True),
+        engine=EngineWiring(
+            context_window_tokens=200_000,
+            compaction_config=CompactionConfig(enabled=True, prune=True),
+        ),
+    )
+    warnings = []
+    sink = logger.add(lambda message: warnings.append(str(message)), level="WARNING")
+    try:
+        await agent._process_message(
+            TurnRequest(
+                origin=Origin.USER,
+                source=Source(channel="test", chat_id="c1", sender_id="user", chat_type=ChatType.DM),
+                text="hello",
+            ),
+            session_key="s1",
+        )
+    finally:
+        logger.remove(sink)
+
+    assert not any("Silent upstream prompt truncation" in w for w in warnings)
+    assert not any("Context near window" in w for w in warnings)
 
 
 @pytest.mark.asyncio

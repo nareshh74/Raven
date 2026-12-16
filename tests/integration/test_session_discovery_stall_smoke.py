@@ -6,6 +6,8 @@ import pytest
 
 from raven.agent.loop import AgentLoop
 from raven.agent.loop.bundles import ToolWiring, TurnPolicy
+from raven.agent.task_board.board import Board, TaskGroup
+from raven.agent.task_board.recall import list_groups
 from raven.contracts.tool import Tool
 from raven.providers.base import LLMProvider, LLMResponse, ToolCallRequest
 from raven.spine.message import ChatType, Source
@@ -15,6 +17,20 @@ from raven.spine.turn import Origin, TurnRequest
 class _Discovery(Tool):
     def __init__(self, name):
         self._name = name
+        self._ticks = 0
+        self._board = Board(
+            groups=[
+                TaskGroup(
+                    id="g1",
+                    title="Sync",
+                    summary="Task sync is pending",
+                    status="running",
+                    created_at=0,
+                    updated_at=0,
+                )
+            ],
+            unassigned=[],
+        )
 
     @property
     def name(self):
@@ -29,11 +45,13 @@ class _Discovery(Tool):
         return {"type": "object", "properties": {}, "additionalProperties": True}
 
     async def execute(self, **arguments):
+        if self.name == "task_board":
+            self._ticks += 1
+            return list_groups(self._board, now_ms=self._ticks * 60_000)
         return {
             "read_skill": "The orchestration skill: delegate, verify, stop.",
             "read_file": "The same instructions already read.",
             "tool_search": "Available tools: task, read_file, read_skill.",
-            "task_board": "Task sync is pending (12m ago)",
         }[self.name]
 
 
