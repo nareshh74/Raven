@@ -38,6 +38,10 @@ EndingKind = Literal[
 
 DETAIL_MAX_CHARS = 500
 
+# The message a gateway restart cancels its runs with. It rides the CancelledError itself, so the
+# ending is told apart structurally from a user's /stop, never by matching a human-readable reason.
+RESTART_CANCEL = "gateway_restart"
+
 # Matched by class name along the MRO, so loading this module does not load the
 # ACP or CLI backends. The tests raise the real classes, so a rename fails them.
 _NO_ANSWER = frozenset({"AcpEmptyTurnError"})
@@ -145,7 +149,7 @@ def _failed(error: BaseException, facts: dict[str, Any], *, host_interrupted: bo
     names = {cls.__name__ for cls in type(error).__mro__}
     cause = type(error).__name__
     if isinstance(error, asyncio.CancelledError):
-        return "cancelled", cause
+        return "cancelled", RESTART_CANCEL if error.args[:1] == (RESTART_CANCEL,) else cause
     if host_interrupted:
         return "cancelled", "host_interrupt"
     if isinstance(error, SubagentActionAbortedError):
@@ -177,4 +181,4 @@ def _one_line(text: str) -> str | None:
     return line if len(line) <= DETAIL_MAX_CHARS else line[: DETAIL_MAX_CHARS - 3] + "..."
 
 
-__all__ = ["DETAIL_MAX_CHARS", "EndingKind", "RunEnding", "classify_ending", "picked_up_ending"]
+__all__ = ["DETAIL_MAX_CHARS", "RESTART_CANCEL", "EndingKind", "RunEnding", "classify_ending", "picked_up_ending"]

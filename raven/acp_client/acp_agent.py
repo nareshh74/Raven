@@ -2838,8 +2838,8 @@ class AcpAgentBackend:
                                 await self._registry.unbind(skey, self.name, handle)
                             _forget_session(client, session_id)
                         elif not resumed:
-                            # Nothing bound this session: a stateless agent never
-                            # does, and a first turn binds only once it answers.
+                            if self.is_stateful:
+                                await self._registry.unbind(skey, self.name, handle)
                             _forget_session(client, session_id)
                         # The prompt ended with no answer of its own -- its
                         # deadline passed, or the connection went under it. What
@@ -2996,13 +2996,13 @@ class AcpAgentBackend:
                         raise AcpProviderRefusalError(refused, said=collector.reply)
 
                     if not resumed and self.is_stateful:
-                        # Deferred commit, as the cli transport does it: binding a handle
-                        # before the first turn succeeded would resume a session that
-                        # never produced anything. A settled cancel binds it above
-                        # instead -- that session did produce something, and is the one
-                        # the next turn has to continue.
+                        # Already bound by `_open_session` the moment session/new succeeded, so a
+                        # gateway crash mid-turn leaves an agentId to attempt reopening from.
                         bound = True
-                        await self._registry.commit(skey, self.name, handle, session_id, kind="acp")
+                except Exception:
+                    if not resumed and self.is_stateful:
+                        await self._registry.unbind(skey, self.name, handle)
+                    raise
                 finally:
                     if not bound:
                         _forget_session(client, session_id)
@@ -3566,18 +3566,28 @@ class AcpAgentBackend:
         session_id = (result or {}).get("sessionId") if isinstance(result, dict) else None
         if not isinstance(session_id, str) or not session_id:
             raise AcpEmptyTurnError(f"acp agent {self.name!r}: session/new returned no sessionId")
+        if self.is_stateful:
+            # Early commit: a stored agentId means "eligible to attempt reopening", not "recoverable".
+            # Known failures and unsettled cancels unbind; a process crash leaves this eligible to reopen.
+            await self._registry.commit(skey, self.name, handle, session_id, kind="acp")
         _fresh_session_state(client, session_id)
         self._note_session_model(client, session_id, result)
         self._note_session_effort(client, session_id, result)
         self._note_session_mode(client, session_id, result)
-        await self._settle_session(
-            client,
-            session_id,
-            mode=mode,
-            session_model=session_model,
-            session_effort=session_effort,
-            budget=budget,
-        )
+        try:
+            await self._settle_session(
+                client,
+                session_id,
+                mode=mode,
+                session_model=session_model,
+                session_effort=session_effort,
+                budget=budget,
+            )
+        except Exception:
+            if self.is_stateful:
+                await self._registry.unbind(skey, self.name, handle)
+            _forget_session(client, session_id)
+            raise
         if lost is not None:
             self._resume_lost[(skey, handle)] = (
                 f"Instance {handle!r} could not pick up its earlier conversation ({lost}), "

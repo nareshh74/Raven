@@ -46,7 +46,7 @@ from raven.agent.subagent.live_control import LiveDelegation, controlling
 from raven.agent.subagent.mode_tiers import resolve_tier, turn_tier_in_force
 from raven.agent.subagent.prompt_backend import LocalFileBackend
 from raven.agent.subagent.registry import AgentRegistry, AgentRow
-from raven.agent.subagent.run_ending import classify_ending
+from raven.agent.subagent.run_ending import RESTART_CANCEL, classify_ending
 from raven.agent.subagent_memory import (
     TRACE_BUDGET_S,
     MemoryScope,
@@ -383,6 +383,7 @@ class SubagentManager:
         # asyncio's CancelledError carries no reason of its own, and the
         # announcement the parent conversation gets has to name one.
         self._cancel_reasons: dict[str, str] = {}
+        self._restart_cancel = False  # one-way, set by `cancel_all(restart=True)`
         # What ``spawn`` put aside for a task that may be cancelled before its
         # first step: the task text, the display summary and the origin. A
         # task cancelled before it ever runs never enters ``_run_subagent``, so
@@ -2339,6 +2340,7 @@ class SubagentManager:
                     status=str(meta.get("status") or "failed"),
                     has_output=record.file("out.md").is_file(),
                     ended_at_ms=int(meta.get("ended_at_ms") or time.time() * 1000),
+                    ending=meta.get("ending") if isinstance(meta.get("ending"), dict) else None,
                 )
         except (OSError, ValueError) as exc:
             logger.warning("Subagent node {} could not be finalized in the registry: {}", record.node_id, exc)
@@ -3148,7 +3150,7 @@ Read it against the plan this instance serves. If it reports finished work, resu
         }
         await self._cancel(live, "the gateway handed remote work to its successor")
 
-    async def cancel_all(self, *, reason: str = "the gateway stopped or reloaded") -> int:
+    async def cancel_all(self, *, reason: str = "the gateway stopped or reloaded", restart: bool = False) -> int:
         """Cancel every subagent still running, across every session.
 
         Used at gateway shutdown: `CliAgentBackend` runs its child with
@@ -3166,7 +3168,13 @@ Read it against the plan this instance serves. If it reports finished work, resu
         or ``set_paused`` instead. Every caller does mean to retire it -- the
         three host shutdowns, and the generation swap, which builds a new
         manager with the generation that replaces this one.
+
+        ``restart`` marks the cancellation as a gateway restart rather than a
+        user's stop: the runs end ``cancelled`` with cause ``gateway_restart``, and
+        the next boot wakes their parent. Sticky: a later disposal of the same
+        manager must not downgrade it.
         """
+        self._restart_cancel = getattr(self, "_restart_cancel", False) or restart
         # Admission closes before the snapshot and stays closed. The drain
         # below yields for up to five seconds, and every caller here is retiring
         # this manager -- the process shutting down, or a generation swap that
@@ -3176,7 +3184,7 @@ Read it against the plan this instance serves. If it reports finished work, resu
         live = {tid: t for tid, t in self._running_tasks.items() if not t.done()}
         for tid, t in live.items():
             self._cancel_reasons[tid] = reason
-            t.cancel()
+            t.cancel(RESTART_CANCEL) if self._restart_cancel else t.cancel()
         tasks = list(live.values())
         # A report held for the trailing wake belongs to this generation: after
         # disposal its task would submit to a drained scheduler. It is cancelled

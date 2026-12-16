@@ -1084,7 +1084,7 @@ def register(app: typer.Typer) -> None:  # noqa: C901 (cc 87: pre-existing, abov
                 if was_active:  # a standby reload keeps its role untouched
                     seal_admission()  # the new generation admits nothing until its store is attached
                 await stop_session_recovery(agent)  # no new recovery; admitted turns keep their fence
-                await agent.subagents.cancel_all(reason="the gateway reloaded")
+                await agent.subagents.cancel_all(reason="the gateway reloaded", restart=True)
                 if page_mount is not None:
                     await page_mount.teardown()
                     page_mount = None
@@ -1575,7 +1575,7 @@ def register(app: typer.Typer) -> None:  # noqa: C901 (cc 87: pre-existing, abov
                     try:
                         await stop_session_recovery(agent)  # no new recovery; in-flight turns keep fenced writes
                         begin_drain()
-                        await agent.subagents.cancel_all(reason="the gateway stopped")
+                        await agent.subagents.cancel_all(reason="the gateway stopped", restart=True)
                     except Exception:
                         _logger.exception("subagent cancellation failed; continuing shutdown")
                     # The page's spine seals after the sub-agents are cancelled, the

@@ -8,8 +8,11 @@ local filesystem (node executors run on the host in v1). Only file I/O is needed
 
 from __future__ import annotations
 
+import asyncio
 import os
 from pathlib import Path
+
+from raven.utils.atomic_io import atomic_replace
 
 
 class LocalFileBackend:
@@ -28,6 +31,22 @@ class LocalFileBackend:
         p = Path(path)
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_bytes(data)
+
+    async def write_file_atomic(self, path: str, data: bytes) -> None:
+        p = Path(path)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        writer = asyncio.create_task(asyncio.to_thread(atomic_replace, p, data.decode("utf-8"), newline=""))
+        try:
+            await asyncio.shield(writer)
+        except asyncio.CancelledError:
+            # A thread cannot be cancelled: keep the caller's registry guard until it stops writing.
+            while not writer.done():
+                try:
+                    await asyncio.shield(writer)
+                except asyncio.CancelledError:
+                    continue
+            writer.result()
+            raise
 
     async def file_exists(self, path: str) -> bool:
         # `is_file`, not `exists`: every caller is asking whether there is a file
