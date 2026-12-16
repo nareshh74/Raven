@@ -170,8 +170,14 @@ def build_skill_meta(
         body = skill_file.read_text(encoding="utf-8")
     except UnicodeDecodeError:
         return None
-    except OSError:
-        if transient is not None:
+    except OSError as exc:
+        # A denied (EACCES / winerror 5) or non-file SKILL.md will not clear: skip it now, cached by
+        # its stamp, so it never makes a scan incomplete. Sharing violations stay transient.
+        if isinstance(exc, IsADirectoryError) or (
+            isinstance(exc, PermissionError) and (exc.errno == 13 or getattr(exc, "winerror", None) == 5)
+        ):
+            log.warning("Skipping unreadable skill %s: %s", skill_file, exc)
+        elif transient is not None:
             transient.append(True)
         return None
 

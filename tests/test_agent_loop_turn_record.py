@@ -1877,3 +1877,17 @@ async def test_filtered_multi_skill_resume_never_mutates_a_historical_row(worksp
     cached = next(m for m in agent.sessions.get_or_create(_KEY).messages if str(m.get("content")).startswith("earlier"))
     assert cached.get(SKILL_RELOAD_STATES) == states  # in memory
     assert next(m for m in _reloaded(agent) if str(m.get("content")).startswith("earlier")).get(SKILL_RELOAD_STATES) == states
+    # follow-up turn reverts a to A1, same process: history untouched, nothing stale replayed
+    monkeypatch.setattr(agent, "_assemble_context_messages", asm)
+    monkeypatch.setattr(agent.strategies, "before_llm_call", original)
+    _stage_on_assembly(agent, monkeypatch, digest="A1", frozen="A3")
+    provider._script.append(LLMResponse(content="next", finish_reason="stop"))
+    mark = len(provider.main_calls)
+    await agent._process_message(_turn("again"))
+    follow = provider.main_calls[mark:]
+    # A2 survives only inside the historical row it was delivered on; the resume's A3 is never replayed
+    assert follow and not any("A3-BODY" in t for c in follow for t in _texts(c))
+    assert all(sum("A2-BODY" in t for t in _texts(c)) == 1 for c in follow)
+    assert next(m for m in agent.sessions.get_or_create(_KEY).messages
+                if str(m.get("content")).startswith("earlier")).get(SKILL_RELOAD_STATES) == states
+    assert ("a", "A1") in tracker.resident_keys(session_key=_KEY)

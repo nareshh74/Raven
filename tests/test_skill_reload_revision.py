@@ -1442,13 +1442,9 @@ def test_mid_turn_recreated_revoked_skill_is_not_re_revoked():
         assert ("r", "R2") in tracker.resident_keys(session_key="s")
 
 
-def test_persistent_unreadable_skill_does_not_hide_the_catalog(tmp_path, monkeypatch):
+def _deny(monkeypatch, target):
     from pathlib import Path
 
-    reg, now = _reg_with_clock(tmp_path, 3)
-    assert len(reg.list_all()) == 3
-    target = tmp_path / "builtin" / "skill-0" / "SKILL.md"
-    other = tmp_path / "builtin" / "skill-1" / "SKILL.md"
     real = Path.read_text
 
     def read_text(self, *a, **k):
@@ -1456,13 +1452,43 @@ def test_persistent_unreadable_skill_does_not_hide_the_catalog(tmp_path, monkeyp
             raise PermissionError(13, "denied")
         return real(self, *a, **k)
 
-    target.write_text(target.read_text(encoding="utf-8") + chr(10) + "" + chr(10), encoding="utf-8")
-    other.write_text(other.read_text(encoding="utf-8") + chr(10) + "" + chr(10), encoding="utf-8")
     monkeypatch.setattr(Path, "read_text", read_text)
-    for _ in range(14):  # transient at first: the last complete catalog stays served
-        now[0] += 40
-        reg.list_all()
-    assert len(reg.list_all()) == 3 or len(reg.list_all()) == 2
-    assert not reg._unread  # given up on: no endless incomplete scans
-    assert reg._scan_retry_at is None
-    assert any("edited" in str(getattr(m, "body", "")) or m.name == "skill-1" for m in reg.list_all())
+
+
+def test_cold_startup_serves_readable_skills_despite_one_denied(tmp_path, monkeypatch):
+    reg, now = _reg_with_clock(tmp_path, 3)
+    _deny(monkeypatch, tmp_path / "builtin" / "skill-0" / "SKILL.md")
+    assert len(reg.list_all()) == 2  # first call, no empty window
+    assert reg._scan_retry_at is None and not reg._unread
+
+
+def test_unrelated_update_visible_while_one_skill_stays_denied(tmp_path, monkeypatch):
+    reg, now = _reg_with_clock(tmp_path, 3)
+    assert len(reg.list_all()) == 3
+    _deny(monkeypatch, tmp_path / "builtin" / "skill-0" / "SKILL.md")
+    other = tmp_path / "builtin" / "skill-1" / "SKILL.md"
+    before = next(m for m in reg.list_all() if m.name == "skill-1").content_digest
+    other.write_text(other.read_text(encoding="utf-8") + chr(10) + "edited" + chr(10), encoding="utf-8")
+    reg.invalidate_source("builtin")
+    now[0] += 40
+    after = next(m for m in reg.list_all() if m.name == "skill-1").content_digest
+    assert after != before and reg._scan_retry_at is None
+
+
+def test_transient_scan_error_keeps_last_complete_snapshot(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    reg, now = _reg_with_clock(tmp_path, 3)
+    original = reg.list_all()
+    real = Path.read_text
+    target = tmp_path / "builtin" / "skill-0" / "SKILL.md"
+
+    def busy(self, *a, **k):
+        if self == target:
+            raise PermissionError("sharing violation")
+        return real(self, *a, **k)
+
+    target.write_text(target.read_text(encoding="utf-8") + chr(10) + "x" + chr(10), encoding="utf-8")
+    monkeypatch.setattr(Path, "read_text", busy)
+    reg.invalidate_source("builtin")
+    assert reg.list_all() == original and reg._scan_retry_at is not None
