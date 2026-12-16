@@ -310,6 +310,18 @@ class Lane:
                 return
         if fut is self._running_fut and self._run_task is not None and not self._run_task.done():
             self._run_task.cancel()
+            dropped = [(req, queued) for req, queued in self._pending if req.origin is Origin.SUBAGENT]
+            self._pending = deque((req, queued) for req, queued in self._pending if req.origin is not Origin.SUBAGENT)
+            mailboxed = [queued for req, queued in self._inject_mailbox if req.origin is Origin.SUBAGENT]
+            self._inject_mailbox = deque(
+                (req, queued) for req, queued in self._inject_mailbox if req.origin is not Origin.SUBAGENT
+            )
+            logger.info("stop on {}: dropped {} queued subagent turns", self._conversation_id, len(dropped) + len(mailboxed))
+            for queued in mailboxed:
+                if not queued.done():
+                    queued.set_result(None)
+            for req, queued in dropped:
+                await self._report_queued_cancel(req, queued)
 
     async def _report_queued_cancel(self, req: TurnRequest, fut: asyncio.Future) -> None:
         try:

@@ -548,6 +548,49 @@ class TestPinnedBodies:
 
 
 class TestTheLadder:
+    @pytest.mark.parametrize("deferred", [False, True])
+    async def test_prune_only_evicts_skill_residency_and_reapplies_after_restart(self, tmp_path: Path, deferred) -> None:
+        from raven.agent.tools.skill_gates import SkillReadTracker
+
+        session = _tool_heavy()
+        session[1:3] = _tool_exchange("big-1", "read_skill", BIG_RESULT, '{"skill_id": "local/alpha"}')
+        tracker = SkillReadTracker()
+        tracker.mark_read("alpha", canonical_id="workspace/alpha", session_key="s1")
+        builder = _builder(tmp_path)
+        builder.bind_skill_compaction(tracker=tracker, defer_tracker_eviction=deferred)
+        segment = await builder.build(_ctx(session))
+        assert segment.meta["compaction_action"] == "pass"
+        assert segment.meta["pruned_skill_ids"] == ("workspace/alpha",)
+        assert not tracker.is_resident("alpha", session_key="s1")
+        assert tracker.was_delivered("alpha", session_key="s1")
+        assert session[2]["content"] == BIG_RESULT
+
+        tracker.mark_read("alpha", canonical_id="workspace/alpha", session_key="s1")
+        restarted = _builder(tmp_path)
+        restarted.bind_skill_compaction(tracker=tracker, defer_tracker_eviction=deferred)
+        replay = await restarted.build(_ctx(session))
+        assert replay.history == segment.history
+        assert replay.meta["pruned_skill_ids"] == ("workspace/alpha",)
+        assert not tracker.is_resident("alpha", session_key="s1")
+
+    @pytest.mark.parametrize("new_body,resident", [
+        ("New alpha instructions", True),
+        ("[read_skill already loaded] workspace/alpha: follow the body already in this turn's context.", False),
+    ])
+    async def test_pruning_old_copy_checks_new_body_not_reminder(self, tmp_path: Path, new_body, resident) -> None:
+        from raven.agent.tools.skill_gates import SkillReadTracker
+
+        session = _tool_heavy()
+        session[1:3] = _tool_exchange("big-1", "read_skill", BIG_RESULT, '{"skill_id": "local/alpha"}')
+        session += _tool_exchange("big-1", "read_skill", new_body, '{"skill_id": "workspace/alpha"}')
+        tracker = SkillReadTracker()
+        tracker.mark_read("alpha", canonical_id="workspace/alpha", session_key="s1")
+        builder = _builder(tmp_path)
+        builder.bind_skill_compaction(tracker=tracker)
+        segment = await builder.build(_ctx(session))
+        assert segment.meta["pruned_skill_ids"] == ("workspace/alpha",)
+        assert tracker.is_resident("alpha", session_key="s1") is resident
+
     async def test_shortening_one_result_is_enough_to_stay_whole(self, tmp_path: Path) -> None:
         session = _tool_heavy()
         segment = await _builder(tmp_path).build(_ctx(session))

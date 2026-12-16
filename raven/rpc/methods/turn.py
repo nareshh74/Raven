@@ -841,6 +841,7 @@ async def turn_cancel(
     direct_targets: dict[str, dict[str, str]] | None = None,
     turn_ids: dict[str, str] | None = None,
     live_usages: dict[str, dict[str, Any]] | None = None,
+    agent_loop_factory: "AgentLoopFactory | None" = None,
     linked_turn_id: Callable[[str], str | None] | None = None,
 ) -> dict[str, Any]:
     """``turn.cancel`` — cancel the in-flight turn + notify subscribers.
@@ -895,6 +896,17 @@ async def turn_cancel(
 
     parsed = TurnCancelParams.model_validate(params)
 
+    async def cancel_children() -> int:
+        from raven.rpc.methods.session import _safe_invoke_factory
+
+        loop = _safe_invoke_factory(agent_loop_factory)
+        manager = getattr(loop, "subagents", None) if loop is not None else None
+        if manager is not None:
+            count = await manager.cancel_by_session(parsed.session_key)
+            logger.info("turn.cancel on {}: cancelled {} session subagents", parsed.session_key, count)
+            return count
+        return 0
+
     lane = (
         direct_lane(parsed.session_key, parsed.target.agent, parsed.target.handle)
         if parsed.target is not None
@@ -914,6 +926,7 @@ async def turn_cancel(
         handle = running[1]
         measured = _stopped_usage(live_usages, turn_id)
         await handle.cancel()
+        await cancel_children()
         if emitter is not None:
             await emitter.emit(
                 parsed.session_key,
@@ -930,11 +943,15 @@ async def turn_cancel(
 
     reach = _cancellable(lane)
     if reach is None:
+        if await cancel_children():
+            return {"cancelled": True}
         return _refused(lane)
     handle, inject_id = reach
     measured = _stopped_usage(live_usages, inject_id or (turn_ids or {}).get(lane, ""))
 
     await handle.cancel()
+    if inject_id is None:
+        await cancel_children()
 
     if emitter is not None:
         # Tagged from the live map rather than from ``parsed.target``: the map is
@@ -1089,6 +1106,7 @@ def register_turn_methods(
             turn_ids=turn_ids,
             live_usages=live_usages,
             linked_turn_id=linked_turn_id,
+            agent_loop_factory=agent_loop_factory,
         )
 
     dispatcher.register("turn.send", _send)

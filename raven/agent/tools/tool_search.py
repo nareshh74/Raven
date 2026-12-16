@@ -41,6 +41,8 @@ from contextvars import ContextVar
 from itertools import zip_longest
 from typing import TYPE_CHECKING, Any, NamedTuple
 
+from loguru import logger
+
 from raven.agent.tools.registry import absent_tool_error
 from raven.agent.tools.tool_index import ToolIndex, rank_tools
 from raven.contracts.token_strategy import TokenStrategy
@@ -151,7 +153,7 @@ class ToolSearchController:
         registry: "ToolRegistry",
         *,
         always_visible: set[str],
-        search_result_limit: int = 10,
+        search_result_limit: int = 5,
         compaction_threshold: int = 50,
     ) -> None:
         self._registry = registry
@@ -228,20 +230,40 @@ class ToolSearchController:
         # re-read mid-loop could offer a tool and withhold its neighbour from
         # the same list.
         withheld = self._registry.withheld_names()
+        folded = _REQUEST_SEARCH_EXPOSED.get()
+        if folded is None:
+            folded = len(self._catalog_tools()) > self.compaction_threshold
+        visible = self.visible_names() if folded else set()
         hits = []
         for name in ranked:
             tool = self._registry.get(name)
-            if tool is None or not self._registry.offers(tool, withheld):
+            if name in visible or tool is None or not self._registry.offers(tool, withheld):
                 continue
-            hits.append(
-                {
-                    "name": name,
-                    "description": tool.description,
-                    "parameters": tool.parameters,
-                }
-            )
+            hit = {"name": name, "description": "", "parameters": tool.parameters}
+            if len(json.dumps([hit], ensure_ascii=False)) > 12_000:
+                logger.warning("tool_search: omitted {} because its parameter schema exceeds the output budget", name)
+                continue
+            hit["description"] = tool.description
+            hits.append(hit)
             if len(hits) >= cap:
                 break
+        for hit in reversed(hits):
+            if len(json.dumps(hits, ensure_ascii=False)) <= 12_000:
+                break
+            description = hit["description"]
+            hit["description"] = ""
+            low, high = 0, len(description)
+            while low < high:
+                mid = (low + high + 1) // 2
+                hit["description"] = description[:mid] + "..."
+                if len(json.dumps(hits, ensure_ascii=False)) <= 12_000:
+                    low = mid
+                else:
+                    high = mid - 1
+            hit["description"] = description[:low] + "..." if low else ""
+        while hits and len(json.dumps(hits, ensure_ascii=False)) > 12_000:
+            omitted = hits.pop()
+            logger.warning("tool_search: omitted {} to keep parameter schemas within the output budget", omitted["name"])
         return hits
 
     def _ranked_names(self, query: str, cap: int) -> list[str]:
@@ -457,7 +479,7 @@ class ToolSearchTool(Tool):
     async def execute(self, query: str, limit: int | None = None) -> str:
         hits = await asyncio.to_thread(self._ctrl.search, query, limit)
         if not hits:
-            return f"No tools matched '{query}'. Try broader or different keywords."
+            return f"No tools matched '{query[:512]}'. Try broader or different keywords."
         return json.dumps(hits, ensure_ascii=False)
 
 

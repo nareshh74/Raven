@@ -1,0 +1,60 @@
+"""Turn-wide discovery stalls distinguish repeats from mutations and moving polls."""
+
+from raven.agent.loop.no_progress import NoProgressAction, NoProgressGuard, no_progress_key
+
+
+def _guard():
+    return NoProgressGuard(nudge_at=4, refuse_at=6, max_nudges=2, max_refusals=3)
+
+
+def test_cumulative_repeat_is_not_rescued_by_unique_discovery():
+    guard = _guard()
+    for i in range(6):
+        assert guard.check("read_file", {"path": "rules.md"})[0] is NoProgressAction.RUN
+        guard.record("read_file", {"path": "rules.md"}, "unchanged rules")
+        guard.record("tool_search", {"query": f"new spelling {i}"}, f"new discovery {i}")
+    assert guard.check("read_file", {"path": "rules.md"})[0] is NoProgressAction.REFUSE
+
+
+def test_mutation_resets_frozen_reads_and_turn_wide_repeats():
+    guard = _guard()
+    for i in range(10):
+        guard.record("read_file", {"path": "rules.md", "offset": i}, "unchanged rules")
+    assert guard.check("read_file", {"path": "new.md"})[0] is NoProgressAction.END_TURN
+    assert guard.check("task_board", {"action": "create", "title": "Start work"})[0] is NoProgressAction.RUN
+    guard.record("write_file", {"path": "rules.md"}, "wrote rules.md")
+    for _ in range(6):
+        assert guard.check("read_file", {"path": "rules.md"})[0] is NoProgressAction.RUN
+        guard.record("read_file", {"path": "rules.md"}, "unchanged rules")
+    assert guard.check("read_file", {"path": "rules.md"})[0] is NoProgressAction.REFUSE
+
+
+def test_moving_poll_and_identical_sleep_remain_live():
+    guard = _guard()
+    for i in range(60):
+        assert guard.check("exec", {"command": "sleep 5"})[0] is NoProgressAction.RUN
+        guard.record("exec", {"command": "sleep 5"}, "Exit code: 0")
+        assert guard.check("read_file", {"path": "progress.log"})[0] is NoProgressAction.RUN
+        guard.record("read_file", {"path": "progress.log"}, f"{i}% complete")
+
+
+def test_unique_research_reads_are_not_capped():
+    guard = _guard()
+    for i in range(100):
+        arguments = {"path": f"paper-{i}.md"}
+        assert guard.check("read_file", arguments)[0] is NoProgressAction.RUN
+        guard.record("read_file", arguments, f"Unique finding {i}")
+
+
+def test_task_board_relative_ages_are_not_progress():
+    key = no_progress_key("task_board", {}, "Task pending (just now)")
+    for age in ("1s ago", "12m ago", "2h ago", "3d ago"):
+        assert no_progress_key("task_board", {}, f"Task pending ({age})") == key
+    assert no_progress_key("task_board", {}, "Task completed (12m ago)") != key
+
+
+def test_alternating_known_answers_do_not_reset_turn_wide_budget():
+    guard = _guard()
+    for i in range(11):
+        guard.record("read_skill", {"name": "orchestration"}, f"Known section {i % 2}")
+    assert guard.check("tool_search", {"query": "one more spelling"})[0] is NoProgressAction.END_TURN

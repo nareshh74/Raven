@@ -208,33 +208,33 @@ class DefaultMemory:
     async def _compact_ahead(
         self, messages: list[dict[str, Any]], state: WindowState, model: str | None
     ) -> ShrinkResult:
-        """The proactive layer: act on the last billed reading before the next
-        call, so recovery does not have to wait for the window to blow.
+        """The proactive layer: use the greater of billed size and local estimate
+        before the next call, so upstream truncation cannot hide window pressure.
 
         Deterministic pruning runs first; the LLM head summary runs only when
         pruning is not enough, and shares the overflow-retry budget so summary
         calls stay bounded per turn.
         """
         cfg = self._compaction()
-        if not (cfg.enabled and state.last_context_used):
+        if not cfg.enabled:
             return ShrinkResult(messages, False)
         limit = self._window()
+        if state.upstream_context_cap > 0:
+            limit = min(limit, state.upstream_context_cap) if limit > 0 else state.upstream_context_cap
+        used = max(state.last_context_used, estimate_prompt_tokens(messages))
         reserved = compaction.reserved_tokens(cfg.reserved_tokens, self._output_ceiling(model))
-        if not compaction.should_compact(state.last_context_used, limit, reserved, cfg.trigger_ratio):
+        if not compaction.should_compact(used, limit, reserved, cfg.trigger_ratio):
             return ShrinkResult(messages, False)
         changed = False
-        projected = state.last_context_used
+        projected = used
         if cfg.prune:
             pruned, elided = shrink.emergency_shrink(messages)
             if elided > 0:
-                # No server reading exists for the pruned list until the next
-                # response, so judge the summary tier by projecting the
-                # estimated savings onto the observed size (local estimates do
-                # not know the server's tokenizer; the delta is safer than the
-                # absolute).
+                # Project estimated savings onto the conservative pre-prune
+                # size; the next response has not measured the pruned list yet.
                 saved = max(0, estimate_prompt_tokens(messages) - estimate_prompt_tokens(pruned))
                 messages = pruned
-                projected = max(0, state.last_context_used - saved)
+                projected = max(0, used - saved)
                 state.last_context_used = 0
                 changed = True
                 logger.warning(

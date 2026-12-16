@@ -40,6 +40,30 @@ async def _sink(event) -> None:
     pass
 
 
+@pytest.mark.parametrize("busy", [BusyPolicy.APPEND, BusyPolicy.INJECT])
+async def test_cancel_active_drops_subagent_queue_but_preserves_user_turn(busy):
+    started = asyncio.Event()
+    ran = []
+
+    class Runner:
+        async def run(self, req, emit, drain):
+            ran.append(req.text)
+            if req.text == "active":
+                started.set()
+                await asyncio.Event().wait()
+            return TurnOutcome(usage=Usage(0, 0, 0), explicit_reply=True)
+
+    scheduler = _scheduler(Runner())
+    active = scheduler.submit(_req(text="active"))
+    await started.wait()
+    report = scheduler.submit(_req(text="report", origin=Origin.SUBAGENT, busy=busy))
+    user = scheduler.submit(_req(text="correction", busy=busy))
+    await active.cancel()
+    assert await report.result() is None
+    await asyncio.wait_for(user.result(), 2)
+    assert ran == ["active", "correction"]
+
+
 class SuccessRunner:
     def __init__(self, outcome=None):
         self.outcome = outcome or TurnOutcome(usage=Usage(1, 2, 3), explicit_reply=True)

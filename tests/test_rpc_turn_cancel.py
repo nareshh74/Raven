@@ -119,6 +119,41 @@ async def test_turn_cancel_active_turn_returns_cancelled_true(
     assert result == {"cancelled": True}
 
 
+@pytest.mark.parametrize("named", [False, True])
+async def test_turn_cancel_stops_session_children(emitter, monkeypatch, named):
+    from types import SimpleNamespace
+    from raven.rpc.methods import turn as turn_mod
+
+    handle = FakeHandle()
+    manager = SimpleNamespace(cancel_by_session=AsyncMock(return_value=2))
+    turn_mod._active_turns["tui:default"] = handle
+    monkeypatch.setattr(
+        turn_mod, "_scheduler",
+        SimpleNamespace(running_turn=lambda lane: ("active", handle)),
+    )
+    params = {"session_key": "tui:default"}
+    if named:
+        params["turn_id"] = "active"
+    assert await turn_cancel(
+        params, emitter=emitter, agent_loop_factory=lambda: SimpleNamespace(subagents=manager),
+    ) == {"cancelled": True}
+    manager.cancel_by_session.assert_awaited_once_with("tui:default")
+    assert handle.cancelled
+
+
+async def test_turn_cancel_stops_children_without_a_live_main_turn(monkeypatch):
+    from types import SimpleNamespace
+    from raven.rpc.methods import turn as turn_mod
+
+    monkeypatch.setattr(turn_mod, "_scheduler", None)
+    manager = SimpleNamespace(cancel_by_session=AsyncMock(return_value=1))
+    assert await turn_cancel(
+        {"session_key": "tui:default"},
+        agent_loop_factory=lambda: SimpleNamespace(subagents=manager),
+    ) == {"cancelled": True}
+    manager.cancel_by_session.assert_awaited_once_with("tui:default")
+
+
 async def test_turn_cancel_no_active_turn_returns_cancelled_false(
     emitter: SubscriptionEmitter,
 ) -> None:

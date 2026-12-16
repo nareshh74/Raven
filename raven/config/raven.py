@@ -238,7 +238,7 @@ class ContextSummaryConfig(_Base):
     the cost of the line being unverifiable by the turn that reads it.
     """
 
-    max_tokens: int = Field(default=4_096, ge=256)
+    max_tokens: int = Field(default=12_000, ge=256)
     """Output ceiling for the summarising call. Eight sections of engineering
     prose, not a document."""
 

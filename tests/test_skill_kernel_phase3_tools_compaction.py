@@ -40,6 +40,55 @@ def _make_registry(root: Path) -> SkillRegistry:
 
 
 @pytest.mark.asyncio
+async def test_read_skill_deduplicates_canonical_sections_and_allows_evicted_reread(tmp_path: Path, monkeypatch) -> None:
+    import raven.agent.tools.skill_hub as skill_hub
+
+    skills_root = tmp_path / "skills"
+    _write_skill(skills_root, "alpha", "# Alpha\n\n## Setup\nDo setup.\n\n## Run\nDo run.")
+    trace = SimpleNamespace(trace_id="turn-1")
+    monkeypatch.setattr(skill_hub, "current", lambda: trace)
+    tracker = SkillReadTracker()
+    tool = ReadSkillTool(
+        registry=_make_registry(skills_root), skill_forge_cfg=SkillForgeConfig(engine="v2"),
+        skill_read_tracker=tracker,
+    )
+    first = await tool.execute(skill_id="local/alpha", section="## Setup")
+    canonical_id = tracker.records()[0].canonical_id
+    repeat = await tool.execute(skill_id=canonical_id, section="setup")
+    assert isinstance(first, ToolResult)
+    assert isinstance(repeat, str) and repeat.startswith("[read_skill already loaded]")
+    assert isinstance(await tool.execute(skill_id=canonical_id, section="Run"), ToolResult)
+    tracker.revoke({canonical_id})
+    assert isinstance(await tool.execute(skill_id=canonical_id, section="Setup"), ToolResult)
+    trace.trace_id = "turn-2"
+    assert isinstance(await tool.execute(skill_id=canonical_id, section="Setup"), ToolResult)
+    assert isinstance(await tool.execute(skill_id=canonical_id), ToolResult)
+    assert str(await tool.execute(skill_id="local/alpha")).startswith("[read_skill already loaded]")
+    tracker.revoke({canonical_id})
+    assert isinstance(await tool.execute(skill_id=canonical_id), ToolResult)
+
+
+@pytest.mark.asyncio
+async def test_read_skill_budget_is_session_scoped_and_reminders_do_not_consume_it(tmp_path: Path) -> None:
+    skills_root = tmp_path / "skills"
+    _write_skill(skills_root, "alpha", "# Alpha")
+    _write_skill(skills_root, "beta", "# Beta")
+    session = ["s1"]
+    tracker = SkillReadTracker(session_key_provider=lambda: session[0])
+    tool = ReadSkillTool(
+        registry=_make_registry(skills_root), skill_read_tracker=tracker,
+        skill_forge_cfg=SkillForgeConfig(engine="v2", budgets=SkillForgeBudgetsConfig(read_skill_max_per_session=1)),
+    )
+    assert isinstance(await tool.execute(skill_id="local/alpha"), ToolResult)
+    assert str(await tool.execute(skill_id="local/alpha")).startswith("[read_skill already loaded]")
+    assert "budget exhausted" in await tool.execute(skill_id="local/beta")
+    tracker.revoke({tracker.records()[0].canonical_id})
+    assert "budget exhausted" in await tool.execute(skill_id="local/alpha")
+    session[0] = "s2"
+    assert isinstance(await tool.execute(skill_id="local/beta"), ToolResult)
+
+
+@pytest.mark.asyncio
 async def test_read_skill_v2_markdown_footer_cap_and_metadata(tmp_path: Path) -> None:
     skills_root = tmp_path / "skills"
     skill_md = _write_skill(

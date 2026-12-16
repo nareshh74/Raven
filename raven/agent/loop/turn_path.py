@@ -1876,6 +1876,8 @@ class TurnPathMixin:
             image_budget=self._recovery_limits.image_window_budget_bytes or None,
             session_key=session_key or "",
         )
+        truncated_prompt_streak = 0
+        truncation_model: str | None = None
 
         async def _shrink(pressure: WindowPressure, at_model: str | None) -> ShrinkResult:
             # The log reads the list on both sides of the pass: before, so the
@@ -2668,6 +2670,28 @@ class TurnPathMixin:
                     usage_snapshot,
                 )
             spend.note(usage_snapshot.cost_usd)
+            context_used = _call_window(response)
+            if truncation_model != call_model:
+                truncated_prompt_streak = 0
+                window.upstream_context_cap = 0
+                truncation_model = call_model
+            local_prompt_tokens = estimate_prompt_tokens(call_messages, call_tools)
+            if (
+                context_used > 0
+                and local_prompt_tokens > context_used * 1.35
+                and local_prompt_tokens - context_used > 20_000
+            ):
+                truncated_prompt_streak += 1
+                if truncated_prompt_streak == 2:
+                    window.upstream_context_cap = context_used
+                    logger.warning(
+                        "Silent upstream prompt truncation suspected: local prompt {} tokens, effective upstream "
+                        "cap {} tokens on two consecutive calls; proactive compaction before the next call",
+                        local_prompt_tokens,
+                        context_used,
+                    )
+            else:
+                truncated_prompt_streak = 0
             # The stream caller (turn.* handler) may want the
             # final-iteration usage to populate `message.complete.payload.usage`
             # on the wire. Use the wire-contract TurnUsage
@@ -2684,7 +2708,6 @@ class TurnPathMixin:
                 # they measure is how full the window is, which is not what
                 # the prompt was billed as (see ``_window_reading``), and a
                 # call can give none (see ``_call_window``).
-                context_used = _call_window(response)
                 # The window divided, measured on the request this reading came
                 # from: the stored reply carries it so a resume can draw the
                 # card's parts without a live report.

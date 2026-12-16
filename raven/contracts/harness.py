@@ -101,7 +101,9 @@ class WindowState:
     """Image-bearing messages that keep their pictures; a refusal closes it a notch."""
     last_context_used: int = 0
     """Billed size of the last successful call; 0 until the first usage report
-    and after any compaction, so the proactive trigger fires on fresh data only."""
+    and after compaction. Local estimates still detect pressure without a reading."""
+    upstream_context_cap: int = 0
+    """Effective cap observed after repeated silent truncation; 0 means unknown."""
     compress_retries: int = 0
     """Elisions and head summaries paid for this turn, against one shared cap."""
     head_summary_failures: int = 0

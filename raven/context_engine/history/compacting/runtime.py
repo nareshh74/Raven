@@ -56,6 +56,7 @@ hosts it has to answer both with ``True``.
 
 from __future__ import annotations
 
+import json
 from copy import deepcopy
 from dataclasses import dataclass, field
 from dataclasses import replace as dataclass_replace
@@ -426,6 +427,7 @@ class CompactingHistoryBuilder:
                     tuple((index, session[index]) for index in sorted(protected)),
                 )
 
+        pruned_skill_ids = self._pruned_skills(ctx, rewritten)
         selection = self._select(ledger, ranges, plan, fixed_tokens=fixed + standing, retired=retired)
         removed = frozenset(selection.dropped) - retired
         written: CompactionCheckpoint | None = None
@@ -558,23 +560,60 @@ class CompactingHistoryBuilder:
         return Segment(
             text="",
             history=history,
-            meta=self._meta(
-                generation,
-                checkpoint,
-                plan,
-                selection,
-                outcome,
-                pruned,
-                ranges,
-                # Same unit as ``history_kept``: what ships now plus one per
-                # retired message. A retired row's replay-only scaffolding never
-                # ships, so counting it would make the total outrun the kept
-                # rows by more than the retired set.
-                total=len(outcome.history) + len(selection.dropped),
-                session_total=len(session),
-                pruned_total=len(state.pruned | pruned.ordinals),
-            ),
+            meta={
+                **self._meta(
+                    generation,
+                    checkpoint,
+                    plan,
+                    selection,
+                    outcome,
+                    pruned,
+                    ranges,
+                    # Same unit as ``history_kept``: what ships now plus one per
+                    # retired message. A retired row's replay-only scaffolding never
+                    # ships, so counting it would make the total outrun the kept
+                    # rows by more than the retired set.
+                    total=len(outcome.history) + len(selection.dropped),
+                    session_total=len(session),
+                    pruned_total=len(state.pruned | pruned.ordinals),
+                ),
+                "pruned_skill_ids": pruned_skill_ids,
+            },
         )
+
+    def _pruned_skills(self, ctx: AssemblyContext, ordinals: frozenset[int]) -> tuple[str, ...]:
+        if not ordinals:
+            return ()
+        messages = list(ctx.session_messages or [])
+        calls = self.pruner._calls_by_result(messages)
+        tracker = self._skill_read_tracker
+        records = tracker.records(session_key=ctx.session_key) if tracker is not None else []
+        latest: dict[str, int] = {}
+        pruned: set[str] = set()
+        for index, message in enumerate(messages):
+            if message.get("role") != "tool" or message.get("name") != "read_skill":
+                continue
+            if str(message.get("content", "")).startswith("[read_skill already loaded]"):
+                continue
+            try:
+                arguments = json.loads(calls.get(index, {}).get("function", {}).get("arguments", "{}"))
+            except (TypeError, ValueError):
+                continue
+            skill_id = arguments.get("skill_id") if isinstance(arguments, dict) else None
+            if not isinstance(skill_id, str) or not skill_id:
+                continue
+            exact = next((record for record in records if record.canonical_id == skill_id), None)
+            aliases = [record for record in records if record.skill_name == skill_id.rsplit("/", 1)[-1]]
+            canonical_id = exact.canonical_id if exact else aliases[0].canonical_id if len(aliases) == 1 else skill_id
+            latest[canonical_id] = index
+            if index in ordinals:
+                pruned.add(canonical_id)
+        if tracker is not None:
+            tracker.revoke(
+                {skill_id for skill_id in pruned if latest[skill_id] in ordinals},
+                session_key=ctx.session_key,
+            )
+        return tuple(sorted(pruned))
 
     async def on_context_overflow(
         self,

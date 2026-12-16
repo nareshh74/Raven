@@ -24,25 +24,49 @@ nothing changed the output. The nudge fired at the eighth call and the remaining
 end the turn. The turn is the largest thing this may stop -- an LLM-side fault
 degrades, it does not take the run with it.
 
-What the enforcing steps stand on is evidence rather than a verdict: the freeze
-records what a call answered *and* the novelty count that made that certain, and
-:meth:`NoProgressGuard.check` asks the streak's question again at every attempt
-instead of reading the answer off a table. A pair whose certainty has gone stale
-runs. Read the other way, a model that reaches the freeze and then does real work
-could not re-read what its own work had changed, and the way out the refusal
-offers -- change the call so it asks a different question -- would mean editing a
-command string in order to run the same command. Second chances are finite, or the
-freeze would bound nothing: every time a pair is established after the first, it
-spends from the same budget its refusals spend.
+Identical answers accumulate despite intervening discovery. Successful mutations
+invalidate the evidence; truly changing answers keep polling alive. Discovery
+also has a turn-wide repeated-answer budget independent of tool arguments, so
+offset drift and query rewording cannot manufacture progress. Unique research
+answers consume none of that budget. Relative task-board ages are not changes.
 """
 
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass
 from enum import Enum, auto
 from hashlib import sha256
 from typing import Any
+
+
+_RELATIVE_AGE = re.compile(r"\((?:\d+[smhd] ago|just now)\)")
+_DISCOVERY_TOOLS = frozenset({"read_skill", "read_file", "tool_search", "task_board"})
+_MUTATION_TOOLS = frozenset({"write_file", "edit_file", "apply_patch", "delete_file", "move_file"})
+
+
+def _answer(result: str, blocks: Any = None) -> str:
+    picture = json.dumps(blocks, sort_keys=True, ensure_ascii=False, default=str) if blocks else ""
+    return sha256(f"{_RELATIVE_AGE.sub('(relative age)', result)}\x00{picture}".encode()).hexdigest()
+
+
+def _mutation(tool: str, arguments: Any, result: str) -> bool:
+    if result.lstrip().lower().startswith(("error", "exit code: 1")):
+        return False
+    return tool in _MUTATION_TOOLS or (
+        tool == "task_board"
+        and isinstance(arguments, dict)
+        and arguments.get("action") in {"create", "update", "delete", "add", "complete"}
+    )
+
+
+def _wait(tool: str, arguments: Any) -> bool:
+    return (
+        tool == "exec"
+        and isinstance(arguments, dict)
+        and bool(re.fullmatch(r"\s*sleep\s+\d+(?:\.\d+)?\s*", str(arguments.get("command", ""))))
+    )
 
 
 def no_progress_key(tool: str, arguments: Any, result: str, blocks: Any = None) -> str:
@@ -62,8 +86,7 @@ def no_progress_key(tool: str, arguments: Any, result: str, blocks: Any = None) 
     on the eighth read, in exactly the workflow this guard exists to help.
     """
     material = json.dumps(arguments, sort_keys=True, ensure_ascii=False, default=str)
-    picture = json.dumps(blocks, sort_keys=True, ensure_ascii=False, default=str) if blocks else ""
-    return sha256(f"{tool}\x00{material}\x00{result}\x00{picture}".encode()).hexdigest()
+    return sha256(f"{tool}\x00{material}\x00{_answer(result, blocks)}".encode()).hexdigest()
 
 
 def no_progress_nudge(tool: str, n: int) -> str:
@@ -107,8 +130,8 @@ def no_progress_refusal(tool: str, n: int, refusals_left: int) -> str:
     The way out is spelled out mechanically for the same reason. A model waiting
     on a background job is told to wait rather than re-read, which is advice it
     cannot act on if the thing being refused *is* its poll; what it can act on is
-    that a wait of a different length is a different call, and that any new answer
-    anywhere un-freezes this one.
+    that a wait of a different length is a different call. Discovery alone does
+    not invalidate the evidence; mutations and changing polls do.
     """
     if refusals_left > 0:
         again = (
@@ -119,12 +142,13 @@ def no_progress_refusal(tool: str, n: int, refusals_left: int) -> str:
         again = " Sending this same call again ends this turn."
     return (
         f"Error: [loop] `{tool}` was not run. This exact call has already returned this exact "
-        f"result {n} times in this turn, and nothing else answered anything new in between, so "
+        f"result {n} times in this turn without a mutation invalidating it, so "
         "running it again cannot tell you more than you already have. Use the result you have "
         "and take the next real step, or change the call so that it asks a different question. "
         "If you are waiting on something else to change this result, wait for it in one longer "
         "wait instead of polling: a wait of a different length is a different call, and this "
-        "one runs again as soon as anything else has answered something new." + again
+        "one runs again after real work changes what it reads, not merely because another tool "
+        "answered something new." + again
     )
 
 
@@ -213,8 +237,8 @@ class NoProgressGuard:
     line of text into a workflow that is in fact progressing costs a line of
     text.
 
-    ``streak`` drives the refusal, and asks the harder question -- has anything
-    else answered anything new since this call last answered this? Refusing a
+    ``streak`` drives the refusal for a sleep, and asks the harder question -- has an
+    existing poll changed since this call last answered this? Refusing a
     call the model needs is expensive, so the enforcing step wants the evidence
     the advisory one does not need. It is what keeps a wait loop alive, on one
     condition that has to be said out loud: the checks in between have to answer
@@ -224,7 +248,7 @@ class NoProgressGuard:
     climbs.
 
     A poll answering ``status: RUNNING`` byte-identically satisfies no part of
-    that. ``_novelty`` counts first sightings of a (call, answer) key, so the
+    that.     ``_novelty`` counts changed answers of established pairs and mutations, so the
     second identical poll contributes none; neither key resets, both freeze, and
     the turn ends on a wait that was working. Counting something else instead
     would not help, because there is nothing else to count: a fixed-interval wait
@@ -234,9 +258,9 @@ class NoProgressGuard:
     too. That is pinned as a test rather than left as a claim, so a later change
     cannot quietly blind one and keep the other.
 
-    What the wait gets instead is a way out and a proportionate stop. Anything
-    new at all un-freezes the poll beside it, a wait of a different length
-    included, which is what the refusal now tells the model to do; and the end of
+    What the wait gets instead is a way out and a proportionate stop. Changing
+    polling results keep an accompanying sleep alive; merely discovering a
+    different wait does not reset a stable poll's evidence. The end of
     a turn hands the model a tools-disabled wrap-up naming what it was waiting
     for, rather than taking the run with it.
     """
@@ -254,6 +278,9 @@ class NoProgressGuard:
         self._frozen: dict[str, _Frozen] = {}
         self._spend: dict[str, _Spend] = {}
         self._armed: tuple[str, str, int] | None = None
+        self._answers: set[str] = set()
+        self._last_answer: dict[str, str] = {}
+        self._repeated_answers = 0
 
     def check(self, tool: str, arguments: Any) -> tuple[NoProgressAction, str]:
         """Whether this call may run, and what to answer it with when it may not.
@@ -264,15 +291,20 @@ class NoProgressGuard:
         for two reasons that are not time -- the model reads an error instead of
         a success, and a call with side effects does not make them again.
 
-        Three questions in the order that matters. Is anything established about
-        this pair at all; has the pair spent its chances, which ends the turn
-        whatever else is true; and is the evidence still standing -- if the
-        novelty counter has moved since the freeze then something else has
-        answered something new, which is exactly what the streak asked and did
-        not find, so the call runs. Only a pair that is established, in budget,
-        and still the only thing happening is refused.
+        Discovery's repeated-answer budget catches argument drift. Established
+        exact calls then spend their refusal budget. Only a sleep can be rescued
+        by a changing poll; mutations explicitly invalidate frozen evidence.
         """
         pair = no_progress_pair_key(tool, arguments)
+        if (
+            tool in _DISCOVERY_TOOLS
+            and not _mutation(tool, arguments, "")
+            and self._repeated_answers >= self._refuse_at + self._max_refusals
+        ):
+            return NoProgressAction.END_TURN, (
+                "Error: [loop] This turn is ending: discovery tools keep returning answers already "
+                "read, despite changing tools or arguments. Use the existing results and take a real next step."
+            )
         frozen = self._frozen.get(pair)
         if frozen is None:
             return NoProgressAction.RUN, ""
@@ -280,7 +312,7 @@ class NoProgressGuard:
         if spend.used >= self._max_refusals:
             rescues = max(0, spend.establishments - 1)
             return NoProgressAction.END_TURN, no_progress_stop(tool, spend.refusals, rescues)
-        if frozen.novelty != self._novelty:
+        if _wait(tool, arguments) and frozen.novelty != self._novelty:
             del self._frozen[pair]
             return NoProgressAction.RUN, ""
         spend.refusals += 1
@@ -291,6 +323,30 @@ class NoProgressGuard:
 
     def record(self, tool: str, arguments: Any, result: str, blocks: Any = None) -> None:
         """Count what this call answered, and arm the nudge or freeze the pair."""
+        pair = no_progress_pair_key(tool, arguments)
+        answer = _answer(result, blocks)
+        previous = self._last_answer.get(pair)
+        mutation = _mutation(tool, arguments, result)
+        changed = previous is not None and previous != answer
+        if mutation:
+            self._seen.clear()
+            self._streak.clear()
+            self._frozen.clear()
+            self._spend.clear()
+            self._answers.clear()
+            self._last_answer.clear()
+            self._armed = None
+        if mutation or changed:
+            self._novelty += 1
+            if mutation or answer not in self._answers:
+                self._repeated_answers = 0
+        if changed:
+            self._frozen.pop(pair, None)
+        if tool in _DISCOVERY_TOOLS:
+            if answer in self._answers:
+                self._repeated_answers += 1
+            self._answers.add(answer)
+        self._last_answer[pair] = answer
         key = no_progress_key(tool, arguments, result, blocks)
         seen = self._seen.get(key, 0) + 1
         self._seen[key] = seen
@@ -298,19 +354,17 @@ class NoProgressGuard:
             self._armed = (key, tool, seen)
 
         first_sight = key not in self._novelty_at
-        if first_sight:
-            self._novelty += 1
         # Something else answered something new since this key last spoke, so
         # the turn is not sitting still even though this call is.
         moved = not first_sight and self._novelty_at[key] != self._novelty
         streak = 1 if first_sight or moved else self._streak.get(key, 0) + 1
         self._streak[key] = streak
         self._novelty_at[key] = self._novelty
-        if streak >= self._refuse_at:
-            pair = no_progress_pair_key(tool, arguments)
+        repeats = streak if _wait(tool, arguments) else seen
+        if repeats >= self._refuse_at:
             if pair not in self._frozen:
                 self._spend.setdefault(pair, _Spend()).establishments += 1
-                self._frozen[pair] = _Frozen(repeats=streak, novelty=self._novelty)
+                self._frozen[pair] = _Frozen(repeats=repeats, novelty=self._novelty)
 
     def take_nudge(self) -> str | None:
         """The armed nudge, once. Only call it where it can be appended.

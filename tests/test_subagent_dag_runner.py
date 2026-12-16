@@ -12792,6 +12792,110 @@ def _backend_builder(backends: dict[str, Any], built: list[DagNodeSpec] | None =
     return _build
 
 
+@pytest.mark.parametrize("scenario", [
+    "failover", "lazy", "quota", "no_eligible", "no_members", "explicit", "cancel", "cancel_build", "second_fault",
+])
+async def test_pool_fault_retries_once_before_judge(monkeypatch, scenario):
+    from raven.acp_client.protocol import AcpRemoteError
+    from raven.agent.subagent import pool_balancer as pb
+    from raven.agent.subagent.dag_capabilities import AgentCapabilities
+    from raven.agent.subagent.dag_verdict import Verdict
+    from raven.config import live
+
+    balancer = pb.CodingPoolBalancer()
+    monkeypatch.setattr(pb, "get_coding_pool_balancer", lambda: balancer)
+    groups = {"Hermes Agent": "hermes", "Codex": "codex"}
+    monkeypatch.setattr(live, "coding_pool_groups", lambda config, names: {} if scenario == "no_members" else groups.copy())
+    cancel = asyncio.Event()
+    calls = []
+    judged = []
+
+    class Harness:
+        def __init__(self, name):
+            self.name = name
+
+        async def run(self, task, **kwargs):
+            calls.append(self.name)
+            if self.name == "Hermes Agent" or scenario == "second_fault":
+                if scenario == "cancel":
+                    cancel.set()
+                data = {"reason": "rate_limit"} if scenario == "quota" else {"reason": "model_not_found"}
+                raise AcpRemoteError("session/prompt", -32603, "Internal error", data)
+            return "fixed"
+
+    async def judge_node(**kwargs):
+        judged.append(kwargs["node"].subagent)
+        return Verdict(accomplished=True)
+
+    if scenario == "no_eligible":
+        cooled, _ = balancer.reserve({"Codex": "codex"})
+        balancer.release(cooled, pb.Outcome(pb.OutcomeKind.GROUP_LIMIT, 600))
+    lease = (
+        balancer.reserve_pinned("Hermes Agent", "hermes")[0]
+        if scenario == "explicit" else balancer.reserve({"Hermes Agent": "hermes"})[0]
+    )
+    harnesses = {name: Harness(name) for name in groups}
+    built = []
+    builder = _backend_builder(harnesses, built)
+
+    async def build(node):
+        result = await builder(node)
+        if scenario == "cancel_build":
+            cancel.set()
+        return result
+
+    async def acquire(node, backend):
+        return node, backend, lease
+    spec = parse_dag_spec({
+        "task_summary": "exercise automatic harness failover",
+        "nodes": [{
+            "id": "a", "subagent": "Hermes Agent", "node_summary": "fix the node",
+            "prompt_template": "fix the node",
+        }],
+    })
+    result = await run_dag(
+        spec, resolve=_by_name(harnesses), backend=_InMemBackend(),
+        workdir="/w", run_root="/hist/mas_dag", nodes_root="/hist/nodes", history_root="/hist",
+        pool_leases=None if scenario == "lazy" else {"a": lease},
+        pool_acquire=acquire if scenario == "lazy" else None, build_reassigned=build,
+        capabilities={name: AgentCapabilities() for name in groups}, cancel=cancel, judge_node=judge_node,
+    )
+    retry = scenario in {"failover", "lazy", "quota", "second_fault"}
+    assert calls == (["Hermes Agent", "Codex"] if retry else ["Hermes Agent"])
+    assert len(built) == int(retry or scenario == "cancel_build")
+    assert judged == (["Codex"] if retry else [] if scenario in {"cancel", "cancel_build"} else ["Hermes Agent"])
+    assert balancer.snapshot()["leases"] == 0
+    if scenario in {"failover", "lazy", "quota"}:
+        assert result.summary["completed"] == 1
+
+
+async def test_adjudication_warns_at_start_and_once_near_expiry(monkeypatch):
+    from raven.agent.subagent import dag_runner
+    from raven.agent.subagent.dag_adjudication import AdjudicationDesk
+
+    clock = [0.0]
+    budgets = []
+    warnings = []
+
+    async def wait(tasks, *, timeout, return_when):
+        budgets.append(timeout)
+        clock[0] += timeout
+        return set(), set(tasks)
+
+    monkeypatch.setattr(dag_runner.asyncio, "get_running_loop", lambda: SimpleNamespace(time=lambda: clock[0]))
+    monkeypatch.setattr(dag_runner.asyncio, "wait", wait)
+    monkeypatch.setattr(dag_runner.logger, "warning", lambda message, *args: warnings.append(message))
+    desk = AdjudicationDesk()
+    desk.open("a")
+    status = {"a": "exception"}
+    await dag_runner._await_adjudications(desk, status, {}, {}, timeout_s=600, cancel=None)
+    assert budgets == [540, 60]
+    assert len(warnings) == 2
+    assert "timer started" in warnings[0]
+    assert "<=60s remaining" in warnings[1]
+    assert status["a"] == "failed"
+
+
 class _GatedExec(_FakeExec):
     """A fake agent whose runs can be parked at chosen node ids until released."""
 

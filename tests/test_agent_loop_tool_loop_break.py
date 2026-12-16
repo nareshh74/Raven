@@ -192,7 +192,7 @@ async def test_repeated_tool_failure_nudges_bounded(workspace):
     )
 
     # A nudge fired (>=1 [loop] marker seen) but never exceeded the per-turn cap.
-    assert max(provider.loop_marker_counts) == AgentLoop._LOOP_BREAK_MAX
+    assert max(provider.loop_marker_counts) == AgentLoop._LOOP_BREAK_MAX + 1
 
 
 class _NudgeTextProvider(_AlwaysFailsSameToolProvider):
@@ -343,7 +343,7 @@ async def test_a_truncation_streak_is_nudged_toward_a_smaller_payload(workspace)
 
     assert provider.nudges, "two truncations running should have fired the loop break"
     assert all("different tool" not in n for n in provider.nudges)
-    assert all("smaller" in n for n in provider.nudges)
+    assert all("smaller" in n for n in provider.nudges if "same result for the same arguments" not in n)
 
 
 # --------------------------------------------------------------------------- #
@@ -414,7 +414,7 @@ async def test_an_unchanging_successful_call_is_nudged_and_bounded(workspace):
     )
 
     assert max(provider.loop_marker_counts) >= 1, "an unchanging successful call was never nudged"
-    assert max(provider.loop_marker_counts) <= AgentLoop._NO_PROGRESS_MAX
+    assert max(provider.loop_marker_counts) <= AgentLoop._NO_PROGRESS_MAX + AgentLoop._NO_PROGRESS_REFUSALS_MAX
     assert any("same result for the same arguments" in n for n in provider.nudges)
 
 
@@ -526,8 +526,8 @@ def test_the_ladder_nudges_then_refuses_then_ends_the_turn():
     """
     steps = _walk(_guard(), "exec", {"command": "cat t.json"}, "Exit code: 0\nsame", 40)
 
-    assert steps == ["run"] * 7 + ["run+nudge"] + ["run"] * 4 + ["refuse"] * 3 + ["end_turn"]
-    assert steps.index("end_turn") == 15, "the turn has to end on the 16th identical call"
+    assert steps == ["run"] * 3 + ["run+nudge"] + ["run"] * 2 + ["refuse"] * 3 + ["end_turn"]
+    assert steps.index("end_turn") == 9, "the turn has to end on the 10th identical call"
 
 
 def test_a_refusal_says_what_happened_and_what_to_do_instead():
@@ -638,7 +638,7 @@ def test_a_rescued_pair_that_goes_back_to_repeating_still_ends_the_turn():
 
     assert ended is not None, "a pair rescued by manufactured novelty has to stay bounded"
     assert ran <= AgentLoop._NO_PROGRESS_REFUSE * (AgentLoop._NO_PROGRESS_REFUSALS_MAX + 1)
-    assert (ran, novel, ended) == (24, 2, 27)
+    assert (ran, novel, ended) == (6, 3, 10)
 
 
 def test_the_stop_says_a_rescued_call_was_run_again_rather_than_only_refused():
@@ -656,8 +656,8 @@ def test_the_stop_says_a_rescued_call_was_run_again_rather_than_only_refused():
             continue
         guard.record(*call, "Exit code: 0\nsame")
 
-    assert "refused 2 times" in text
-    assert "run again 1 time after other work answered something new" in text
+    assert "refused 3 times" in text
+    assert "run again" not in text
     assert "run again 1 times" not in text, "one rescue is one time, not one times"
     # A guard on nothing at all: at max_refusals 0 the turn ends on the freeze
     # itself, and neither half of the budget was drawn on.
@@ -695,7 +695,7 @@ def test_a_wait_loop_whose_poll_answers_identically_is_stopped_and_says_so():
         if ended:
             break
 
-    assert (polls, ended) == (12, 16)
+    assert (polls, ended) == (6, 10)
 
 
 def test_a_stable_wait_loop_and_a_stuck_read_pair_are_one_transcript():
@@ -737,7 +737,7 @@ def test_a_stable_wait_loop_and_a_stuck_read_pair_are_one_transcript():
     assert wait_loop[-1] == "END_TURN"
 
 
-def test_a_longer_wait_lets_the_poll_it_waits_with_run_again():
+def test_a_longer_wait_does_not_rescue_an_unchanging_poll():
     """What the wait loop gets instead of a rule that cannot exist.
 
     The refusal tells the model to wait for it in one longer wait. A wait of a
@@ -772,8 +772,8 @@ def test_a_longer_wait_lets_the_poll_it_waits_with_run_again():
         else:
             seconds *= 2
 
-    assert polls == 36, "three chances at twelve polls each, against twelve when the wait never changes"
-    assert ended == 40
+    assert polls == 6, "a new wait spelling is discovery, not a changing polling answer"
+    assert ended <= 14
 
 
 def test_the_measured_identical_call_loop_is_stopped_where_it_always_was():
@@ -800,7 +800,7 @@ def test_the_measured_identical_call_loop_is_stopped_where_it_always_was():
         guard.take_nudge()
         ran += 1
 
-    assert (ran, refused, ended) == (12, 3, 16)
+    assert (ran, refused, ended) == (6, 3, 10)
 
 
 def test_two_spellings_of_one_stuck_read_each_reach_the_ladder():

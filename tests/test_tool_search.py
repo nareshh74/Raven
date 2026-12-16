@@ -208,10 +208,58 @@ def test_meta_no_longer_includes_describe() -> None:
     assert META_TOOL_NAMES == {"tool_search", TOOL_CALL_NAME}
 
 
-def test_default_search_result_limit_is_ten() -> None:
-    assert ToolSearchConfig().search_result_limit == 10
+def test_default_search_result_limit_is_five() -> None:
+    assert ToolSearchConfig().search_result_limit == 5
     ctrl = ToolSearchController(ToolRegistry(), always_visible=set())
-    assert ctrl.search_result_limit == 10
+    assert ctrl.search_result_limit == 5
+
+
+def test_folded_search_excludes_visible_tools_before_limiting() -> None:
+    reg = ToolRegistry()
+    reg.register(_FakeTool("spawn", "delegate worker " * 2200))
+    reg.register(_FakeTool("delegate_task", "delegate worker"))
+    ctrl = ToolSearchController(reg, always_visible={"spawn"}, compaction_threshold=1)
+    ctrl.refresh()
+    assert [hit["name"] for hit in ctrl.search("delegate", limit=1)] == ["delegate_task"]
+
+
+def test_search_uses_final_request_fold_visibility() -> None:
+    reg = ToolRegistry()
+    reg.register(_FakeTool("spawn", "delegate worker " * 100))
+    reg.register(_FakeTool("delegate_task", "delegate worker"))
+    ctrl = ToolSearchController(reg, always_visible={"spawn"}, compaction_threshold=1)
+    ctrl.refresh()
+    with bind_request_search_visibility([{"function": {"name": "spawn"}}]):
+        assert ctrl.search("delegate", limit=1)[0]["name"] == "spawn"
+    with bind_request_search_visibility([{"function": {"name": "tool_search"}}]):
+        assert ctrl.search("delegate", limit=1)[0]["name"] == "delegate_task"
+
+
+@pytest.mark.asyncio
+async def test_search_output_budget_preserves_parameter_schemas() -> None:
+    reg = ToolRegistry()
+    schema = {"type": "object", "properties": {"task": {"type": "string"}}, "required": ["task"]}
+    for i in range(5):
+        reg.register(_FakeTool(f"delegate_{i}", 'delegate "worker" ' * 2500, schema))
+    ctrl = ToolSearchController(reg, always_visible=set())
+    ctrl.refresh()
+    result = await ToolSearchTool(ctrl).execute("delegate")
+    assert len(result) <= 12_000
+    hits = json.loads(result)
+    assert len(hits) == 5
+    assert all(hit["parameters"] == schema for hit in hits)
+
+
+@pytest.mark.asyncio
+async def test_search_does_not_truncate_oversized_schema() -> None:
+    reg = ToolRegistry()
+    reg.register(_FakeTool("large_task", "delegate", {"type": "object", "description": "x" * 13_000}))
+    reg.register(_FakeTool("small_task", "delegate"))
+    ctrl = ToolSearchController(reg, always_visible=set())
+    ctrl.refresh()
+    result = await ToolSearchTool(ctrl).execute("delegate")
+    assert len(result) <= 12_000
+    assert [hit["name"] for hit in json.loads(result)] == ["small_task"]
 
 
 def test_default_always_visible_covers_core_and_interaction_primitives() -> None:

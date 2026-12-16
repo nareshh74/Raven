@@ -33,6 +33,18 @@ Configured under `subagents.codingPool` (`raven/config/schema.py::SubagentsConfi
   - `GROUP_LIMIT` (402/429/quota/rate_limit): exponential group backoff `min(600, 30 * 2**(streak-1))` capped at `1800s`, respecting `Retry-After` + `1.0..1.2x` jitter.
   - `HARNESS_FAULT` (auth 403/auth error -> `180s`; transport/timeout/5xx/short infra failure -> `20s`): cools only that harness.
 
+An ACP `-32603` is an envelope, not proof of a transient server failure. Config and deprecated-model signals retain the 180-second harness cooldown instead of becoming a synthetic retryable HTTP 500; an opaque internal error receives the 20-second transport cooldown. Neither permanently disables a harness. An automatically selected Coding Pool DAG node gets at most one retry on another healthy member after a harness, quota, or config fault, before escalating to adjudication. Explicit harness choices are not silently reassigned, all-cooled panic fallbacks are not eligible, and cancellation never causes a retry. Adjudication logs a warning when its timer starts and once when at most 60 seconds remain.
+
+RPC `turn.cancel` cancels the foreground turn and the session's active subagents. Cancelling an active scheduler lane also drops queued `Origin.SUBAGENT` reports, logging the count, while preserving queued `Origin.USER` messages. Stop must not immediately start another turn from a queued completion report.
+
+### Recorded mistake: stalled upstream-sync session, 2026-12-16
+
+The 13:16-15:11 IST session made no git/worktree changes before the owner's complaint. Its first prompt already contained 83754 tokens; the first four tool results added 90935 characters, including a 47485-character discovery response. Provider usage then stayed near 86-89k tokens while the local transcript grew. After about seven minutes of repeated reads, an automatically selected Hermes harness failed because its configured model was deprecated: three HTTP 400 failures became ACP `-32603`. Raven treated the envelope as transient rather than retaining the permanent cause, and escalated instead of trying another healthy pool member. The 600-second adjudication deadline expired with zero of four DAG nodes completed.
+
+The foreground turn continued for 256 iterations, about 95 minutes. Discovery rewordings, file-offset changes, and relative task-board ages manufactured novelty that reset refusal streaks. Pruned skill bodies retained false residency, encouraging unreadable "already loaded" anchors and repeat reads. Low reported usage prevented local proactive compaction; the eventual 4096-token reasoning-model summary cut off without usable prose. Stop at 15:00:55 cancelled that turn, but a queued subagent completion report started another turn 82 ms later. It ran until the second Stop at 15:06:55: the extra six minutes were a new turn, not evidence that the first cancellation took six minutes.
+
+The bounded failover, permanent-fault classification, repeated-answer guard, conservative compaction, discovery budget, skill eviction/deduplication, and Stop queue/subagent parity above address these runtime defects. External harness model configuration and upstream truncation still require operator verification; Raven warns about a detected cap rather than claiming the provider's advertised window is reliable.
+
 ## ACP Pool, Prompt Lease & Semantic Handover
 
 ### Connection Pool (`raven/acp_client/pool.py`)

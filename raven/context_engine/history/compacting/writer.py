@@ -91,6 +91,8 @@ if TYPE_CHECKING:
     from raven.config.raven import ContextSummaryConfig
     from raven.contracts.llm_provider import LLMProvider
 
+SUMMARY_REASONING_EFFORT = "low"
+
 MessageKey = tuple[str, Any]
 """What a message in an assembled request is: ``("system", "")``,
 ``("session", <ordinal>)``, ``("checkpoint", <id>)`` or ``("user", "")``.
@@ -680,6 +682,7 @@ class CheckpointWriter:
                     model=model,
                     max_tokens=self.cfg.max_tokens,
                     temperature=_SUMMARY_TEMPERATURE,
+                    reasoning_effort=SUMMARY_REASONING_EFFORT,
                 ),
                 timeout=self.cfg.timeout_seconds,
             )
