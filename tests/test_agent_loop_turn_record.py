@@ -1417,7 +1417,21 @@ async def test_incremental_save_keeps_turn_tracking_when_a_hook_strips_a_deliver
         return messages, tools, model
 
     monkeypatch.setattr(agent.strategies, "before_llm_call", stage)
+    real_restore = agent._restore_skill_tracker
+    state = []
+
+    def watch(key, messages):
+        keys = ("_skill_restore", "_skill_settled", "_skill_superseded")
+        pre = tuple(key in agent.__dict__.get(k, {}) for k in keys)  # right after the incremental save
+        real_restore(key, messages)
+        state.append((pre, set(agent.__dict__.get("_skill_superseded", {}).get(key, ()))))
+
+    monkeypatch.setattr(agent, "_restore_skill_tracker", watch)
     await agent._process_message(_turn("next"))
+    assert state[1][0][:2] == (True, True)  # call 2: restoration + settlement survived the save
+    assert state[1][1] == {"a"}  # call 2: supersession holds the read_skill id
+    assert state[2][0] == (True, True, True)  # call 3: all three intact before restoring
+    assert state[2][1] == {"a"}
     assert "B2-BODY" in chr(10).join(_texts(provider.main_calls[0]))
     # the hook left the live row without B2's block but with B2's state
     assert seen["before"] == (True, {"b": "B2"})
