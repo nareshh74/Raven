@@ -567,7 +567,8 @@ class OrganGlueMixin:
             return
         # Every staged skill is validated on its own complete block, historical or new: a skill whose
         # block was stripped (wholly or to header + closing tag) is not delivered, so it must not turn resident.
-        texts_all = [t for m in messages if m.get("role") == "user" for t in _message_texts(m)]
+        texts_all = [t for m in messages if m.get("role") == "user" or m.get("_recovery_synthetic")
+                     for t in _message_texts(m)]
         unseen = {k for k, block in pending[5].items()
                   if not any(block in t or pending[8].get(k, block) in t for t in texts_all)}
         if unseen:

@@ -4486,7 +4486,10 @@ class TurnPathMixin:
                 trace_id=turn_trace_id,
             )
         else:
-            self._discard_skill_tracker(session.key)
+            # The resume row is synthetic and never filed: settle the tracker on what it delivers, file no state.
+            pending = self.__dict__.get("_pending_skill_tracker", {}).get(session.key)
+            if pending:
+                self.__dict__["_pending_skill_tracker"][session.key] = (pending[0], pending[1], None, *pending[3:])
         question = session.messages[question_at:]
         self.sessions.save(session)  # tracker staging commits after before_iteration hooks (_settle_skill_tracker)
         if req.origin == Origin.USER and (store := getattr(self, "_active_turn_store", None)) is not None:
@@ -5356,7 +5359,12 @@ class TurnPathMixin:
             from raven.session.manager import repair_dangling_tool_calls
 
             _attach_wire_after(messages, start=skip - 1)
-            start = skip - 1 if 0 < skip <= len(messages) and messages[skip - 1].get(WIRE_AFTER_FIELD) else skip
+            from raven.context_engine.runtime_context import SKILL_RELOAD_STATES
+
+            opening = messages[skip - 1] if 0 < skip <= len(messages) else {}
+            # A delivered reload lives on the opening row: refile it so disk agrees with the tracker.
+            reloaded = bool(opening.get(SKILL_RELOAD_STATES)) and opening.get("role") == "user"
+            start = skip - 1 if opening.get(WIRE_AFTER_FIELD) or reloaded else skip
             tail: list[dict] = [dict(m) for m in messages[start:]]
             tail = repair_dangling_tool_calls(tail)
             text = (streamed.get("text") or "").strip()
