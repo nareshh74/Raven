@@ -1137,6 +1137,34 @@ class _TurnLeave:
 
 _ADMISSION: "contextvars.ContextVar[list[asyncio.Lock] | None]" = contextvars.ContextVar("admission", default=None)
 
+class _RecordingProvider:
+    """The provider as an Action sees it, noting each payload that got a non-error answer."""
+
+    def __init__(self, provider: Any, sent: list[list[dict]]) -> None:
+        self._provider, self._sent = provider, sent
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._provider, name)
+
+    async def chat_with_retry(self, *args: Any, **kwargs: Any) -> Any:
+        response = await self._provider.chat_with_retry(*args, **kwargs)
+        rows = kwargs.get("messages", args[0] if args else None)
+        if rows is not None and getattr(response, "finish_reason", None) != "error":
+            self._sent.append(list(rows))
+        return response
+
+
+def _recording_stream(call: Any, sent: list[list[dict]]) -> Any:
+    async def stream(*args: Any, **kwargs: Any) -> Any:
+        response = await call(*args, **kwargs)
+        rows = kwargs.get("messages", args[0] if args else None)
+        if rows is not None and getattr(response, "finish_reason", None) != "error":
+            sent.append(list(rows))
+        return response
+
+    return stream
+
+
 class TurnPathMixin:
     """The turn execution path: dispatch, the agent loop, streaming, recovery,
     persistence."""
@@ -1499,8 +1527,15 @@ class TurnPathMixin:
                     **call_kwargs,
                 )
 
+        def _settle_attempt(rows: list[dict], response: LLMResponse) -> None:
+            if session_key and response.finish_reason != "error":
+                # Every successful attempt delivered its payload, whatever it said back.
+                self._restore_skill_tracker(session_key, [])  # re-stage the turn's staging only
+                self._settle_skill_tracker(session_key, rows)
+
         async def _call_with_length_retry(rows: list[dict], *, stream: bool) -> tuple[LLMResponse, str]:
             response = await _invoke(rows, effort_kwargs, stream=stream)
+            _settle_attempt(rows, response)
             text = (self._strip_think(response.content) or "") if response.finish_reason != "error" else ""
             # A context-window cut is not the output ceiling: less thinking
             # cannot make the prompt fit, so that re-ask only bills it again.
@@ -1516,11 +1551,8 @@ class TurnPathMixin:
                     # The first attempt's reasoning was already shown; a second
                     # copy of it would read as the model thinking twice.
                     response = await _invoke(rows, retry_kwargs, stream=stream, stream_reasoning=False)
+                    _settle_attempt(rows, response)
                     text = (self._strip_think(response.content) or "") if response.finish_reason != "error" else ""
-            if session_key and text and response.finish_reason != "error":
-                # The wrap-up payload is a delivery too: settle against what it actually carried.
-                self._restore_skill_tracker(session_key, [])  # re-stage the turn's staging only
-                self._settle_skill_tracker(session_key, rows)
             return response, text
 
         if synthesis_policy is not None:
@@ -2469,6 +2501,7 @@ class TurnPathMixin:
                 usage_context.bind(session_key) if session_key else contextlib.nullcontext(),
             ):
                 unstreamed, unstreamed_next = unstreamed_next, False
+                sent_payloads: list[list[dict]] = []
                 continuing = bool(recovery.parts)
                 try:
                     if decision_deadline is None and self._llm_deadline_seconds is not None:
@@ -2476,7 +2509,7 @@ class TurnPathMixin:
                     async with llm_deadline(decision_deadline):
                         response = await self.harness.action.decide(
                             ActionRequest(
-                                provider=self.provider,
+                                provider=_RecordingProvider(self.provider, sent_payloads),
                                 messages=call_messages,
                                 tools=call_tools,
                                 model=call_model,
@@ -2487,10 +2520,13 @@ class TurnPathMixin:
                                 # continuation (``ReplyKind.NETWORK_CUT``) follows it. The
                                 # wrap-up and the watch-work judgement call the same method
                                 # and have nothing to follow them.
-                                stream_call=functools.partial(
-                                    self._llm_call_stream,
-                                    hand_back_partial=True,
-                                    on_tool_call_delta=None if unstreamed else on_tool_call_delta,
+                                stream_call=_recording_stream(
+                                    functools.partial(
+                                        self._llm_call_stream,
+                                        hand_back_partial=True,
+                                        on_tool_call_delta=None if unstreamed else on_tool_call_delta,
+                                    ),
+                                    sent_payloads,
                                 ),
                                 # Spliced here rather than inside the module: the gates are
                                 # the shell's own, and which sink a delta reaches is not a
@@ -2580,7 +2616,10 @@ class TurnPathMixin:
             if session_key:  # delivered: the provider answered on exactly these messages
                 # An error delivered nothing and may be retried: keep turn-scoped state (the turn's close clears it).
                 if getattr(response, "finish_reason", None) != "error":
-                    self._settle_skill_tracker(session_key, call_messages)
+                    # What the Action actually sent (it may filter, or call more than once); its own
+                    # payload when it answered without calling the provider.
+                    self._settle_skill_tracker(
+                        session_key, [m for rows in sent_payloads for m in rows] or call_messages)
             # TokenWise after-hook: strategies observe the response for
             # usage tracking, budget enforcement, etc. Errors are swallowed.
             usage_snapshot = self._build_usage_snapshot(response, call_model, session_key or "")
@@ -4493,6 +4532,7 @@ class TurnPathMixin:
             )
         else:
             # The resume row is synthetic and never filed: settle the tracker on what it delivers, file no state.
+            self.__dict__.setdefault("_skill_nofile", set()).add(session.key)  # restoration never files either
             # Both the pending staging and the copy later calls re-stage from: no historical row may be refiled.
             for store, slot in (("_pending_skill_tracker", None), ("_skill_restore", 3)):
                 held = self.__dict__.get(store, {}).get(session.key)

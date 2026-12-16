@@ -1747,3 +1747,133 @@ async def test_resume_never_refiles_a_historical_row_on_later_calls(workspace, m
     assert follow and not any("A2-BODY" in str(c) or "A3-BODY" in str(c) for c in follow)
     assert next(m for m in _reloaded(agent) if m.get("role") == "user").get(SKILL_RELOAD_STATES) == before.get(SKILL_RELOAD_STATES)
     assert ("a", "A1") in tracker.resident_keys(session_key=_KEY) and ("a", "A3") not in tracker.resident_keys(session_key=_KEY)
+
+
+def _exhaust(workspace, monkeypatch, wrapup_script, action=None):
+    import re
+
+    provider = _ScriptProvider([_tool_step(i) for i in range(12)])
+    agent = _agent(workspace, provider, compact=False)
+    tracker = _a2_setup(agent, monkeypatch, stage_at=0)
+    _stage_on_assembly(agent, monkeypatch)
+    original = agent.strategies.before_llm_call
+
+    async def strip(messages, tools, model):
+        messages, tools, model = await original(messages, tools, model)
+        messages = [dict(m) for m in messages]
+        for m in messages:
+            if m.get("role") == "user" and isinstance(m.get("content"), str):
+                m["content"] = re.sub(r"<raven-skill-context.*?</raven-skill-context>", "", m["content"], flags=re.S)
+        return messages, tools, model
+
+    monkeypatch.setattr(agent.strategies, "before_llm_call", strip)
+    scripted = agent.provider.chat_with_retry
+    steps = list(wrapup_script)
+
+    async def wrapup(*a, messages=None, tools=None, **k):
+        if tools:
+            return await scripted(*a, messages=messages, tools=tools, **k)
+        return steps.pop(0)
+
+    monkeypatch.setattr(agent.provider, "chat_with_retry", wrapup)
+    return agent, tracker
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("script", [
+    [LLMResponse(content="", finish_reason="stop")],
+    [LLMResponse(content="", finish_reason="length"), LLMResponse(content="", finish_reason="error")],
+])
+async def test_synthesis_settles_a_successful_empty_delivery(workspace, monkeypatch, script):
+    agent, tracker = _exhaust(workspace, monkeypatch, script)
+    await agent._process_message(_turn("go"))
+    assert ("a", "A2") in tracker.resident_keys(session_key=_KEY)
+    assert _a2_on_disk(agent)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("shape", ["filtered_copy", "filtered_then_full", "full_then_filtered"])
+async def test_custom_action_settles_what_it_actually_sent(workspace, monkeypatch, shape):
+    import re
+
+    provider = _ScriptProvider([])
+    agent = _agent(workspace, provider, compact=False)
+    tracker = _a2_setup(agent, monkeypatch, stage_at=0)
+    _stage_on_assembly(agent, monkeypatch)
+    strip = lambda rows: [
+        {**m, "content": re.sub(r"<raven-skill-context.*?</raven-skill-context>", "", m["content"], flags=re.S)}
+        if m.get("role") == "user" and isinstance(m.get("content"), str) else m for m in rows]
+    sent = []
+
+    class Act:
+        async def decide(self, request):
+            plan = {"filtered_copy": [True], "filtered_then_full": [True, False], "full_then_filtered": [False, True]}[shape]
+            for filtered in plan:
+                rows = strip(request.messages) if filtered else request.messages
+                sent.append(any("A2-BODY" in t for t in _texts(rows)))
+                response = await request.provider.chat_with_retry(messages=rows, tools=request.tools, model=request.model)
+            return response
+
+    object.__setattr__(agent.harness, "action", Act())
+
+    async def chat(*, messages, **k):
+        return LLMResponse(content="done", finish_reason="stop")
+
+    monkeypatch.setattr(provider, "chat_with_retry", chat)
+    await agent._process_message(_turn("go"))
+    delivered = any(sent)
+    assert (("a", "A2") in tracker.resident_keys(session_key=_KEY)) is delivered
+    assert _a2_on_disk(agent) is delivered
+
+
+@pytest.mark.asyncio
+async def test_filtered_multi_skill_resume_never_mutates_a_historical_row(workspace, monkeypatch):
+    import dataclasses
+    import re
+    from types import SimpleNamespace
+
+    from raven.agent.tools.skill_gates import SkillReadTracker
+    from raven.context_engine.runtime_context import SKILL_RELOAD_STATES
+
+    provider = _ScriptProvider([_tool_step(1), LLMResponse(content="done", finish_reason="stop")])
+    agent = _agent(workspace, provider, compact=False)
+    tracker = agent._skill_read_tracker = SkillReadTracker()
+    frozen = {"a": "A1", "b": "B1"}
+    for n, d in frozen.items():
+        tracker.mark_read(n, session_key=_KEY, canonical_id=n, content_digest=d)
+    mk = lambda n, d: SimpleNamespace(name=n, canonical_id=n, content_digest=d, body=f"{d}-BODY")
+    hist = {"role": "user", "content": "earlier"}
+    agent._append_active_skill_changes(_KEY, "log", [hist], frozen, SimpleNamespace(
+        by_canonical_id={"a": mk("a", "A2"), "b": mk("b", "B2")}))
+    agent._settle_skill_tracker(_KEY, [hist])
+    session = agent.sessions.get_or_create(_KEY)
+    row = {"role": "user", "content": hist["content"], SKILL_RELOAD_STATES: dict(hist[SKILL_RELOAD_STATES])}
+    session.record(row)
+    session.record({"role": "assistant", "content": "ok"})
+    agent.sessions.save(session)
+    states = dict(row[SKILL_RELOAD_STATES])
+    live = SimpleNamespace(by_canonical_id={"a": mk("a", "A3"), "b": mk("b", "B2")})
+    real = agent._append_active_skill_changes
+    asm = agent._assemble_context_messages
+
+    async def build(*a, **k):
+        msgs = await asm(*a, **k)
+        real(_KEY, "log", msgs, frozen, live)
+        return msgs
+
+    monkeypatch.setattr(agent, "_assemble_context_messages", build)
+    original = agent.strategies.before_llm_call
+
+    async def strip(messages, tools, model):  # a strategy drops the historical blocks on every call
+        messages, tools, model = await original(messages, tools, model)
+        messages = [dict(m) for m in messages]
+        for m in messages:
+            if isinstance(m.get("content"), str):
+                m["content"] = re.sub(r'<raven-skill-context source="active_reload" states="a=A2[^"]*">.*?</raven-skill-context>', "", m["content"], flags=re.S)
+        return messages, tools, model
+
+    monkeypatch.setattr(agent.strategies, "before_llm_call", strip)
+    await agent._process_message(dataclasses.replace(_turn("go"), resume_continuation=True))
+    cached = next(m for m in agent.sessions.get_or_create(_KEY).messages if str(m.get("content")).startswith("earlier"))
+    assert cached.get(SKILL_RELOAD_STATES) == states  # in memory
+    assert next(m for m in _reloaded(agent) if str(m.get("content")).startswith("earlier")).get(SKILL_RELOAD_STATES) == states

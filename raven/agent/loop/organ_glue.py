@@ -502,6 +502,7 @@ class OrganGlueMixin:
         self.__dict__.get("_confirmed_reload", {}).pop(session_key, None)
         self.__dict__.get("_skill_settled", {}).pop(session_key, None)
         self.__dict__.get("_skill_superseded", {}).pop(session_key, None)
+        self.__dict__.get("_skill_nofile", set()).discard(session_key)
 
     def _unconfirm_reload(self, session_key: str) -> None:
         """The saved row lost its reload block: drop only the confirmation; turn-scoped tracking lives on."""
@@ -542,7 +543,8 @@ class OrganGlueMixin:
         messages[last][SKILL_RELOAD_STATES] = states
         if pending:
             self.__dict__["_pending_skill_tracker"][session_key] = (
-                pending[0], pending[1], pending[2] or block, pending[3], states, *pending[5:])
+                pending[0], pending[1], pending[2] or (None if session_key in self.__dict__.get("_skill_nofile", ()) else block),
+                pending[3], states, *pending[5:])
 
     def _superseded_skills(self, session_key: str) -> set[str]:
         """Skills whose tracker residency moved since reload settlement last wrote it (a mid-turn read_skill)."""

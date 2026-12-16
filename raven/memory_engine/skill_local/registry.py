@@ -257,6 +257,9 @@ def build_skill_meta(
 _VANISHED = (FileNotFoundError, NotADirectoryError)  # a path that is gone is a complete answer
 
 
+_UNREAD_RETRY_LIMIT = 8  # backed-off retries before an unreadable SKILL.md counts as persistent
+
+
 class _ChangeWatch:
     _RETRY_SECONDS = 60.0
     _RECONCILE_SECONDS = 30.0  # notifications can be missed (remote shares): stat-check this often
@@ -1036,11 +1039,18 @@ class SkillRegistry:
         transient: list[bool] = []
         meta = build_skill_meta(skill_dir, source, always_enabled=always_enabled, transient=transient)
         with self._lock:
-            if meta is None and transient:
+            n = self._unread.get(path, (0, 0.0))[0] + 1
+            # Still failing after many backed-off retries: this file is persistently unreadable, so
+            # skip it (warn) rather than keep every other skill stale or hidden.
+            if meta is None and transient and n > _UNREAD_RETRY_LIMIT:
+                log.warning("Skipping persistently unreadable skill %s", path)
+                self._unread.pop(path, None)
+                if self._disk_revision == generation:
+                    self._disk_metas[key] = (stamp, None)
+            elif meta is None and transient:
                 if errors is not None:
                     errors.extend(transient)
                 # Sharing lock or similar: not cached against the stamp, retried on a capped backoff.
-                n = self._unread.get(path, (0, 0.0))[0] + 1
                 self._unread[path] = (n, self._clock() + self._backoff(n))
             elif meta is None:
                 self._unread.pop(path, None)  # permanent (decode) failure: the stamp caches it
