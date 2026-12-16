@@ -1374,35 +1374,59 @@ async def test_incremental_save_keeps_turn_tracking_when_a_hook_strips_a_deliver
     from raven.agent.tools.skill_gates import SkillReadTracker
     from raven.context_engine.runtime_context import SKILL_RELOAD_STATES
 
+    tracker = SkillReadTracker()
+    seen: dict[str, Any] = {}
+
+    class StripB2(AgentHook):
+        name = "strip_b2"
+        n = 0
+
+        async def before_iteration(self, ctx):
+            StripB2.n += 1
+            if StripB2.n == 2:  # after call 1 delivered B2 and a tool ran
+                tracker.mark_read("a", session_key=_KEY, canonical_id="a", content_digest="A3")  # mid-turn read_skill
+                live = next(m for m in reversed(ctx.messages) if m.get("role") == "user")
+                live["content"] = re.sub(
+                    r'<raven-skill-context source="active_reload" states="b=B2">.*?</raven-skill-context>',
+                    "", live["content"], flags=re.S)
+                seen["live"] = live
+                seen["before"] = (
+                    "b=B2" not in live["content"] and "keep-me" in live["content"],
+                    live.get(SKILL_RELOAD_STATES))
+            return HookDecision()
+
     provider = _ScriptProvider([_tool_step(1), _tool_step(2), LLMResponse(content="done", finish_reason="stop")])
-    agent = _agent(workspace, provider, compact=False)
-    tracker = agent._skill_read_tracker = SkillReadTracker()
+    agent = _agent(workspace, provider, compact=False, hooks=[StripB2()])
+    agent._skill_read_tracker = tracker
     for n, d in (("a", "A1"), ("b", "B1")):
         tracker.mark_read(n, session_key=_KEY, canonical_id=n, content_digest=d)
     mk = lambda n, d: SimpleNamespace(name=n, canonical_id=n, content_digest=d, body=f"{d}-BODY")
-    snap = SimpleNamespace(by_canonical_id={"a": mk("a", "A2"), "b": mk("b", "B2")})
+    snap = SimpleNamespace(by_canonical_id={"a": mk("a", "A1"), "b": mk("b", "B2")})
     original = agent.strategies.before_llm_call
     calls = [0]
 
-    async def hook(messages, tools, model):
+    async def stage(messages, tools, model):
         messages, tools, model = await original(messages, tools, model)
         calls[0] += 1
         if calls[0] == 1:
             agent._append_active_skill_changes(_KEY, "log", messages, {"a": "A1", "b": "B1"}, snap)
+            messages[-1]["content"] += " keep-me"
         else:
-            if calls[0] == 2:  # mid-turn read_skill, then the hook strips the block but leaves the state
-                tracker.mark_read("a", session_key=_KEY, canonical_id="a", content_digest="A3")
-            for m in messages:
-                if m.get("role") == "user" and isinstance(m.get("content"), str):
-                    m["content"] = re.sub(r"<raven-skill-context.*?</raven-skill-context>", "", m["content"], flags=re.S)
+            seen.setdefault("tracking", []).append(
+                tuple(_KEY in agent.__dict__.get(k, {}) for k in ("_skill_restore", "_skill_settled", "_skill_superseded")))
         return messages, tools, model
 
-    monkeypatch.setattr(agent.strategies, "before_llm_call", hook)
+    monkeypatch.setattr(agent.strategies, "before_llm_call", stage)
     await agent._process_message(_turn("next"))
-    assert "B2-BODY" in "\n".join(_texts(provider.main_calls[0]))
+    assert "B2-BODY" in chr(10).join(_texts(provider.main_calls[0]))
+    # the hook left the live row without B2's block but with B2's state
+    assert seen["before"] == (True, {"b": "B2"})
+    # the incremental save before call 2 kept restoration + settlement tracking (supersession is set once A3 is seen)
+    assert seen["tracking"][0][:2] == (True, True)
     assert not any("B2-BODY" in t for t in _texts(provider.main_calls[1]))
+    assert any("keep-me" in t for t in _texts(provider.main_calls[1]))
     resident = tracker.resident_keys(session_key=_KEY)
     assert ("b", "B2") not in resident
-    assert ("a", "A3") in resident and ("a", "A2") not in resident
+    assert ("a", "A3") in resident and ("a", "A1") not in resident  # protected across calls 2 and 3
     rows = [m for m in _reloaded(agent) if m.get("role") == "user"]
     assert not any("B2-BODY" in str(m) or SKILL_RELOAD_STATES in m for m in rows)
