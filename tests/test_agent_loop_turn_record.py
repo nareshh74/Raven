@@ -1364,3 +1364,45 @@ async def test_real_closing_save_keeps_current_reload_when_history_is_restored_o
     live = rows[-1]
     assert "B2-BODY" in str(live) and live.get(SKILL_RELOAD_STATES, {}).get("b") == "B2"
     assert str(live).count("A2-BODY") <= 1
+
+
+@pytest.mark.asyncio
+async def test_incremental_save_keeps_turn_tracking_when_a_hook_strips_a_delivered_reload(workspace, monkeypatch):
+    import re
+    from types import SimpleNamespace
+
+    from raven.agent.tools.skill_gates import SkillReadTracker
+    from raven.context_engine.runtime_context import SKILL_RELOAD_STATES
+
+    provider = _ScriptProvider([_tool_step(1), _tool_step(2), LLMResponse(content="done", finish_reason="stop")])
+    agent = _agent(workspace, provider, compact=False)
+    tracker = agent._skill_read_tracker = SkillReadTracker()
+    for n, d in (("a", "A1"), ("b", "B1")):
+        tracker.mark_read(n, session_key=_KEY, canonical_id=n, content_digest=d)
+    mk = lambda n, d: SimpleNamespace(name=n, canonical_id=n, content_digest=d, body=f"{d}-BODY")
+    snap = SimpleNamespace(by_canonical_id={"a": mk("a", "A2"), "b": mk("b", "B2")})
+    original = agent.strategies.before_llm_call
+    calls = [0]
+
+    async def hook(messages, tools, model):
+        messages, tools, model = await original(messages, tools, model)
+        calls[0] += 1
+        if calls[0] == 1:
+            agent._append_active_skill_changes(_KEY, "log", messages, {"a": "A1", "b": "B1"}, snap)
+        else:
+            if calls[0] == 2:  # mid-turn read_skill, then the hook strips the block but leaves the state
+                tracker.mark_read("a", session_key=_KEY, canonical_id="a", content_digest="A3")
+            for m in messages:
+                if m.get("role") == "user" and isinstance(m.get("content"), str):
+                    m["content"] = re.sub(r"<raven-skill-context.*?</raven-skill-context>", "", m["content"], flags=re.S)
+        return messages, tools, model
+
+    monkeypatch.setattr(agent.strategies, "before_llm_call", hook)
+    await agent._process_message(_turn("next"))
+    assert "B2-BODY" in "\n".join(_texts(provider.main_calls[0]))
+    assert not any("B2-BODY" in t for t in _texts(provider.main_calls[1]))
+    resident = tracker.resident_keys(session_key=_KEY)
+    assert ("b", "B2") not in resident
+    assert ("a", "A3") in resident and ("a", "A2") not in resident
+    rows = [m for m in _reloaded(agent) if m.get("role") == "user"]
+    assert not any("B2-BODY" in str(m) or SKILL_RELOAD_STATES in m for m in rows)

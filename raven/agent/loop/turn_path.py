@@ -5850,9 +5850,9 @@ class TurnPathMixin:
                     if reload_states and confirmed and 'source="active_reload"' in kept:
                         entry[SKILL_RELOAD_STATES] = reload_states
                     elif reload_states and confirmed:
-                        self._discard_skill_tracker(session.key)
+                        self._unconfirm_reload(session.key)
                 elif reload_states and confirmed:
-                    self._discard_skill_tracker(session.key)
+                    self._unconfirm_reload(session.key)
             if stored is not None:
                 self._refile_stored_row(session, row_id, entry, stored)
                 continue

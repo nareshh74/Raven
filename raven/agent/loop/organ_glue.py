@@ -503,6 +503,10 @@ class OrganGlueMixin:
         self.__dict__.get("_skill_settled", {}).pop(session_key, None)
         self.__dict__.get("_skill_superseded", {}).pop(session_key, None)
 
+    def _unconfirm_reload(self, session_key: str) -> None:
+        """The saved row lost its reload block: drop only the confirmation; turn-scoped tracking lives on."""
+        self.__dict__.get("_confirmed_reload", {}).pop(session_key, None)
+
     def _restore_skill_tracker(self, session_key: str, messages: list[dict[str, Any]]) -> None:
         """Reattach pruned historical changes after hooks, before the provider call."""
         keep = self.__dict__.get("_skill_restore", {}).get(session_key)
