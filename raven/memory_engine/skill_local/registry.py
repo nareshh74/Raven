@@ -173,9 +173,7 @@ def build_skill_meta(
     except OSError as exc:
         # A denied (EACCES / winerror 5) or non-file SKILL.md will not clear: skip it now, cached by
         # its stamp, so it never makes a scan incomplete. Sharing violations stay transient.
-        if isinstance(exc, IsADirectoryError) or (
-            isinstance(exc, PermissionError) and (exc.errno == 13 or getattr(exc, "winerror", None) == 5)
-        ):
+        if _persistent_denial(exc):
             log.warning("Skipping unreadable skill %s: %s", skill_file, exc)
         elif transient is not None:
             transient.append(True)
@@ -263,7 +261,15 @@ def build_skill_meta(
 _VANISHED = (FileNotFoundError, NotADirectoryError)  # a path that is gone is a complete answer
 
 
-_UNREAD_RETRY_LIMIT = 8  # backed-off retries before an unreadable SKILL.md counts as persistent
+_UNREAD_RETRY_LIMIT = 8  # backed-off retries after which a failing SKILL.md stops holding the scan incomplete
+
+
+def _persistent_denial(exc: OSError) -> bool:
+    """Access denied / not a file will not clear by itself; a Windows sharing or lock violation (32/33) will."""
+    if isinstance(exc, IsADirectoryError):
+        return True
+    winerror = getattr(exc, "winerror", None)
+    return isinstance(exc, PermissionError) and winerror not in (32, 33) and (exc.errno == 13 or winerror == 5)
 
 
 class _ChangeWatch:
@@ -955,7 +961,7 @@ class SkillRegistry:
                     try:
                         is_manual = stat.S_ISREG(os.stat(manual).st_mode)
                     except OSError as exc:
-                        if errors is not None and not isinstance(exc, _VANISHED):
+                        if errors is not None and not isinstance(exc, _VANISHED) and not _persistent_denial(exc):
                             errors.append(True)
                 if is_manual:
                     if linked_stamps is not None and os.path.islink(manual):
@@ -994,11 +1000,13 @@ class SkillRegistry:
                                     linked_stamps[entry.path] = None  # dangling dir link
                                     linked_stamps[os.path.realpath(entry.path)] = None
                             except OSError as exc:
-                                if errors is not None and not isinstance(exc, _VANISHED):
+                                if errors is not None and not isinstance(exc, _VANISHED) and not _persistent_denial(exc):
                                     errors.append(True)
                                 continue
                 except OSError as exc:
-                    if errors is not None and not isinstance(exc, _VANISHED):
+                    if _persistent_denial(exc):
+                        log.warning("Skipping inaccessible skill directory %s: %s", directory, exc)
+                    elif errors is not None and not isinstance(exc, _VANISHED):
                         errors.append(True)  # access error, not a vanished path: the walk is incomplete
                     continue
                 nxt.extend((path, top or name, linked) for name, path, linked in sorted(children))
@@ -1011,7 +1019,7 @@ class SkillRegistry:
         try:
             stat = os.stat(path)
         except OSError as exc:
-            if errors is not None and not isinstance(exc, _VANISHED):
+            if errors is not None and not isinstance(exc, _VANISHED) and not _persistent_denial(exc):
                 errors.append(True)
             return None
         return stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size, stat.st_ino
@@ -1048,13 +1056,10 @@ class SkillRegistry:
             n = self._unread.get(path, (0, 0.0))[0] + 1
             # Still failing after many backed-off retries: this file is persistently unreadable, so
             # skip it (warn) rather than keep every other skill stale or hidden.
-            if meta is None and transient and n > _UNREAD_RETRY_LIMIT:
-                log.warning("Skipping persistently unreadable skill %s", path)
-                self._unread.pop(path, None)
-                if self._disk_revision == generation:
-                    self._disk_metas[key] = (stamp, None)
-            elif meta is None and transient:
-                if errors is not None:
+            if meta is None and transient:
+                # Past the limit it stops holding the catalog incomplete, but is never stamp-cached
+                # absent: the capped backoff keeps re-reading it, so it recovers when the fault clears.
+                if errors is not None and n <= _UNREAD_RETRY_LIMIT:
                     errors.extend(transient)
                 # Sharing lock or similar: not cached against the stamp, retried on a capped backoff.
                 self._unread[path] = (n, self._clock() + self._backoff(n))

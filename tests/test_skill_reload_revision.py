@@ -1492,3 +1492,104 @@ def test_transient_scan_error_keeps_last_complete_snapshot(tmp_path, monkeypatch
     monkeypatch.setattr(Path, "read_text", busy)
     reg.invalidate_source("builtin")
     assert reg.list_all() == original and reg._scan_retry_at is not None
+
+
+def _busy(monkeypatch, target, *, winerror, active):
+    from pathlib import Path
+
+    real = Path.read_text
+
+    def read_text(self, *a, **k):
+        if self == target and active[0]:
+            raise PermissionError(13, "busy", None, winerror)
+        return real(self, *a, **k)
+
+    monkeypatch.setattr(Path, "read_text", read_text)
+
+
+def _edit(path):
+    path.write_text(path.read_text(encoding="utf-8") + chr(10) + "edited" + chr(10), encoding="utf-8")
+
+
+@pytest.mark.parametrize("winerror", [32, 33])
+def test_windows_sharing_violation_is_transient_not_stamp_cached(tmp_path, monkeypatch, winerror):
+    reg, now = _reg_with_clock(tmp_path, 2)
+    target = tmp_path / "builtin" / "skill-0" / "SKILL.md"
+    reg.list_all()
+    _edit(target)
+    stat = target.stat()
+    active = [True]
+    _busy(monkeypatch, target, winerror=winerror, active=active)
+    reg.invalidate_source("builtin")
+    reg.list_all()
+    assert str(target) in reg._unread  # retried on backoff, not dropped as permanent
+    active[0] = False
+    now[0] += 40
+    assert target.stat().st_mtime_ns == stat.st_mtime_ns  # stamp unchanged
+    reg.list_all()
+    assert str(target) not in reg._unread and reg._disk_metas[(str(target), "builtin", True)][1] is not None
+
+
+def test_transient_failure_past_retry_limit_never_stamp_caches_and_recovers(tmp_path, monkeypatch):
+    reg, now = _reg_with_clock(tmp_path, 3)
+    target = tmp_path / "builtin" / "skill-0" / "SKILL.md"
+    reg.list_all()
+    _edit(target)
+    active = [True]
+    _busy(monkeypatch, target, winerror=32, active=active)
+    reg.invalidate_source("builtin")
+    for _ in range(12):  # more than the retry limit
+        now[0] += 40
+        reg.list_all()
+    key = (str(target), "builtin", True)
+    assert reg._disk_metas.get(key, (None, None))[1] is None or key not in reg._disk_metas
+    assert str(target) in reg._unread  # still on a capped deadline, never given up on
+    other = tmp_path / "builtin" / "skill-1" / "SKILL.md"
+    before = next(m for m in reg.list_all() if m.name == "skill-1").content_digest
+    _edit(other)
+    reg.invalidate_source("builtin")
+    now[0] += 40
+    assert next(m for m in reg.list_all() if m.name == "skill-1").content_digest != before  # unrelated update proceeds
+    active[0] = False  # fault clears; file stamp never changed
+    now[0] += 40
+    assert any(m.name == "skill-0" for m in reg.list_all())
+    assert reg._disk_metas[key][1] is not None and str(target) not in reg._unread
+
+
+def _fail_call(monkeypatch, name, target, exc_factory, active):
+    real = getattr(os, name)
+
+    def call(path, *a, **k):
+        if os.fspath(path) == str(target) and active[0]:
+            raise exc_factory()
+        return real(path, *a, **k)
+
+    monkeypatch.setattr(os, name, call)
+
+
+def test_cold_start_skips_one_denied_directory_and_serves_siblings(tmp_path, monkeypatch):
+    reg, now = _reg_with_clock(tmp_path, 3)
+    manual = tmp_path / "builtin" / "skill-0" / "SKILL.md"
+    _fail_call(monkeypatch, "stat", manual, lambda: PermissionError(13, "denied", None, 5), [True])
+    assert sorted(m.name for m in reg.list_all()) == ["skill-1", "skill-2"]
+    assert reg._scan_retry_at is None
+    other = tmp_path / "builtin" / "skill-1" / "SKILL.md"
+    before = next(m for m in reg.list_all() if m.name == "skill-1").content_digest
+    _edit(other)
+    reg.invalidate_source("builtin")
+    now[0] += 40
+    assert next(m for m in reg.list_all() if m.name == "skill-1").content_digest != before
+    assert reg._scan_retry_at is None
+
+
+def test_transient_scandir_error_keeps_last_complete_snapshot_and_recovers(tmp_path, monkeypatch):
+    reg, now = _reg_with_clock(tmp_path, 3)
+    original = reg.list_all()
+    active = [True]
+    _fail_call(monkeypatch, "scandir", tmp_path / "builtin", lambda: OSError(5, "io error"), active)
+    _edit(tmp_path / "builtin" / "skill-1" / "SKILL.md")
+    reg.invalidate_source("builtin")
+    assert reg.list_all() == original and reg._scan_retry_at is not None
+    active[0] = False
+    now[0] += 40
+    assert reg.list_all() != original and reg._scan_retry_at is None

@@ -155,6 +155,7 @@ from raven.contracts.loop_hooks import HookDecision
 from raven.observability.purpose import purpose as _llm_purpose
 from raven.permissions.turn import set_current_tool_call_id
 from raven.providers import usage_record
+from raven.providers.base import LLMProvider as _BaseLLMProvider
 from raven.providers.base import bound_llm_detail, canonical_llm_error, llm_error_summary, parse_llm_error
 from raven.providers.deadline import Deadline, LLMDeadlineExceeded, llm_deadline
 from raven.providers.first_byte import first_byte_budget
@@ -1137,29 +1138,49 @@ class _TurnLeave:
 
 _ADMISSION: "contextvars.ContextVar[list[asyncio.Lock] | None]" = contextvars.ContextVar("admission", default=None)
 
-class _RecordingProvider:
-    """The provider as an Action sees it, noting each payload that got a non-error answer."""
+class _RecordingProvider(_BaseLLMProvider):
+    """The provider as an Action sees it: each non-error answer settles its own payload, in order."""
 
-    def __init__(self, provider: Any, sent: list[list[dict]]) -> None:
-        self._provider, self._sent = provider, sent
+    def __init__(self, provider: Any, delivered: Any) -> None:  # no super().__init__: state is the wrapped one's
+        self._provider, self._delivered = provider, delivered
 
     def __getattr__(self, name: str) -> Any:
-        return getattr(self._provider, name)
+        return getattr(self.__dict__["_provider"], name)
 
-    async def chat_with_retry(self, *args: Any, **kwargs: Any) -> Any:
-        response = await self._provider.chat_with_retry(*args, **kwargs)
+    def get_default_model(self) -> str:
+        return self._provider.get_default_model()
+
+    def _note(self, args: tuple, kwargs: dict, response: Any) -> None:
         rows = kwargs.get("messages", args[0] if args else None)
         if rows is not None and getattr(response, "finish_reason", None) != "error":
-            self._sent.append(list(rows))
+            self._delivered(list(rows))
+
+    async def chat(self, *args: Any, **kwargs: Any) -> Any:
+        response = await self._provider.chat(*args, **kwargs)
+        self._note(args, kwargs, response)
         return response
 
+    # Runs on the wrapped provider, whose own ``chat`` is not this one, so it records once.
+    async def chat_with_retry(self, *args: Any, **kwargs: Any) -> Any:
+        response = await self._provider.chat_with_retry(*args, **kwargs)
+        self._note(args, kwargs, response)
+        return response
 
-def _recording_stream(call: Any, sent: list[list[dict]]) -> Any:
+    async def chat_stream(self, *args: Any, **kwargs: Any) -> Any:
+        failed = False
+        async for delta in self._provider.chat_stream(*args, **kwargs):
+            failed = failed or getattr(delta, "finish_reason", None) == "error"
+            yield delta
+        if not failed:
+            self._note(args, kwargs, None)
+
+
+def _recording_stream(call: Any, delivered: Any) -> Any:
     async def stream(*args: Any, **kwargs: Any) -> Any:
         response = await call(*args, **kwargs)
         rows = kwargs.get("messages", args[0] if args else None)
         if rows is not None and getattr(response, "finish_reason", None) != "error":
-            sent.append(list(rows))
+            delivered(list(rows))
         return response
 
     return stream
@@ -2502,6 +2523,13 @@ class TurnPathMixin:
             ):
                 unstreamed, unstreamed_next = unstreamed_next, False
                 sent_payloads: list[list[dict]] = []
+
+                def _delivered(rows: list[dict], _sent: list[list[dict]] = sent_payloads) -> None:
+                    if session_key:  # each call settles on its own payload, so a later failure cannot unsettle it
+                        if _sent:  # a later call starts from the staged state, as the tool loop's next call would
+                            self._restore_skill_tracker(session_key, [])
+                        self._settle_skill_tracker(session_key, rows)
+                    _sent.append(rows)
                 continuing = bool(recovery.parts)
                 try:
                     if decision_deadline is None and self._llm_deadline_seconds is not None:
@@ -2509,7 +2537,7 @@ class TurnPathMixin:
                     async with llm_deadline(decision_deadline):
                         response = await self.harness.action.decide(
                             ActionRequest(
-                                provider=_RecordingProvider(self.provider, sent_payloads),
+                                provider=_RecordingProvider(self.provider, _delivered),
                                 messages=call_messages,
                                 tools=call_tools,
                                 model=call_model,
@@ -2526,7 +2554,7 @@ class TurnPathMixin:
                                         hand_back_partial=True,
                                         on_tool_call_delta=None if unstreamed else on_tool_call_delta,
                                     ),
-                                    sent_payloads,
+                                    _delivered,
                                 ),
                                 # Spliced here rather than inside the module: the gates are
                                 # the shell's own, and which sink a delta reaches is not a
@@ -2618,8 +2646,8 @@ class TurnPathMixin:
                 if getattr(response, "finish_reason", None) != "error":
                     # What the Action actually sent (it may filter, or call more than once); its own
                     # payload when it answered without calling the provider.
-                    self._settle_skill_tracker(
-                        session_key, [m for rows in sent_payloads for m in rows] or call_messages)
+                    if not sent_payloads:
+                        self._settle_skill_tracker(session_key, call_messages)
             # TokenWise after-hook: strategies observe the response for
             # usage tracking, budget enforcement, etc. Errors are swallowed.
             usage_snapshot = self._build_usage_snapshot(response, call_model, session_key or "")

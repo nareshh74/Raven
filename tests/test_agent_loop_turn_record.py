@@ -10,6 +10,7 @@ These drive the real ``_process_message`` path and read the session back.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import tempfile
 from pathlib import Path
 from typing import Any
@@ -1791,11 +1792,26 @@ async def test_synthesis_settles_a_successful_empty_delivery(workspace, monkeypa
     assert _a2_on_disk(agent)
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("shape", ["filtered_copy", "filtered_then_full", "full_then_filtered"])
-async def test_custom_action_settles_what_it_actually_sent(workspace, monkeypatch, shape):
-    import re
+# Each call an Action makes settles on its own payload, in order, exactly as the tool loop's calls would:
+# the last delivered call decides what is resident, and a later failure never unsettles an earlier success.
+_PLANS = {  # shape -> (per-call "filtered" flags, call that raises or None, A2 resident afterwards)
+    "filtered_copy": ([True], None, False),
+    "filtered_then_full": ([True, False], None, True),
+    "full_then_filtered": ([False, True], None, False),
+    "call1_delivers_then_call2_raises": ([False, False], 2, True),
+}
 
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("shape", list(_PLANS))
+@pytest.mark.parametrize("route", ["chat_with_retry", "chat", "chat_stream"])
+async def test_custom_action_settles_what_it_actually_sent(workspace, monkeypatch, shape, route):
+    import re
+    from types import SimpleNamespace
+
+    from raven.providers.base import LLMProvider
+
+    plan, raise_on, resident = _PLANS[shape]
     provider = _ScriptProvider([])
     agent = _agent(workspace, provider, compact=False)
     tracker = _a2_setup(agent, monkeypatch, stage_at=0)
@@ -1803,27 +1819,53 @@ async def test_custom_action_settles_what_it_actually_sent(workspace, monkeypatc
     strip = lambda rows: [
         {**m, "content": re.sub(r"<raven-skill-context.*?</raven-skill-context>", "", m["content"], flags=re.S)}
         if m.get("role") == "user" and isinstance(m.get("content"), str) else m for m in rows]
-    sent = []
+    sent, order = [], []
 
     class Act:
         async def decide(self, request):
-            plan = {"filtered_copy": [True], "filtered_then_full": [True, False], "full_then_filtered": [False, True]}[shape]
-            for filtered in plan:
+            assert isinstance(request.provider, LLMProvider)
+            response = None
+            for n, filtered in enumerate(plan, 1):
                 rows = strip(request.messages) if filtered else request.messages
                 sent.append(any("A2-BODY" in t for t in _texts(rows)))
-                response = await request.provider.chat_with_retry(messages=rows, tools=request.tools, model=request.model)
+                kw = dict(messages=rows, tools=request.tools, model=request.model)
+                if route == "chat_stream":
+                    async for delta in request.provider.chat_stream(**kw):
+                        response = delta
+                    response = LLMResponse(content="done", finish_reason="stop")
+                else:
+                    response = await getattr(request.provider, route)(**kw)
+                order.append((n, ("a", "A2") in tracker.resident_keys(session_key=_KEY)))
             return response
 
     object.__setattr__(agent.harness, "action", Act())
+    calls = [0]
 
     async def chat(*, messages, **k):
+        calls[0] += 1
+        if calls[0] == raise_on:
+            raise RuntimeError("endpoint exploded")
         return LLMResponse(content="done", finish_reason="stop")
 
-    monkeypatch.setattr(provider, "chat_with_retry", chat)
-    await agent._process_message(_turn("go"))
-    delivered = any(sent)
-    assert (("a", "A2") in tracker.resident_keys(session_key=_KEY)) is delivered
-    assert _a2_on_disk(agent) is delivered
+    async def chat_stream(*, messages, **k):
+        calls[0] += 1
+        if calls[0] == raise_on:
+            raise RuntimeError("endpoint exploded")
+        yield SimpleNamespace(finish_reason=None)
+
+    # chat_with_retry reaches the wrapped provider's own chat, which must not record a second time
+    async def retry(*, messages, **k):
+        return await chat(messages=messages, **k)
+
+    monkeypatch.setattr(provider, "chat", chat)
+    monkeypatch.setattr(provider, "chat_stream", chat_stream)
+    monkeypatch.setattr(provider, "chat_with_retry", retry)
+    with contextlib.suppress(RuntimeError):  # the raising shape's error may surface; the rescue save already ran
+        await agent._process_message(_turn("go"))
+    # settled call by call: after call n the tracker already reflects what call n sent
+    assert order == [(n, sent[n - 1]) for n in range(1, len(order) + 1)][: len(order)]
+    assert (("a", "A2") in tracker.resident_keys(session_key=_KEY)) is resident
+    assert _a2_on_disk(agent) is resident
 
 
 @pytest.mark.asyncio
