@@ -1876,6 +1876,9 @@ class TurnPathMixin:
             image_budget=self._recovery_limits.image_window_budget_bytes or None,
             session_key=session_key or "",
         )
+        previous_short_reading = 0
+        previous_short_estimate = 0
+        truncation_model: str | None = None
 
         async def _shrink(pressure: WindowPressure, at_model: str | None) -> ShrinkResult:
             # The log reads the list on both sides of the pass: before, so the
@@ -2668,6 +2671,41 @@ class TurnPathMixin:
                     usage_snapshot,
                 )
             spend.note(usage_snapshot.cost_usd)
+            context_used = _call_window(response)
+            prompt_used = max(0, context_used - int((response.usage or {}).get("completion_tokens", 0) or 0))
+            if truncation_model != call_model:
+                previous_short_reading = previous_short_estimate = 0
+                window.upstream_context_cap = 0
+                truncation_model = call_model
+            local_prompt_tokens = estimate_prompt_tokens(call_messages, call_tools)
+            short = (
+                prompt_used > 0
+                and local_prompt_tokens > prompt_used * 1.35
+                and local_prompt_tokens - prompt_used > 20_000
+            )
+            disproved = window.upstream_context_cap and (
+                prompt_used > window.upstream_context_cap * 1.02
+                or (not short and prompt_used > 0 and local_prompt_tokens > window.upstream_context_cap * 1.02)
+            )
+            if disproved:
+                window.upstream_context_cap = 0
+                previous_short_reading = previous_short_estimate = 0
+            elif not short:
+                previous_short_reading = previous_short_estimate = 0
+            elif (
+                not previous_short_reading
+                or local_prompt_tokens < previous_short_estimate
+                or abs(prompt_used - previous_short_reading) > max(prompt_used, previous_short_reading) * 0.05
+            ):
+                previous_short_reading, previous_short_estimate = prompt_used, local_prompt_tokens
+            elif not window.upstream_context_cap and local_prompt_tokens > previous_short_estimate * 1.05:
+                window.upstream_context_cap = max(prompt_used, previous_short_reading)
+                logger.warning(
+                    "Silent upstream prompt truncation suspected: local prompt {} tokens, effective upstream "
+                    "cap {} tokens on growing calls; proactive compaction before the next call",
+                    local_prompt_tokens,
+                    window.upstream_context_cap,
+                )
             # The stream caller (turn.* handler) may want the
             # final-iteration usage to populate `message.complete.payload.usage`
             # on the wire. Use the wire-contract TurnUsage
@@ -2684,7 +2722,6 @@ class TurnPathMixin:
                 # they measure is how full the window is, which is not what
                 # the prompt was billed as (see ``_window_reading``), and a
                 # call can give none (see ``_call_window``).
-                context_used = _call_window(response)
                 # The window divided, measured on the request this reading came
                 # from: the stored reply carries it so a resume can draw the
                 # card's parts without a live report.
@@ -3085,6 +3122,8 @@ class TurnPathMixin:
                             else None
                         )
                         tool_metadata = metadata_owner.take_metadata() if metadata_owner is not None else None
+                        if result_metadata := getattr(result, "metadata", None):
+                            tool_metadata = {**(tool_metadata or {}), **result_metadata}
                         if agent_output:
                             # Overwritten, not merged: the key is derived from the
                             # result's own provenance and the spec it ran under, and
@@ -3249,7 +3288,10 @@ class TurnPathMixin:
                         # The routed blocks, not the raw ones: what the model receives is
                         # what decides whether this call answered anything new.
                         if stalled_verdict is NoProgressAction.RUN:
-                            no_progress.record(tool_call.name, tool_call.arguments, model_text, blocks or attach_blocks)
+                            no_progress.record(
+                                tool_call.name, tool_call.arguments, model_text, blocks or attach_blocks,
+                                duration_ms=duration_ms,
+                            )
 
                 finally:
                     if pending_usage_call is not None:

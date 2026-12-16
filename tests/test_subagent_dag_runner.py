@@ -9386,7 +9386,7 @@ async def test_a_stint_driver_passes_a_notification_on_with_its_output(tmp_path:
     assert passed == [{"awaiting_decision": False, "informational": False, "output": "what a said"}]
 
 
-async def test_a_suspended_node_holds_no_dispatch_slot(tmp_path: Path) -> None:
+async def test_a_suspended_node_holds_no_dispatch_slot(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """The wait for a decision happens after the node has given its slot back.
 
     Structural today -- the wait sits in the wave loop, outside the `async with
@@ -9394,6 +9394,16 @@ async def test_a_suspended_node_holds_no_dispatch_slot(tmp_path: Path) -> None:
     last for its whole adjudication window, so a slot held across it would starve
     every unrelated spawn and graph sharing the gate.
     """
+    from raven.agent.subagent import dag_runner
+
+    waiting = asyncio.Event()
+    original = dag_runner._await_adjudications
+
+    async def _waiting(*args, **kwargs):
+        waiting.set()
+        return await original(*args, **kwargs)
+
+    monkeypatch.setattr(dag_runner, "_await_adjudications", _waiting)
     gate = asyncio.Semaphore(1)
     async with draining_dag_runs():
         tool = _judged_echo_tool(tmp_path, [_falls_short("token a")], gate=gate, announce_exception=_announce_exception)
@@ -9401,10 +9411,8 @@ async def test_a_suspended_node_holds_no_dispatch_slot(tmp_path: Path) -> None:
         await _wait_until(lambda: bool(tool._desks))
         run_id = next(iter(tool._desks))
         try:
-            # Let the wave loop reach the wait first. Sampling the gate the instant the
-            # report comes back proves nothing: it is free then because the node has
-            # released it and whatever runs next has not taken it yet.
-            await asyncio.sleep(0.3)
+            # Wait for the wave loop, not merely the earlier suspension report.
+            await asyncio.wait_for(waiting.wait(), timeout=10)
             assert tool._desks[run_id].is_open("a"), "the node is still suspended, so this is the state under test"
             assert not gate.locked(), "the wait is holding a dispatch slot no clock will ever release"
             await asyncio.wait_for(gate.acquire(), timeout=1)
@@ -12792,6 +12800,121 @@ def _backend_builder(backends: dict[str, Any], built: list[DagNodeSpec] | None =
     return _build
 
 
+@pytest.mark.parametrize("scenario", [
+    "failover", "lazy", "quota", "no_eligible", "no_members", "pinned", "explicit", "auto_instance", "cancel", "cancel_build", "second_fault",
+])
+async def test_pool_fault_retries_once_before_judge(monkeypatch, scenario):
+    from raven.acp_client.protocol import AcpRemoteError
+    from raven.agent.subagent import pool_balancer as pb
+    from raven.agent.subagent.dag_capabilities import AgentCapabilities
+    from raven.agent.subagent.dag_verdict import Verdict
+    from raven.config import live
+
+    balancer = pb.CodingPoolBalancer()
+    monkeypatch.setattr(pb, "get_coding_pool_balancer", lambda: balancer)
+    groups = {"Hermes Agent": "hermes", "Codex": "codex"}
+    monkeypatch.setattr(live, "coding_pool_groups", lambda config, names: {} if scenario == "no_members" else groups.copy())
+    cancel = asyncio.Event()
+    calls = []
+    judged = []
+    judged_instances = []
+
+    class Harness:
+        def __init__(self, name):
+            self.name = name
+
+        async def run(self, task, **kwargs):
+            calls.append(self.name)
+            if self.name == "Hermes Agent" or scenario == "second_fault":
+                if scenario == "cancel":
+                    cancel.set()
+                data = {"reason": "rate_limit"} if scenario == "quota" else {"reason": "model_not_found"}
+                raise AcpRemoteError("session/prompt", -32603, "Internal error", data)
+            return "fixed"
+
+    async def judge_node(**kwargs):
+        judged.append(kwargs["node"].subagent)
+        judged_instances.append(kwargs["node"].instance)
+        return Verdict(accomplished=True)
+
+    if scenario == "no_eligible":
+        cooled, _ = balancer.reserve({"Codex": "codex"})
+        balancer.release(cooled, pb.Outcome(pb.OutcomeKind.GROUP_LIMIT, 600))
+    lease = (
+        balancer.reserve_pinned("Hermes Agent", "hermes")[0]
+        if scenario == "pinned" else balancer.reserve({"Hermes Agent": "hermes"})[0]
+    )
+    harnesses = {name: Harness(name) for name in groups}
+    built = []
+    builder = _backend_builder(harnesses, built)
+
+    async def build(node):
+        result = await builder(node)
+        if scenario == "cancel_build":
+            cancel.set()
+        return result
+
+    async def acquire(node, backend):
+        if scenario == "explicit":
+            assert node.instance == "owner"
+            assert not lease.pinned
+        return node, backend, lease
+    spec = parse_dag_spec({
+        "task_summary": "exercise automatic harness failover",
+        "nodes": [{
+            "id": "a", "subagent": "Hermes Agent", "node_summary": "fix the node",
+            "prompt_template": "fix the node",
+            **({"instance": "owner"} if scenario in {"explicit", "auto_instance"} else {}),
+        }],
+    })
+    result = await run_dag(
+        spec, resolve=_by_name(harnesses), backend=_InMemBackend(),
+        workdir="/w", run_root="/hist/mas_dag", nodes_root="/hist/nodes", history_root="/hist",
+        auto_instances=frozenset({"a"}) if scenario == "auto_instance" else frozenset(),
+        pool_leases=None if scenario in {"lazy", "explicit", "auto_instance"} else {"a": lease},
+        pool_acquire=acquire if scenario in {"lazy", "explicit", "auto_instance"} else None, build_reassigned=build,
+        capabilities={name: AgentCapabilities() for name in groups}, cancel=cancel, judge_node=judge_node,
+    )
+    retry = scenario in {"failover", "lazy", "quota", "auto_instance", "second_fault"}
+    assert calls == (["Hermes Agent", "Codex"] if retry else ["Hermes Agent"])
+    assert len(built) == int(retry or scenario == "cancel_build")
+    if scenario == "explicit":
+        assert judged_instances == ["owner"]
+    if scenario == "auto_instance":
+        assert built[0].instance is None
+    assert judged == (["Codex"] if retry else [] if scenario in {"cancel", "cancel_build"} else ["Hermes Agent"])
+    assert balancer.snapshot()["leases"] == 0
+    if scenario in {"failover", "lazy", "quota", "auto_instance"}:
+        assert result.summary["completed"] == 1
+
+
+async def test_adjudication_warns_at_start_and_once_near_expiry(monkeypatch):
+    from raven.agent.subagent import dag_runner
+    from raven.agent.subagent.dag_adjudication import AdjudicationDesk
+
+    clock = [0.0]
+    budgets = []
+    warnings = []
+
+    async def wait(tasks, *, timeout, return_when):
+        budgets.append(timeout)
+        clock[0] += timeout
+        return set(), set(tasks)
+
+    monkeypatch.setattr(dag_runner.asyncio, "get_running_loop", lambda: SimpleNamespace(time=lambda: clock[0]))
+    monkeypatch.setattr(dag_runner.asyncio, "wait", wait)
+    monkeypatch.setattr(dag_runner.logger, "warning", lambda message, *args: warnings.append(message))
+    desk = AdjudicationDesk()
+    desk.open("a")
+    status = {"a": "exception"}
+    await dag_runner._await_adjudications(desk, status, {}, {}, timeout_s=600, cancel=None)
+    assert budgets == [540, 60]
+    assert len(warnings) == 2
+    assert "timer started" in warnings[0]
+    assert "<=60s remaining" in warnings[1]
+    assert status["a"] == "failed"
+
+
 class _GatedExec(_FakeExec):
     """A fake agent whose runs can be parked at chosen node ids until released."""
 
@@ -14045,11 +14168,22 @@ async def test_a_sibling_opens_the_destination_before_the_reassigned_node(tmp_pa
     desk = AdjudicationDesk()
     state = ReassignmentState()
     built: list[DagNodeSpec] = []
+    build_target = _backend_builder({"alpha": alpha, "beta": beta}, built)
+    release_dependency = asyncio.Event()
+    dependency_task = asyncio.get_running_loop().create_future()
     script = {"z": [Verdict(accomplished=False, what_is_missing="a parser"), Verdict(accomplished=True)]}
 
     async def _judge(*, node, **_kwargs):
+        if node.id == "g":
+            dependency_task.set_result(asyncio.current_task())
+            await release_dependency.wait()
         remaining = script.get(node.id)
         return remaining.pop(0) if remaining else Verdict(accomplished=True)
+
+    async def _build_after_dependency_settles(node):
+        release_dependency.set()
+        await (await dependency_task)
+        return await build_target(node)
 
     async def _announce(run_id, node_id, report, origin, *, awaiting_decision, informational=False, output=None):
         if not awaiting_decision:
@@ -14068,16 +14202,17 @@ async def test_a_sibling_opens_the_destination_before_the_reassigned_node(tmp_pa
         )
         desk.resolve(node_id, REASSIGN, "use the parser", agent="beta", expected_waiter=waiter, reassignment=plan)
 
-    result = await _run_graph(
-        tmp_path,
-        nodes,
-        {"alpha": alpha, "beta": beta},
-        state=state,
-        desk=desk,
-        judge=_judge,
-        announce=_announce,
-        builder=_backend_builder({"alpha": alpha, "beta": beta}, built),
-    )
+    async with asyncio.timeout(30):
+        result = await _run_graph(
+            tmp_path,
+            nodes,
+            {"alpha": alpha, "beta": beta},
+            state=state,
+            desk=desk,
+            judge=_judge,
+            announce=_announce,
+            builder=_build_after_dependency_settles,
+        )
 
     assert [call["task_id"] for call in beta.calls] == ["a", "z"]
     first, second = beta.calls
@@ -14677,8 +14812,9 @@ async def test_a_seed_claimed_by_a_failed_attempt_is_released_for_the_next_mover
         def save(self, _history: Any) -> None:
             raise AssertionError("nothing should be saved")
 
-    alpha = _FakeExec(reply="alpha answer")
+    alpha = _GatedExec(hold={"g"}, reply="alpha answer")
     beta = _FakeExec(reply="beta answer")
+    failed_attempt_judged = asyncio.Event()
     nodes = [
         {
             "id": "r",
@@ -14716,6 +14852,7 @@ async def test_a_seed_claimed_by_a_failed_attempt_is_released_for_the_next_mover
             judged["r"] += 1
             if judged["r"] == 1:
                 return Verdict(accomplished=False, what_is_missing="a parser")
+            failed_attempt_judged.set()
         return Verdict(accomplished=True)
 
     async def _announce(run_id, node_id, report, origin, *, awaiting_decision, informational=False, output=None):
@@ -14735,7 +14872,7 @@ async def test_a_seed_claimed_by_a_failed_attempt_is_released_for_the_next_mover
         )
         desk.resolve(node_id, REASSIGN, "use the parser", agent="beta", expected_waiter=waiter, reassignment=plan)
 
-    result = await _run_graph(
+    run = asyncio.create_task(_run_graph(
         tmp_path,
         nodes,
         {"alpha": alpha, "beta": beta},
@@ -14745,7 +14882,18 @@ async def test_a_seed_claimed_by_a_failed_attempt_is_released_for_the_next_mover
         announce=_announce,
         builder=_backend_builder({"alpha": alpha, "beta": beta}),
         state_for=_state_for,
-    )
+    ))
+    try:
+        await asyncio.wait_for(failed_attempt_judged.wait(), timeout=10)
+        assert state.effective_nodes["s"].subagent == "beta"
+        alpha.releases.setdefault("g", asyncio.Event()).set()
+        result = await asyncio.wait_for(run, timeout=20)
+    finally:
+        alpha.releases.setdefault("g", asyncio.Event()).set()
+        if not run.done():
+            run.cancel()
+            with contextlib.suppress(BaseException):
+                await run
 
     assert [call["task_id"] for call in beta.calls] == ["s"], "the first mover never reached its backend"
     assert "<handover " in beta.calls[0]["prompt"], "the second mover claimed the released seed"
@@ -15210,6 +15358,8 @@ async def test_a_destination_binding_created_after_install_is_refused_before_dis
     state = ReassignmentState()
     in_judge = asyncio.Event()
     release_judge = asyncio.Event()
+    decision_ready = asyncio.Event()
+    decision = []
     judged = {"fix": 0}
     destination = transcript_path(tmp_path, "beta", "shared")
     foreign = (
@@ -15225,6 +15375,7 @@ async def test_a_destination_binding_created_after_install_is_refused_before_dis
             if judged["fix"] == 1:
                 return Verdict(accomplished=False, what_is_missing="a parser")
         if node.id == "old":
+            assert node.subagent == "alpha"
             in_judge.set()
             await release_judge.wait()
         return Verdict(accomplished=True)
@@ -15244,7 +15395,8 @@ async def test_a_destination_binding_created_after_install_is_refused_before_dis
             backends={"fix": beta, "old": beta},
             waiter=waiter,
         )
-        desk.resolve(node_id, REASSIGN, "use the parser", agent="beta", expected_waiter=waiter, reassignment=plan)
+        decision.append((node_id, waiter, plan))
+        decision_ready.set()
 
     async def _bind_after_install() -> None:
         # Holding the destination handle keeps the dispatch from reaching its
@@ -15270,6 +15422,9 @@ async def test_a_destination_binding_created_after_install_is_refused_before_dis
     )
     try:
         await asyncio.wait_for(in_judge.wait(), timeout=10)
+        await asyncio.wait_for(decision_ready.wait(), timeout=10)
+        node_id, waiter, plan = decision[0]
+        desk.resolve(node_id, REASSIGN, "use the parser", agent="beta", expected_waiter=waiter, reassignment=plan)
         await _wait_until(lambda: bool(state.pending_moves), timeout=10)
         release_judge.set()
         result = await asyncio.wait_for(run, timeout=20)
@@ -15695,10 +15850,13 @@ async def test_a_real_reassigned_run_reads_the_same_assignment_from_every_reader
             await _wait_until(
                 lambda: (
                     next(
-                        row
-                        for row in state_registry.list_instances(session_key)
-                        if row.get("kind") == "dag-node" and row.get("nodeId") == "fix"
-                    )["status"]
+                        (
+                            row.get("status")
+                            for row in state_registry.list_instances(session_key)
+                            if row.get("kind") == "dag-node" and row.get("nodeId") == "fix"
+                        ),
+                        None,
+                    )
                     == "completed"
                 ),
                 timeout=10,

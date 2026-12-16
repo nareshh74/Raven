@@ -134,6 +134,8 @@ class _RecordingProvider:
         self.sent: list[list[dict]] = []
         self.tools: list[list[dict] | None] = []
         self.models: list[str | None] = []
+        self.reasoning_efforts: list[str | None] = []
+        self.max_tokens: list[int] = []
 
     async def chat_with_retry(
         self,
@@ -148,6 +150,8 @@ class _RecordingProvider:
         self.sent.append(messages)
         self.tools.append(tools)
         self.models.append(model)
+        self.reasoning_efforts.append(reasoning_effort)
+        self.max_tokens.append(max_tokens)
         if self.hang:
             await asyncio.sleep(5)
         if self.raises:
@@ -342,6 +346,15 @@ def _ctx(
         ),
         session_revision=revision or _revision(session),
     )
+
+
+@pytest.mark.asyncio
+async def test_summary_uses_low_reasoning_and_default_output_headroom(tmp_path: Path) -> None:
+    provider = _RecordingProvider()
+    builder = _builder(tmp_path, provider)
+    await builder.build(_ctx(_session(FAR_OVER)))
+    assert provider.reasoning_efforts == ["low"]
+    assert provider.max_tokens == [12_000]
 
 
 def _request(history: list[dict]) -> list[dict]:

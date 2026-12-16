@@ -67,6 +67,7 @@ class Lease:
     group: str
     state: str
     expires_at_mono: float
+    pinned: bool = False
 
 
 def _retry_after(value) -> float | None:
@@ -120,8 +121,10 @@ def _signals(error):
                         yield error, None, "rate_limit", None
                     if re.search(r"\b(?:unauthorized|invalid[ _-]api[ _-]key|auth(?:entication)?[ _-](?:error|failed|failure))\b", text):
                         yield error, None, "auth", None
+                    if re.search(r"\b(?:deprecated|decommissioned|model[ _-]not[ _-]found|invalid[ _-]model|configuration[ _-]error)\b", text):
+                        yield error, None, "configuration", None
             if str(error.code) in {"-32603", "-32099"}:
-                yield error, 500, "", None
+                yield error, None, "harness_error", None
         error = error.__cause__ or (None if error.__suppress_context__ else error.__context__)
 
 
@@ -143,6 +146,10 @@ def classify_outcome(error=None, *, duration_s: float | None = None, is_infra: b
     if (category in auth or types & {"AuthenticationError", "PermissionDeniedError", "MissingCredentialsError"}
         or any(status in (401, 403) or code in auth for _, status, code, _ in signals)):
         return Outcome(OutcomeKind.HARNESS_FAULT, is_auth_fault=True)
+    if category in {"config", "configuration", "invalid_model", "model_not_found"} or any(
+        code == "configuration" for _, _, code, _ in signals
+    ):
+        return Outcome(OutcomeKind.HARNESS_FAULT, is_auth_fault=True)
     if (category in {
             "server", "server_error", "transient", "timeout", "first_byte_timeout",
             "stream_idle_timeout", "connection", "network", "upstream_transport_failure",
@@ -151,7 +158,8 @@ def classify_outcome(error=None, *, duration_s: float | None = None, is_infra: b
                     "OSError", "SubprocessError", "AcpConnectionError", "AcpTransportError", "AcpTimeoutError",
                     "AcpProtocolError", "CliAgentTimeoutError"}
         or any(isinstance(exc, (ConnectionError, TimeoutError, FileNotFoundError))
-               or (status is not None and 500 <= status < 600) for exc, status, _, _ in signals)
+               or code == "harness_error" or (status is not None and 500 <= status < 600)
+               for exc, status, code, _ in signals)
         or (is_infra and (duration_s is None or duration_s < 10))):
         return Outcome(OutcomeKind.HARNESS_FAULT)
     return Outcome(OutcomeKind.TASK_FAIL)
@@ -193,7 +201,7 @@ class CodingPoolBalancer:
         self._last_harness_ns[harness] = tick
         if not pinned:
             self._last_group_ns[group] = tick
-        lease = Lease(self._next_id, harness, group, "pending", time.monotonic() + ttl)
+        lease = Lease(self._next_id, harness, group, "pending", time.monotonic() + ttl, pinned=pinned)
         self._leases[lease.lease_id] = lease
         self._save()
         return lease

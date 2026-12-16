@@ -592,6 +592,31 @@ def test_a_proactive_summary_tells_again_the_note_it_took_away():
     assert repaired[RUNTIME_CONTEXT_KEY].endswith(_AUTH)
 
 
+def test_proactive_summary_uses_local_estimate_when_upstream_reports_less(monkeypatch):
+    provider = _BriefProvider()
+    memory = _compacting_memory(provider)
+    messages = _pressured_turn(_question(), f"{RUNTIME_CONTEXT_TAG}\nChat ID: c1")
+    monkeypatch.setattr("raven.agent.harness.memory.estimate_prompt_tokens", lambda rows: 17_000)
+    state = WindowState(image_window=1, session_key="s1", last_context_used=1_000)
+
+    result = asyncio.run(memory.shrink(messages, pressure=WindowPressure.PROACTIVE, state=state, model="m"))
+
+    assert result.changed and provider.calls == 1
+
+
+def test_proactive_summary_respects_detected_upstream_cap(monkeypatch):
+    provider = _BriefProvider()
+    memory = _compacting_memory(provider)
+    memory._window = lambda: 200_000
+    messages = _pressured_turn(_question(), f"{RUNTIME_CONTEXT_TAG}\nChat ID: c1")
+    monkeypatch.setattr("raven.agent.harness.memory.estimate_prompt_tokens", lambda rows: 17_000)
+    state = WindowState(image_window=1, session_key="s1", last_context_used=1_000, upstream_context_cap=20_000)
+
+    result = asyncio.run(memory.shrink(messages, pressure=WindowPressure.PROACTIVE, state=state, model="m"))
+
+    assert result.changed and provider.calls == 1
+
+
 def test_an_overflow_head_summary_tells_again_the_note_it_took_away():
     """The overflow path's last resort is the same head summary, reached once
     nothing is left to elide, so it passes the same common wrap and loses no

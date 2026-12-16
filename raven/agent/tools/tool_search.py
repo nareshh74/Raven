@@ -41,6 +41,8 @@ from contextvars import ContextVar
 from itertools import zip_longest
 from typing import TYPE_CHECKING, Any, NamedTuple
 
+from loguru import logger
+
 from raven.agent.tools.registry import absent_tool_error
 from raven.agent.tools.tool_index import ToolIndex, rank_tools
 from raven.contracts.token_strategy import TokenStrategy
@@ -98,6 +100,7 @@ META_TOOL_NAMES: frozenset[str] = frozenset({TOOL_SEARCH_NAME, TOOL_CALL_NAME})
 # settled, and always reset on exit. ``None`` means no dispatch scope is active
 # (fall back to ``ToolSearchController.search_visible()``).
 _REQUEST_SEARCH_EXPOSED: ContextVar[bool | None] = ContextVar("tool_search_request_exposed", default=None)
+_REQUEST_VISIBLE_TOOLS: ContextVar[frozenset[str] | None] = ContextVar("tool_search_request_tools", default=None)
 
 
 @contextlib.contextmanager
@@ -105,9 +108,11 @@ def bind_request_search_visibility(tools: list[dict[str, Any]] | None) -> Iterat
     """Bind whether ``tool_search`` was exposed in the final ``call_tools`` sent to the model."""
     exposed = bool(tools) and any(_schema_name(t) == TOOL_SEARCH_NAME for t in tools)
     token = _REQUEST_SEARCH_EXPOSED.set(exposed)
+    names_token = _REQUEST_VISIBLE_TOOLS.set(frozenset(name for t in (tools or []) if (name := _schema_name(t))))
     try:
         yield
     finally:
+        _REQUEST_VISIBLE_TOOLS.reset(names_token)
         _REQUEST_SEARCH_EXPOSED.reset(token)
 
 
@@ -151,7 +156,7 @@ class ToolSearchController:
         registry: "ToolRegistry",
         *,
         always_visible: set[str],
-        search_result_limit: int = 10,
+        search_result_limit: int = 5,
         compaction_threshold: int = 50,
     ) -> None:
         self._registry = registry
@@ -228,20 +233,73 @@ class ToolSearchController:
         # re-read mid-loop could offer a tool and withhold its neighbour from
         # the same list.
         withheld = self._registry.withheld_names()
+        folded = _REQUEST_SEARCH_EXPOSED.get()
+        if folded is None:
+            folded = len(self._catalog_tools()) > self.compaction_threshold
+        request_names = _REQUEST_VISIBLE_TOOLS.get()
+        visible = (request_names if request_names is not None else self.visible_names()) if folded else set()
+        exact_name = query.strip()
+        exact_tool = self._registry.get(exact_name)
+        if (
+            exact_name not in META_TOOL_NAMES
+            and exact_name not in self._registry.schema_hidden_names()
+            and exact_tool is not None
+            and self._registry.offers(exact_tool, withheld)
+        ):
+            ranked = [exact_name]
+        else:
+            exact_name = ""
         hits = []
         for name in ranked:
             tool = self._registry.get(name)
             if tool is None or not self._registry.offers(tool, withheld):
                 continue
-            hits.append(
-                {
-                    "name": name,
-                    "description": tool.description,
-                    "parameters": tool.parameters,
-                }
-            )
+            if name in visible:
+                if name == exact_name:
+                    return [
+                        {
+                            "name": name,
+                            "status": "already_visible",
+                            "message": f"Tool '{name}' is already loaded in your tool list; call it directly.",
+                        }
+                    ]
+                continue
+            hit = {"name": name, "description": "", "parameters": tool.parameters}
+            if len(json.dumps([hit], ensure_ascii=False).encode("utf-8")) > 12_000:
+                if name == exact_name:
+                    return [
+                        {
+                            "name": name,
+                            "status": "schema_too_large",
+                            "error": (
+                                f"Tool '{name}' is available, but its parameter schema exceeds the "
+                                "12000-byte tool_search output budget."
+                            ),
+                        }
+                    ]
+                logger.warning("tool_search: omitted {} because its parameter schema exceeds the output budget", name)
+                continue
+            hit["description"] = tool.description
+            hits.append(hit)
             if len(hits) >= cap:
                 break
+        for hit in reversed(hits):
+            if len(json.dumps(hits, ensure_ascii=False).encode("utf-8")) <= 12_000:
+                break
+            description = hit["description"]
+            hit["description"] = ""
+            low, high = 0, len(description)
+            while low < high:
+                mid = (low + high + 1) // 2
+                hit["description"] = description[:mid] + "..."
+                if len(json.dumps(hits, ensure_ascii=False).encode("utf-8")) <= 12_000:
+                    low = mid
+                else:
+                    high = mid - 1
+            hit["description"] = description[:low] + "..." if low else ""
+        while hits and len(json.dumps(hits, ensure_ascii=False).encode("utf-8")) > 12_000:
+            omitted = hits.pop()
+            logger.warning("tool_search: omitted {} to keep parameter schemas within the output budget", omitted["name"])
         return hits
 
     def _ranked_names(self, query: str, cap: int) -> list[str]:
@@ -457,7 +515,7 @@ class ToolSearchTool(Tool):
     async def execute(self, query: str, limit: int | None = None) -> str:
         hits = await asyncio.to_thread(self._ctrl.search, query, limit)
         if not hits:
-            return f"No tools matched '{query}'. Try broader or different keywords."
+            return f"No tools matched '{query[:512]}'. Try broader or different keywords."
         return json.dumps(hits, ensure_ascii=False)
 
 

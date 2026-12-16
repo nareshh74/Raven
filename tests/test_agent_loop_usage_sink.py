@@ -18,6 +18,7 @@ from pathlib import Path
 
 import httpx
 import pytest
+from loguru import logger
 
 import raven.agent.loop.turn_path as agent_loop_main
 import raven.rpc.methods.session as session_methods
@@ -28,6 +29,7 @@ from raven.agent.loop.bundles import EngineWiring, HostWiring, ToolWiring, TurnP
 from raven.agent.loop.recovery import RecoveryLimits
 from raven.config.loader import load_config
 from raven.config.raven import ContextConfig
+from raven.contracts.harness import ShrinkResult, WindowPressure
 from raven.contracts.llm_provider import ToolCallRequest
 from raven.contracts.token_strategy import UsageSnapshot
 from raven.contracts.tool import Tool
@@ -116,6 +118,217 @@ def _make_agent(
         policy=TurnPolicy(max_iterations=2),
         tools=ToolWiring(restrict_to_workspace=True),
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "readings, estimates, expected_cap, expected_warnings",
+    [
+        ([10_000, 10_000, 10_000], [90_000, 90_000, 90_000], 0, 0),
+        ([88_000, 88_000, 88_000], [160_000, 220_000, 230_000], 88_000, 1),
+        ([10_000, 10_000, 10_300], [90_000, 100_000, 110_000], 0, 1),
+        ([88_000, 88_000, 91_000], [160_000, 220_000, 230_000], 0, 1),
+        ([10_000, 40_000, 40_000], [90_000, 100_000, 110_000], 40_000, 1),
+        ([10_000, 40_000, 90_000], [90_000, 100_000, 110_000], 0, 0),
+        ([0, 0, 0], [90_000, 100_000, 110_000], 0, 0),
+    ],
+)
+async def test_silent_truncation_requires_stable_plateau_and_clears_when_disproved(
+    workspace, monkeypatch, readings, estimates, expected_cap, expected_warnings
+):
+    class TruncatedProvider(UsageProvider):
+        def __init__(self):
+            super().__init__("stub", 0, 0)
+            self.calls = 0
+
+        async def chat(self, messages, **kwargs):
+            self.calls += 1
+            if self.calls <= len(readings):
+                return LLMResponse(
+                    content="",
+                    tool_calls=[ToolCallRequest(id=f"c{self.calls}", name="list_dir", arguments={"path": "."})],
+                    finish_reason="tool_calls",
+                    usage={"prompt_tokens": readings[self.calls - 1], "completion_tokens": 0},
+                )
+            return LLMResponse(content="done", finish_reason="stop", usage={"prompt_tokens": 90_000})
+
+    class ObservedMemory:
+        def __init__(self, wrapped):
+            self.wrapped = wrapped
+            self.caps = []
+
+        def __getattr__(self, name):
+            return getattr(self.wrapped, name)
+
+        async def shrink(self, messages, *, pressure, state, model):
+            if pressure == WindowPressure.PROACTIVE:
+                self.caps.append(state.upstream_context_cap)
+            return ShrinkResult(messages, False)
+
+    agent = AgentLoop(
+        provider=TruncatedProvider(), workspace=workspace, model="stub",
+        policy=TurnPolicy(max_iterations=4), tools=ToolWiring(restrict_to_workspace=True),
+        engine=EngineWiring(context_window_tokens=200_000),
+    )
+    memory = ObservedMemory(agent.harness.memory)
+    agent.harness = replace(agent.harness, memory=memory)
+    monkeypatch.setattr(
+        agent_loop_main, "estimate_prompt_tokens",
+        lambda *args, **kwargs: estimates[min(max(agent.provider.calls - 1, 0), len(estimates) - 1)],
+    )
+
+    warnings = []
+    sink = logger.add(lambda message: warnings.append(str(message)), level="WARNING")
+    try:
+        await agent._process_message(
+            TurnRequest(
+                origin=Origin.USER,
+                source=Source(channel="test", chat_id="c1", sender_id="user", chat_type=ChatType.DM),
+                text="list files",
+            ), session_key="s1",
+        )
+    finally:
+        logger.remove(sink)
+
+    assert memory.caps[:2] == [0, 0]
+    assert memory.caps[-1] == expected_cap
+    truncation_warnings = [warning for warning in warnings if "Silent upstream prompt truncation" in warning]
+    assert len(truncation_warnings) == expected_warnings
+    if expected_cap:
+        assert f"effective upstream cap {expected_cap}" in truncation_warnings[0]
+
+
+@pytest.mark.asyncio
+async def test_silent_truncation_triggers_real_proactive_compaction(workspace, monkeypatch):
+    from raven.agent.window.shrink import ELIDED_TOOL_OUTPUT
+    from raven.config.schema import CompactionConfig
+
+    for i in range(5):
+        (workspace / f"chunk_{i}.txt").write_text(f"payload {i} " * 400, encoding="utf-8")
+
+    class CompactingProvider(UsageProvider):
+        def __init__(self):
+            super().__init__("stub", 0, 0)
+            self.calls = 0
+            self.seen_messages: list[list[dict]] = []
+
+        async def chat(self, messages, tools=None, **kwargs):
+            self.calls += 1
+            self.seen_messages.append([dict(m) for m in messages])
+            if tools is None:
+                return LLMResponse(content="compacted brief", finish_reason="stop")
+            if self.calls <= 4:
+                return LLMResponse(
+                    content="",
+                    tool_calls=[
+                        ToolCallRequest(
+                            id=f"c{self.calls}",
+                            name="read_file",
+                            arguments={"path": f"chunk_{self.calls - 1}.txt"},
+                        )
+                    ],
+                    finish_reason="tool_calls",
+                    usage={"prompt_tokens": 10_000, "completion_tokens": 0},
+                )
+            return LLMResponse(content="done", finish_reason="stop", usage={"prompt_tokens": 10_000})
+
+    provider = CompactingProvider()
+    agent = AgentLoop(
+        provider=provider,
+        workspace=workspace,
+        model="stub",
+        policy=TurnPolicy(max_iterations=6),
+        tools=ToolWiring(restrict_to_workspace=True),
+        engine=EngineWiring(
+            context_window_tokens=200_000,
+            compaction_config=CompactionConfig(enabled=True, prune=True, reserved_tokens=1_000, trigger_ratio=0.8),
+        ),
+    )
+    class ObservedMemory:
+        def __init__(self, wrapped):
+            self.wrapped = wrapped
+            self.proactive = []
+
+        def __getattr__(self, name):
+            return getattr(self.wrapped, name)
+
+        async def shrink(self, messages, *, pressure, state, model):
+            cap = state.upstream_context_cap
+            result = await self.wrapped.shrink(messages, pressure=pressure, state=state, model=model)
+            if pressure == WindowPressure.PROACTIVE:
+                self.proactive.append((cap, result.changed))
+            return result
+
+    memory = ObservedMemory(agent.harness.memory)
+    agent.harness = replace(agent.harness, memory=memory)
+    monkeypatch.setattr(
+        agent_loop_main, "estimate_prompt_tokens",
+        lambda *args, **kwargs: 90_000 + max(0, provider.calls - 1) * 10_000,
+    )
+
+    await agent._process_message(
+        TurnRequest(
+            origin=Origin.USER,
+            source=Source(channel="test", chat_id="c1", sender_id="user", chat_type=ChatType.DM),
+            text="read chunks",
+        ),
+        session_key="s1",
+    )
+
+    assert memory.proactive[:2] == [(0, False), (0, False)]
+    assert any(cap == 10_000 and changed for cap, changed in memory.proactive[2:])
+    final_tool_contents = [str(m.get("content", "")) for m in provider.seen_messages[-1] if m.get("role") == "tool"]
+    final_text = " ".join(str(m.get("content", "")) for m in provider.seen_messages[-1])
+    assert any(ELIDED_TOOL_OUTPUT in content for content in final_tool_contents) or "compacted brief" in final_text
+
+
+@pytest.mark.asyncio
+async def test_small_real_prompt_does_not_trigger_truncation_or_compaction(workspace):
+    from raven.config.schema import CompactionConfig
+
+    class NormalProvider(UsageProvider):
+        def __init__(self):
+            super().__init__("stub", 0, 0)
+            self.calls = 0
+
+        async def chat(self, messages, tools=None, **kwargs):
+            self.calls += 1
+            if self.calls <= 2:
+                return LLMResponse(
+                    content="",
+                    tool_calls=[ToolCallRequest(id=f"c{self.calls}", name="list_dir", arguments={"path": "."})],
+                    finish_reason="tool_calls",
+                    usage={"prompt_tokens": 500, "completion_tokens": 50},
+                )
+            return LLMResponse(content="done", finish_reason="stop", usage={"prompt_tokens": 600, "completion_tokens": 20})
+
+    agent = AgentLoop(
+        provider=NormalProvider(),
+        workspace=workspace,
+        model="stub",
+        policy=TurnPolicy(max_iterations=4),
+        tools=ToolWiring(restrict_to_workspace=True),
+        engine=EngineWiring(
+            context_window_tokens=200_000,
+            compaction_config=CompactionConfig(enabled=True, prune=True),
+        ),
+    )
+    warnings = []
+    sink = logger.add(lambda message: warnings.append(str(message)), level="WARNING")
+    try:
+        await agent._process_message(
+            TurnRequest(
+                origin=Origin.USER,
+                source=Source(channel="test", chat_id="c1", sender_id="user", chat_type=ChatType.DM),
+                text="hello",
+            ),
+            session_key="s1",
+        )
+    finally:
+        logger.remove(sink)
+
+    assert not any("Silent upstream prompt truncation" in w for w in warnings)
+    assert not any("Context near window" in w for w in warnings)
 
 
 @pytest.mark.asyncio

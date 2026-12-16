@@ -56,6 +56,7 @@ hosts it has to answer both with ``True``.
 
 from __future__ import annotations
 
+import json
 from copy import deepcopy
 from dataclasses import dataclass, field
 from dataclasses import replace as dataclass_replace
@@ -93,6 +94,7 @@ from raven.contracts.context import AssemblyContext, OverflowOutcome, Segment
 from raven.providers import prompt_cache
 from raven.providers.binding import ModelBinding, active_window, resolve
 from raven.providers.capabilities import replay_gates
+from raven.security.trust import unwrap_untrusted
 from raven.session.refs import session_ref
 from raven.utils.tokens import estimate_message_tokens, estimate_prompt_tokens
 
@@ -426,6 +428,7 @@ class CompactingHistoryBuilder:
                     tuple((index, session[index]) for index in sorted(protected)),
                 )
 
+        pruned_skill_ids = self._pruned_skills(ctx, rewritten, retired=retired)
         selection = self._select(ledger, ranges, plan, fixed_tokens=fixed + standing, retired=retired)
         removed = frozenset(selection.dropped) - retired
         written: CompactionCheckpoint | None = None
@@ -558,23 +561,83 @@ class CompactingHistoryBuilder:
         return Segment(
             text="",
             history=history,
-            meta=self._meta(
-                generation,
-                checkpoint,
-                plan,
-                selection,
-                outcome,
-                pruned,
-                ranges,
-                # Same unit as ``history_kept``: what ships now plus one per
-                # retired message. A retired row's replay-only scaffolding never
-                # ships, so counting it would make the total outrun the kept
-                # rows by more than the retired set.
-                total=len(outcome.history) + len(selection.dropped),
-                session_total=len(session),
-                pruned_total=len(state.pruned | pruned.ordinals),
-            ),
+            meta={
+                **self._meta(
+                    generation,
+                    checkpoint,
+                    plan,
+                    selection,
+                    outcome,
+                    pruned,
+                    ranges,
+                    # Same unit as ``history_kept``: what ships now plus one per
+                    # retired message. A retired row's replay-only scaffolding never
+                    # ships, so counting it would make the total outrun the kept
+                    # rows by more than the retired set.
+                    total=len(outcome.history) + len(selection.dropped),
+                    session_total=len(session),
+                    pruned_total=len(state.pruned | pruned.ordinals),
+                ),
+                "pruned_skill_ids": pruned_skill_ids,
+            },
         )
+
+    def _pruned_skills(
+        self,
+        ctx: AssemblyContext,
+        ordinals: frozenset[int],
+        *,
+        retired: frozenset[int] = frozenset(),
+    ) -> tuple[str, ...]:
+        if not ordinals:
+            return ()
+        messages = list(ctx.session_messages or [])
+        calls = self.pruner._calls_by_result(messages)
+        tracker = self._skill_read_tracker
+        records = tracker.records(session_key=ctx.session_key) if tracker is not None else []
+        retained: dict[str, set[str]] = {}
+        pruned: set[str] = set()
+        for index, message in enumerate(messages):
+            if message.get("role") != "tool" or message.get("name") != "read_skill":
+                continue
+            meta = message.get("metadata") or message.get("_metadata")
+            delivery = meta.get("skill_delivery") if isinstance(meta, dict) else None
+            if isinstance(delivery, dict):
+                canonical_id, section = delivery.get("skill_id"), delivery.get("section")
+                if not isinstance(canonical_id, str) or not canonical_id or not isinstance(section, str):
+                    continue
+            else:
+                content = unwrap_untrusted(message.get("content", "")).lstrip()
+                if not content or content.startswith(("Error", "[read_skill already loaded]")):
+                    continue
+                try:
+                    arguments = json.loads(calls.get(index, {}).get("function", {}).get("arguments", "{}"))
+                except (TypeError, ValueError):
+                    continue
+                skill_id = arguments.get("skill_id") if isinstance(arguments, dict) else None
+                if not isinstance(skill_id, str) or not skill_id:
+                    continue
+                raw_key = skill_id.rsplit("/", 1)[-1]
+                normalized_key = raw_key.strip().lower()
+                exact = next((record for record in records if record.canonical_id == skill_id), None)
+                aliases = [
+                    record
+                    for record in records
+                    if record.skill_name == normalized_key or record.canonical_id.rsplit("/", 1)[-1] == raw_key
+                ]
+                canonical_id = exact.canonical_id if exact else aliases[0].canonical_id if len(aliases) == 1 else skill_id
+                heading = str(arguments.get("section") or "").lstrip("#")
+                section = " ".join(heading.split()).casefold()
+            if index in ordinals:
+                pruned.add(canonical_id)
+            elif index not in retired:
+                retained.setdefault(canonical_id, set()).add(section)
+        if tracker is not None and pruned:
+            tracker.prune_deliveries(
+                {skill_id: retained.get(skill_id, set()) for skill_id in pruned},
+                session_key=ctx.session_key,
+            )
+        return tuple(sorted(pruned))
 
     async def on_context_overflow(
         self,

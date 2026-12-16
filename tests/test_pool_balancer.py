@@ -12,6 +12,23 @@ from raven.agent.subagent.pool_balancer import (
 G = {"Raven-Code": "mp", "Claude Code": "gh", "Codex": "gh", "GitHub Copilot": "gd", "DSH": "vp", "Hermes Agent": "gc"}
 
 
+@pytest.mark.parametrize("data", [
+    {"details": {"reason": "model_not_found"}},
+    {"details": {"message": "HTTP 400: model is deprecated"}},
+    {"error": {"message": "invalid model configuration"}},
+])
+def test_acp_internal_error_retains_permanent_model_fault(data):
+    from raven.acp_client.protocol import AcpRemoteError
+
+    outcome = classify_outcome(AcpRemoteError("session/prompt", -32603, "Internal error", data))
+    assert outcome.kind == OutcomeKind.HARNESS_FAULT
+    assert outcome.is_auth_fault
+    balancer = CodingPoolBalancer()
+    lease, _ = balancer.reserve({"Hermes Agent": "hermes"})
+    balancer.release(lease, outcome)
+    assert balancer.snapshot()["harness_cool"]["Hermes Agent"] - time.time() > 170
+
+
 def test_five_then_six_fanout_spreads_groups():
     b = CodingPoolBalancer()
     picks = [b.reserve(G)[0].harness for _ in range(6)]

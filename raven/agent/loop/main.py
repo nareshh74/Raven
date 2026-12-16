@@ -111,7 +111,7 @@ class AgentLoop(TurnPathMixin, WiringMixin, McpGlueMixin, OrganGlueMixin):
     # purpose -- repeating a call that works is ordinary (a poll waiting on a
     # condition, a re-read after an edit), and only an answer that never moves
     # is the stuck case. Same per-turn cap, for the same reason.
-    _NO_PROGRESS_THRESHOLD = 8
+    _NO_PROGRESS_THRESHOLD = 4
 
     # Kept, and now only what it always was: a bound on injected advice. It is
     # not what failed -- the per-answer "fire once" rule is, and one measured
@@ -120,13 +120,13 @@ class AgentLoop(TurnPathMixin, WiringMixin, McpGlueMixin, OrganGlueMixin):
     # rationed by how much text a turn has already been given.
     _NO_PROGRESS_MAX = 2
 
-    # Escalation, for when the nudge was read and did not land. Four more
+    # Escalation, for when the nudge was read and did not land. Two more
     # identical answers past the nudge is what settles that: on the measured
     # turn every call from the 8th to the 288th was byte-identical, answered by
     # an identical 287-token reply over a prompt-cached ~265k prefix, so a model
     # that was going to change course had already had four chances not to look
-    # like this. Four costs ~34s when the guard is wrong.
-    _NO_PROGRESS_REFUSE = 12
+    # like this. Discovery must not spend an entire turn on repeated setup.
+    _NO_PROGRESS_REFUSE = 6
 
     # Refusals of one established call before the turn ends. The refusal names
     # what happened and what to do instead, and a model needs a call or two to

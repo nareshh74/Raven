@@ -49,7 +49,7 @@ from typing import TYPE_CHECKING, Any
 from raven.contracts.tool import Tool, ToolResult
 from raven.skill_hub.audit import record_install, write_install_meta
 from raven.skill_hub.policy import SkillPolicy, is_blocked, lint_external_paths, refuses_low_safety
-from raven.tracing.trace import current_span
+from raven.tracing.trace import current, current_span
 
 __all__ = ["FindSkillTool", "ReadSkillTool", "UseSkillTool", "registry_source", "router_held_hit"]
 
@@ -276,11 +276,23 @@ class ReadSkillTool(Tool):
         self._project = project
         self._skill_forge_cfg = skill_forge_cfg
         self._skill_read_tracker = skill_read_tracker
+        self._read_counts: dict[str, int] = {}
+        self._turn_reads: dict[str, tuple[str | None, set[tuple[str, str, str]]]] = {}
+        self._pending_delivery: dict[str, dict[str, str]] = {}
         self._policy = SkillPolicy.create(min_safety=min_safety, blocklist=blocklist, blocklist_reader=blocklist_reader)
         # A sub-agent's effective skill list: None reads every skill, an empty
         # list none, a list only the names on it -- the same narrowing its menu
         # applies, so the tool cannot read what the menu withholds.
         self._allow = None if allow is None else frozenset(allow)
+
+    def _session_key(self) -> str:
+        tracker = self._skill_read_tracker
+        trace = current()
+        return tracker._resolve_session_key() if tracker is not None else getattr(trace, "session_key", None) or ""
+
+    def take_metadata(self) -> dict[str, Any] | None:
+        delivery = self._pending_delivery.pop(self._session_key(), None)
+        return {"skill_delivery": delivery} if delivery is not None else None
 
     @property
     def name(self) -> str:
@@ -328,6 +340,8 @@ class ReadSkillTool(Tool):
         }
 
     async def execute(self, skill_id: Any = None, section: Any = None, **_: Any) -> str | ToolResult:
+        session_key = self._session_key()
+        self._pending_delivery.pop(session_key, None)
         result = await self._read_full(skill_id)
         full, path, meta = result if isinstance(result, tuple) else (result, None, None)
         if full.startswith("Error:"):
@@ -346,13 +360,45 @@ class ReadSkillTool(Tool):
 
         loaded_sections: str | tuple[str, ...] = (section,) if section else "FULL"
         source, native = split_qualified_id(skill_id)
+        from raven.memory_engine.skill_local.registry import compute_skill_digest
+
+        digest = getattr(meta, "content_digest", "") or compute_skill_digest(full)
+        canonical_id = getattr(meta, "id", None) or f"{source}/{native}"
+        tracker = self._skill_read_tracker
+        trace = current()
+        turn_id = getattr(trace, "trace_id", None)
+        previous_turn, reads = self._turn_reads.get(session_key, (turn_id, set()))
+        if previous_turn != turn_id:
+            reads = set()
+        self._turn_reads[session_key] = (turn_id, reads)
+        section_key = " ".join(section.split()).casefold()
+        read_key = (canonical_id, section_key, digest)
+        if read_key in reads and tracker is not None:
+            resident = next(
+                (record for record in tracker.records()
+                 if record.canonical_id == canonical_id and record.content_digest == digest
+                 and record.resident_in_context),
+                None,
+            )
+            if resident is not None and (
+                (resident.loaded_sections == "FULL" and tracker.has_read(resident.skill_name))
+                or (
+                    section and resident.loaded_sections != "FULL"
+                    and section_key in {" ".join(name.split()).casefold() for name in resident.loaded_sections}
+                )
+            ):
+                label = f" section {section!r}" if section else ""
+                return f"[read_skill already loaded] {canonical_id}{label}: follow the body already in this turn's context."
+        budgets = getattr(self._skill_forge_cfg, "budgets", None)
+        limit = getattr(budgets, "read_skill_max_per_session", None)
+        count = self._read_counts.get(session_key, 0)
+        if limit is not None and count >= limit:
+            return f"Error: read_skill session budget exhausted ({limit} reads). Use the skills already in context."
+        self._read_counts[session_key] = count + 1
+        reads.add(read_key)
         if self._skill_read_tracker is not None and native:
             mark_read = getattr(self._skill_read_tracker, "mark_read", None)
             if callable(mark_read):
-                from raven.memory_engine.skill_local.registry import compute_skill_digest
-
-                digest = getattr(meta, "content_digest", "") or compute_skill_digest(full)
-                canonical_id = getattr(meta, "id", None) or f"{source}/{native}"
                 mark_read(
                     getattr(meta, "name", native),
                     canonical_id=canonical_id,
@@ -368,6 +414,8 @@ class ReadSkillTool(Tool):
                 "skill.injection_source": "read_skill_tool",
                 "injection_source": "read_skill_tool",
             })
+        delivery = {"skill_id": canonical_id, "section": section_key}
+        self._pending_delivery[session_key] = delivery
         if self._skill_forge_cfg is None or getattr(self._skill_forge_cfg, "engine", "v2") != "v2":
             return body
 
@@ -393,6 +441,7 @@ class ReadSkillTool(Tool):
             "supporting_files_total": total,
             "loaded_sections": loaded_sections,
             "injection_source": "read_skill_tool",
+            "skill_delivery": delivery,
         })
 
     async def _read_full(self, skill_id: Any) -> str | tuple[str, Path | None, SkillMeta]:

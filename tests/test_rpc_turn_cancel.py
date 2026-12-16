@@ -119,6 +119,167 @@ async def test_turn_cancel_active_turn_returns_cancelled_true(
     assert result == {"cancelled": True}
 
 
+@pytest.mark.parametrize("named", [False, True])
+async def test_turn_cancel_stops_session_children(emitter, monkeypatch, named):
+    from types import SimpleNamespace
+    from raven.rpc.methods import turn as turn_mod
+
+    handle = FakeHandle()
+    manager = SimpleNamespace(cancel_by_session=AsyncMock(return_value=2))
+    turn_mod._active_turns["tui:default"] = handle
+    monkeypatch.setattr(
+        turn_mod, "_scheduler",
+        SimpleNamespace(running_turn=lambda lane: ("active", handle)),
+    )
+    params = {"session_key": "tui:default"}
+    if named:
+        params["turn_id"] = "active"
+    assert await turn_cancel(
+        params, emitter=emitter, agent_loop_factory=lambda: SimpleNamespace(subagents=manager),
+    ) == {"cancelled": True}
+    manager.cancel_by_session.assert_awaited_once_with("tui:default")
+    assert handle.cancelled
+
+
+async def test_turn_cancel_stops_children_without_a_live_main_turn(monkeypatch):
+    from types import SimpleNamespace
+    from raven.rpc.methods import turn as turn_mod
+
+    monkeypatch.setattr(turn_mod, "_scheduler", None)
+    manager = SimpleNamespace(cancel_by_session=AsyncMock(return_value=1))
+    assert await turn_cancel(
+        {"session_key": "tui:default"},
+        agent_loop_factory=lambda: SimpleNamespace(subagents=manager),
+    ) == {"cancelled": True}
+    manager.cancel_by_session.assert_awaited_once_with("tui:default")
+
+
+async def test_idle_target_does_not_cancel_unrelated_session_children(monkeypatch):
+    from types import SimpleNamespace
+    from raven.rpc.methods import turn as turn_mod
+
+    monkeypatch.setattr(turn_mod, "_scheduler", None)
+    manager = SimpleNamespace(cancel_by_session=AsyncMock(return_value=1), cancel_by_instance=AsyncMock())
+    result = await turn_cancel(
+        {"session_key": "tui:default", "target": {"agent": "Raven-Code", "handle": "worker"}},
+        agent_loop_factory=lambda: SimpleNamespace(subagents=manager),
+    )
+    assert result["cancelled"] is False
+    manager.cancel_by_instance.assert_not_awaited()
+    manager.cancel_by_session.assert_not_awaited()
+
+
+async def test_active_target_cancel_scopes_to_instance_not_session(emitter, monkeypatch):
+    from types import SimpleNamespace
+    from raven.rpc.methods import turn as turn_mod
+
+    monkeypatch.setattr(turn_mod, "_scheduler", None)
+    target = {"agent": "Raven-Code", "handle": "worker-a"}
+    other_lane = direct_lane("tui:default", "Raven-Code", "worker-b")
+    target_handle = FakeHandle()
+    other_handle = FakeHandle()
+    turn_mod._active_turns[direct_lane("tui:default", "Raven-Code", "worker-a")] = target_handle
+    turn_mod._active_turns[other_lane] = other_handle
+    manager = SimpleNamespace(
+        cancel_by_session=AsyncMock(return_value=2),
+        cancel_by_instance=AsyncMock(return_value=True),
+    )
+    result = await turn_cancel(
+        {"session_key": "tui:default", "target": target},
+        emitter=emitter,
+        agent_loop_factory=lambda: SimpleNamespace(subagents=manager),
+    )
+    assert result == {"cancelled": True}
+    assert target_handle.cancelled is True
+    assert other_handle.cancelled is False
+    manager.cancel_by_instance.assert_awaited_once_with("tui:default", "Raven-Code", "worker-a")
+    manager.cancel_by_session.assert_not_awaited()
+
+
+async def test_turn_cancel_rejects_late_subagent_report_racing_stop(emitter, monkeypatch):
+    from types import SimpleNamespace
+    from raven.rpc.methods import turn as turn_mod
+    from raven.spine import BusyPolicy, ChatType, Origin, OriginPools, Scheduler, Source, TurnFailed, TurnOutcome, TurnRequest, Usage
+    from raven.spine.scheduler import SchedulerDrainingError
+
+    started = asyncio.Event()
+    in_sweep_yield = asyncio.Event()
+    release_sweep = asyncio.Event()
+    child_cancelling = asyncio.Event()
+    release_child = asyncio.Event()
+    ran: list[str] = []
+
+    class Runner:
+        async def run(self, req, emit, drain):
+            ran.append(req.text)
+            if req.text == "main":
+                started.set()
+                await asyncio.Event().wait()
+            return TurnOutcome(usage=Usage(0, 0, 0), explicit_reply=True)
+
+    async def sink(event):
+        if isinstance(event, TurnFailed) and event.cancelled and event.turn_id == "queued-report":
+            in_sweep_yield.set()
+            await release_sweep.wait()
+
+    scheduler = Scheduler(Runner(), OriginPools(user=1, system=1), sink)
+    monkeypatch.setattr(turn_mod, "_scheduler", scheduler)
+
+    def make_req(text: str, *, origin: Origin = Origin.USER, turn_id: str | None = None) -> TurnRequest:
+        return TurnRequest(
+            origin=origin,
+            source=Source(channel="tui", chat_id="default", sender_id="u", chat_type=ChatType.DM),
+            text=text,
+            conversation="tui:default",
+            busy=BusyPolicy.APPEND,
+            turn_id=turn_id,
+        )
+
+    async def cancel_by_session(session_key: str) -> int:
+        child_cancelling.set()
+        await release_child.wait()
+        return 1
+
+    manager = SimpleNamespace(cancel_by_session=AsyncMock(side_effect=cancel_by_session))
+    try:
+        main = scheduler.submit(make_req("main", turn_id="t-main"))
+        turn_mod._active_turns["tui:default"] = main
+        await started.wait()
+        queued = scheduler.submit(make_req("queued", origin=Origin.SUBAGENT, turn_id="queued-report"))
+
+        stopping = asyncio.create_task(
+            turn_cancel(
+                {"session_key": "tui:default"},
+                emitter=emitter,
+                agent_loop_factory=lambda: SimpleNamespace(subagents=manager),
+            )
+        )
+        await asyncio.wait_for(in_sweep_yield.wait(), timeout=2)
+        await asyncio.wait_for(child_cancelling.wait(), timeout=2)
+
+        with pytest.raises(SchedulerDrainingError):
+            scheduler.submit(make_req("late-during-sweep", origin=Origin.SUBAGENT))
+
+        release_sweep.set()
+        await asyncio.sleep(0)
+
+        with pytest.raises(SchedulerDrainingError):
+            scheduler.submit(make_req("late-during-child-unwind", origin=Origin.SUBAGENT))
+
+        release_child.set()
+        assert await asyncio.wait_for(stopping, timeout=2) == {"cancelled": True}
+        assert await queued.result() is None
+        assert ran == ["main"]
+
+        after = scheduler.submit(make_req("fresh"))
+        assert isinstance(await asyncio.wait_for(after.result(), timeout=2), TurnOutcome)
+        assert ran == ["main", "fresh"]
+    finally:
+        release_sweep.set()
+        release_child.set()
+        await scheduler.shutdown(grace=0)
+
+
 async def test_turn_cancel_no_active_turn_returns_cancelled_false(
     emitter: SubscriptionEmitter,
 ) -> None:

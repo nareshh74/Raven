@@ -40,11 +40,14 @@ Note: `skillForge.blocklist` is read live per turn (`raven/config/live.py`); sta
 
 - **`raven/agent/skills/router.py` (`SkillRouter`, `build_session_snapshot`):** Stdlib-only BM25F + path-cue router (`MatchTier`: `EXPLICIT > TRIGGER_OR_NAME_AUTO > PATH_AND_LEXICAL_AUTO > PATH_SHORTLIST > LEXICAL_SHORTLIST`). Appends `<raven-skill-context source="harness">` at user-message tail, neutralizes forged closing tags inside untrusted `SKILL.md` bodies, guards UNC realpath stalls, and runs snapshot diffs off-loop (PR #82).
 - **`raven/agent/tools/skill_hub.py` (`read_skill`):** Accepts qualified IDs (`local/<slug>`, `hub/<slug>`), bare on-disk directory keys when display name differs, cross-prefix normalization with ambiguity detection, and `'## '` section headings (PR #83, #91).
+- **Read budgets:** `skillForge.budgets.read_skill_max_per_session` bounds skill-body deliveries. Repeating a resident canonical skill/section within a turn returns a short reminder instead of another full body; an evicted body can be loaded again if the session `read_skill` budget has not been exhausted.
 
 ## Activation Ledger, Residency & Compaction Survival
 
 - **`raven/agent/tools/skill_gates.py` (`SkillReadTracker`, `SkillResidencyRecord`):** Thread-safe, session-scoped ledger recording `canonical_id`, `content_digest`, `delivered_in_session`, `resident_in_context`, `last_used_seq`, `loaded_sections`, and recent `touched_paths` (capped at `32`).
 - **Compaction survival (`raven/context_engine/history/compacting/retention.py`, `runtime.py`, `raven/context_engine/segments/render.py`, `raven/context_engine/assembler.py`):** When history compacts, resident skills in the Activation Ledger are restored via `<raven-restored-skills source="harness">` / `compaction_restore` deltas rather than silently lost.
+- **Pruning is eviction:** Replacing a `read_skill` tool body with a reference records its canonical skill ID in pruning metadata and clears its ledger residency, including prune-only passes. An "already loaded" anchor must never stand for a pruned body. Restoration remains a turn-tail delta, not a change to the startup catalog.
+- **Summary budget:** The compaction writer requests `reasoning_effort="low"` and the default `context.history.compacting.summary.maxTokens` is `12000`, leaving room for summary prose on reasoning models.
 - **Declarative Pre-Tool Gates (`raven/agent/tools/skill_gates.py`):** Enforces built-in gates (e.g., `ship` before `gh pr create|edit|merge`, verifying required PR headings, non-empty evidence fences, and absence of local home paths) plus `require_before_tool` rules declared in `SKILL.md` YAML frontmatter. Bypassed only when `RAVEN_DISABLE_SKILL_GATES=1`.
 
 ## External-Harness Skillpack CLI (`tools/raven-skillpack`)

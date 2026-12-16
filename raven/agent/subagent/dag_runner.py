@@ -794,6 +794,8 @@ async def run_dag(
     # it: every dispatch reads its node and backend from here, so a caller that
     # never reassigns still takes the same path as one that does.
     state = reassignment_state if reassignment_state is not None else ReassignmentState()
+    if pool_leases is None:
+        pool_leases = {}
     # Read, validate and claim under one guard. Splitting them would let two
     # concurrent runs both read a registry without node 'x', both pass the
     # uniqueness check, and both claim it -- leaving two nodes answering to one
@@ -1157,6 +1159,8 @@ async def run_dag(
                         model=model,
                         pool_leases=pool_leases,
                         pool_acquire=pool_acquire,
+                        build_reassigned=build_reassigned,
+                        cancel=cancel,
                     )
                 )
                 dispatched[task] = tuple(group)
@@ -2730,6 +2734,8 @@ async def _await_adjudications(
     proposal = asyncio.create_task(desk.proposed.wait())
     loop = asyncio.get_running_loop()
     deadline: float | None = loop.time() + timeout_s
+    logger.warning("DAG adjudication timer started for {}: {}s", open_nodes, timeout_s)
+    warned_near_expiry = False
     cancelled = False
     moved_on = False
     # Set when the call returns with work the scheduler must pick up: a move
@@ -2741,12 +2747,16 @@ async def _await_adjudications(
         node_pending = set(node_tasks.values())
         while node_pending:
             budget = None if deadline is None else max(0.0, deadline - loop.time())
+            if budget is not None and budget <= 60 and not warned_near_expiry:
+                logger.warning("DAG adjudication for {} has <=60s remaining", open_nodes)
+                warned_near_expiry = True
             waiting_on: set[asyncio.Future] = {*node_pending, proposal}
             if moved is not None:
                 waiting_on.add(moved)
             if stop is not None:
                 waiting_on.add(stop)
-            done, _ = await asyncio.wait(waiting_on, timeout=budget, return_when=asyncio.FIRST_COMPLETED)
+            wake_budget = max(0.0, budget - 60) if budget is not None and budget > 60 and not warned_near_expiry else budget
+            done, _ = await asyncio.wait(waiting_on, timeout=wake_budget, return_when=asyncio.FIRST_COMPLETED)
             if stop is not None and stop in done:
                 cancelled = True
                 break
@@ -3570,6 +3580,8 @@ async def _run_group(
     model: str | None = None,
     pool_leases: dict[str, Any] | None = None,
     pool_acquire: "Callable[[DagNodeSpec, Any], Awaitable[tuple[DagNodeSpec, Any, Any]]] | None" = None,
+    build_reassigned: "Callable[[DagNodeSpec], Awaitable[tuple[DagNodeSpec, Any]]] | None" = None,
+    cancel: asyncio.Event | None = None,
 ) -> None:
     """Run one instance-group's nodes sequentially, in id order."""
     for nid in nids:
@@ -3630,6 +3642,8 @@ async def _run_group(
                 model=model,
                 pool_leases=pool_leases,
                 pool_acquire=pool_acquire,
+                build_reassigned=build_reassigned,
+                cancel=cancel,
             )
             if status[nid] == "completed":
                 await _flush_completed(store, nid)
@@ -3813,6 +3827,8 @@ async def _run_node(
     model: str | None = None,
     pool_leases: dict[str, Any] | None = None,
     pool_acquire: "Callable[[DagNodeSpec, Any], Awaitable[tuple[DagNodeSpec, Any, Any]]] | None" = None,
+    build_reassigned: "Callable[[DagNodeSpec], Awaitable[tuple[DagNodeSpec, Any]]] | None" = None,
+    cancel: asyncio.Event | None = None,
 ) -> None:
     """Render, dispatch to the node's backend, and record one node.
 
@@ -3865,6 +3881,58 @@ async def _run_node(
             attempt = (attempts or {}).get(node.id, 0) + 1
             if attempts is not None:
                 attempts[node.id] = attempt
+
+            async def failover(error: Exception) -> bool:
+                nonlocal lease
+                from raven.agent.subagent.pool_balancer import OutcomeKind, classify_outcome, get_coding_pool_balancer
+                from raven.config.live import coding_pool_groups, default_live
+
+                if (
+                    attempt != 1 or lease is None or lease.pinned or state is None
+                    or node.id in state.reassigned
+                    or ((node.instance is not None or by_id[node.id].instance is not None) and node.id not in state.auto_instances)
+                    or build_reassigned is None or pool_leases is None
+                    or (cancel is not None and cancel.is_set())
+                ):
+                    return False
+                outcome = classify_outcome(error, duration_s=time.monotonic() - lease_started)
+                if outcome.kind not in (OutcomeKind.HARNESS_FAULT, OutcomeKind.GROUP_LIMIT):
+                    return False
+                balancer = get_coding_pool_balancer()
+                balancer.release(lease, outcome)
+                lease = None
+                groups = coding_pool_groups(default_live(), list(capabilities or {}))
+                groups.pop(node.subagent, None)
+                if not groups:
+                    return False
+                replacement, panic = balancer.reserve(groups)
+                committed = False
+                try:
+                    if panic or (cancel is not None and cancel.is_set()):
+                        return False
+                    candidate, candidate_backend = await build_reassigned(
+                        node.model_copy(update={"subagent": replacement.harness, "instance": None})
+                    )
+                    if (
+                        candidate_backend is None or candidate.subagent != replacement.harness
+                        or (cancel is not None and cancel.is_set())
+                    ):
+                        return False
+                    state.effective_nodes[node.id] = candidate
+                    state.backends[node.id] = candidate_backend
+                    state.reassigned.add(node.id)
+                    pool_leases[node.id] = replacement
+                    committed = True
+                    logger.warning("DAG node {} pool failover {} -> {}", node.id, node.subagent, candidate.subagent)
+                    return True
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("DAG node {} pool failover unavailable: {}", node.id, exc)
+                    return False
+                finally:
+                    if not committed:
+                        balancer.release(replacement)
             follow_up = (continuations or {}).pop(node.id, None)
             replaced: DagNodeSpec | None = None
             started = True
@@ -3933,6 +4001,8 @@ async def _run_node(
                         control_advert=control_advert,
                         provider=provider,
                         model=model,
+                        failover=failover,
+                        cancel=cancel,
                     )
             finally:
                 if state is not None:
@@ -4084,6 +4154,8 @@ async def _attempt_node(
     control_advert: "Callable[[str], str | None] | None" = None,
     provider: Any = None,
     model: str | None = None,
+    failover: "Callable[[Exception], Awaitable[bool]] | None" = None,
+    cancel: asyncio.Event | None = None,
 ) -> _AttemptEnd:
     """Run one attempt of a node: from the moment it holds a concurrency slot to its terminal event.
 
@@ -4420,9 +4492,19 @@ async def _attempt_node(
     # transcript, and a continuation's judge read the previous attempt's.
     try:
         await _write_node_transcript(store, node.id, did, attempt)
+        if cancel is not None and cancel.is_set():
+            raise asyncio.CancelledError
         shortfall = None
         reported_early = bool(did is not None and did.reported_early)
-        if judge_node is not None and status[node.id] != "cancelled":
+        retrying = (
+            status[node.id] == "failed" and attempt_error is not None
+            and failover is not None and await failover(attempt_error)
+        )
+        if cancel is not None and cancel.is_set():
+            raise asyncio.CancelledError
+        if retrying:
+            status[node.id] = "pending"
+        elif judge_node is not None and status[node.id] != "cancelled":
             shortfall = await _apply_verdict(
                 node,
                 store=store,
