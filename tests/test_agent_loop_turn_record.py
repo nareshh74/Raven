@@ -1804,7 +1804,7 @@ _PLANS = {  # shape -> (per-call "filtered" flags, call that raises or None, A2 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("shape", list(_PLANS))
-@pytest.mark.parametrize("route", ["chat_with_retry", "chat", "chat_stream"])
+@pytest.mark.parametrize("route", ["chat_with_retry", "chat", "chat_stream", "chat_stream_break"])
 async def test_custom_action_settles_what_it_actually_sent(workspace, monkeypatch, shape, route):
     import re
     from types import SimpleNamespace
@@ -1829,9 +1829,11 @@ async def test_custom_action_settles_what_it_actually_sent(workspace, monkeypatc
                 rows = strip(request.messages) if filtered else request.messages
                 sent.append(any("A2-BODY" in t for t in _texts(rows)))
                 kw = dict(messages=rows, tools=request.tools, model=request.model)
-                if route == "chat_stream":
+                if route.startswith("chat_stream"):
                     async for delta in request.provider.chat_stream(**kw):
                         response = delta
+                        if route == "chat_stream_break" and delta.finish_reason:
+                            break  # stop on the terminal delta: the exhaustion path never runs
                     response = LLMResponse(content="done", finish_reason="stop")
                 else:
                     response = await getattr(request.provider, route)(**kw)
@@ -1852,6 +1854,7 @@ async def test_custom_action_settles_what_it_actually_sent(workspace, monkeypatc
         if calls[0] == raise_on:
             raise RuntimeError("endpoint exploded")
         yield SimpleNamespace(finish_reason=None)
+        yield SimpleNamespace(finish_reason="stop")
 
     # chat_with_retry reaches the wrapped provider's own chat, which must not record a second time
     async def retry(*, messages, **k):

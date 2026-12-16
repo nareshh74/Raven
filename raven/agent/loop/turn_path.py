@@ -1167,11 +1167,15 @@ class _RecordingProvider(_BaseLLMProvider):
         return response
 
     async def chat_stream(self, *args: Any, **kwargs: Any) -> Any:
-        failed = False
+        failed = settled = False
         async for delta in self._provider.chat_stream(*args, **kwargs):
-            failed = failed or getattr(delta, "finish_reason", None) == "error"
+            reason = getattr(delta, "finish_reason", None)
+            failed = failed or reason == "error"
+            if reason and not failed and not settled:  # terminal success: settle before an early break can skip it
+                settled = True
+                self._note(args, kwargs, None)
             yield delta
-        if not failed:
+        if not failed and not settled:
             self._note(args, kwargs, None)
 
 

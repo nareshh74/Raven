@@ -1593,3 +1593,28 @@ def test_transient_scandir_error_keeps_last_complete_snapshot_and_recovers(tmp_p
     active[0] = False
     now[0] += 40
     assert reg.list_all() != original and reg._scan_retry_at is None
+
+
+def test_persistent_scandir_denial_skips_directory_and_serves_siblings(tmp_path, monkeypatch):
+    import errno
+
+    reg, now = _reg_with_clock(tmp_path, 3)
+    denied = tmp_path / "builtin" / "category"  # no SKILL.md, so the walk scandirs it
+    denied.mkdir()
+    real = os.scandir
+
+    def scandir(path="."):
+        if os.fspath(path) == str(denied):
+            raise PermissionError(errno.EACCES, "denied")
+        return real(path)
+
+    monkeypatch.setattr(os, "scandir", scandir)
+    names = sorted(m.name for m in reg.list_all())
+    assert names == ["skill-0", "skill-1", "skill-2"] and reg._scan_retry_at is None
+    other = tmp_path / "builtin" / "skill-1" / "SKILL.md"
+    before = next(m for m in reg.list_all() if m.name == "skill-1").content_digest
+    _edit(other)
+    reg.invalidate_source("builtin")
+    now[0] += 40
+    assert next(m for m in reg.list_all() if m.name == "skill-1").content_digest != before
+    assert reg._scan_retry_at is None
