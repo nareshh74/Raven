@@ -9386,7 +9386,7 @@ async def test_a_stint_driver_passes_a_notification_on_with_its_output(tmp_path:
     assert passed == [{"awaiting_decision": False, "informational": False, "output": "what a said"}]
 
 
-async def test_a_suspended_node_holds_no_dispatch_slot(tmp_path: Path) -> None:
+async def test_a_suspended_node_holds_no_dispatch_slot(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """The wait for a decision happens after the node has given its slot back.
 
     Structural today -- the wait sits in the wave loop, outside the `async with
@@ -9394,6 +9394,16 @@ async def test_a_suspended_node_holds_no_dispatch_slot(tmp_path: Path) -> None:
     last for its whole adjudication window, so a slot held across it would starve
     every unrelated spawn and graph sharing the gate.
     """
+    from raven.agent.subagent import dag_runner
+
+    waiting = asyncio.Event()
+    original = dag_runner._await_adjudications
+
+    async def _waiting(*args, **kwargs):
+        waiting.set()
+        return await original(*args, **kwargs)
+
+    monkeypatch.setattr(dag_runner, "_await_adjudications", _waiting)
     gate = asyncio.Semaphore(1)
     async with draining_dag_runs():
         tool = _judged_echo_tool(tmp_path, [_falls_short("token a")], gate=gate, announce_exception=_announce_exception)
@@ -9401,10 +9411,8 @@ async def test_a_suspended_node_holds_no_dispatch_slot(tmp_path: Path) -> None:
         await _wait_until(lambda: bool(tool._desks))
         run_id = next(iter(tool._desks))
         try:
-            # Let the wave loop reach the wait first. Sampling the gate the instant the
-            # report comes back proves nothing: it is free then because the node has
-            # released it and whatever runs next has not taken it yet.
-            await asyncio.sleep(0.3)
+            # Wait for the wave loop, not merely the earlier suspension report.
+            await asyncio.wait_for(waiting.wait(), timeout=10)
             assert tool._desks[run_id].is_open("a"), "the node is still suspended, so this is the state under test"
             assert not gate.locked(), "the wait is holding a dispatch slot no clock will ever release"
             await asyncio.wait_for(gate.acquire(), timeout=1)
@@ -14793,8 +14801,9 @@ async def test_a_seed_claimed_by_a_failed_attempt_is_released_for_the_next_mover
         def save(self, _history: Any) -> None:
             raise AssertionError("nothing should be saved")
 
-    alpha = _FakeExec(reply="alpha answer")
+    alpha = _GatedExec(hold={"g"}, reply="alpha answer")
     beta = _FakeExec(reply="beta answer")
+    failed_attempt_judged = asyncio.Event()
     nodes = [
         {
             "id": "r",
@@ -14832,6 +14841,7 @@ async def test_a_seed_claimed_by_a_failed_attempt_is_released_for_the_next_mover
             judged["r"] += 1
             if judged["r"] == 1:
                 return Verdict(accomplished=False, what_is_missing="a parser")
+            failed_attempt_judged.set()
         return Verdict(accomplished=True)
 
     async def _announce(run_id, node_id, report, origin, *, awaiting_decision, informational=False, output=None):
@@ -14851,7 +14861,7 @@ async def test_a_seed_claimed_by_a_failed_attempt_is_released_for_the_next_mover
         )
         desk.resolve(node_id, REASSIGN, "use the parser", agent="beta", expected_waiter=waiter, reassignment=plan)
 
-    result = await _run_graph(
+    run = asyncio.create_task(_run_graph(
         tmp_path,
         nodes,
         {"alpha": alpha, "beta": beta},
@@ -14861,7 +14871,18 @@ async def test_a_seed_claimed_by_a_failed_attempt_is_released_for_the_next_mover
         announce=_announce,
         builder=_backend_builder({"alpha": alpha, "beta": beta}),
         state_for=_state_for,
-    )
+    ))
+    try:
+        await asyncio.wait_for(failed_attempt_judged.wait(), timeout=10)
+        assert state.effective_nodes["s"].subagent == "beta"
+        alpha.releases.setdefault("g", asyncio.Event()).set()
+        result = await asyncio.wait_for(run, timeout=20)
+    finally:
+        alpha.releases.setdefault("g", asyncio.Event()).set()
+        if not run.done():
+            run.cancel()
+            with contextlib.suppress(BaseException):
+                await run
 
     assert [call["task_id"] for call in beta.calls] == ["s"], "the first mover never reached its backend"
     assert "<handover " in beta.calls[0]["prompt"], "the second mover claimed the released seed"
@@ -15326,6 +15347,8 @@ async def test_a_destination_binding_created_after_install_is_refused_before_dis
     state = ReassignmentState()
     in_judge = asyncio.Event()
     release_judge = asyncio.Event()
+    decision_ready = asyncio.Event()
+    decision = []
     judged = {"fix": 0}
     destination = transcript_path(tmp_path, "beta", "shared")
     foreign = (
@@ -15341,6 +15364,7 @@ async def test_a_destination_binding_created_after_install_is_refused_before_dis
             if judged["fix"] == 1:
                 return Verdict(accomplished=False, what_is_missing="a parser")
         if node.id == "old":
+            assert node.subagent == "alpha"
             in_judge.set()
             await release_judge.wait()
         return Verdict(accomplished=True)
@@ -15360,7 +15384,8 @@ async def test_a_destination_binding_created_after_install_is_refused_before_dis
             backends={"fix": beta, "old": beta},
             waiter=waiter,
         )
-        desk.resolve(node_id, REASSIGN, "use the parser", agent="beta", expected_waiter=waiter, reassignment=plan)
+        decision.append((node_id, waiter, plan))
+        decision_ready.set()
 
     async def _bind_after_install() -> None:
         # Holding the destination handle keeps the dispatch from reaching its
@@ -15386,6 +15411,9 @@ async def test_a_destination_binding_created_after_install_is_refused_before_dis
     )
     try:
         await asyncio.wait_for(in_judge.wait(), timeout=10)
+        await asyncio.wait_for(decision_ready.wait(), timeout=10)
+        node_id, waiter, plan = decision[0]
+        desk.resolve(node_id, REASSIGN, "use the parser", agent="beta", expected_waiter=waiter, reassignment=plan)
         await _wait_until(lambda: bool(state.pending_moves), timeout=10)
         release_judge.set()
         result = await asyncio.wait_for(run, timeout=20)
@@ -15811,10 +15839,13 @@ async def test_a_real_reassigned_run_reads_the_same_assignment_from_every_reader
             await _wait_until(
                 lambda: (
                     next(
-                        row
-                        for row in state_registry.list_instances(session_key)
-                        if row.get("kind") == "dag-node" and row.get("nodeId") == "fix"
-                    )["status"]
+                        (
+                            row.get("status")
+                            for row in state_registry.list_instances(session_key)
+                            if row.get("kind") == "dag-node" and row.get("nodeId") == "fix"
+                        ),
+                        None,
+                    )
                     == "completed"
                 ),
                 timeout=10,
