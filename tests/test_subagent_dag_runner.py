@@ -14149,11 +14149,22 @@ async def test_a_sibling_opens_the_destination_before_the_reassigned_node(tmp_pa
     desk = AdjudicationDesk()
     state = ReassignmentState()
     built: list[DagNodeSpec] = []
+    build_target = _backend_builder({"alpha": alpha, "beta": beta}, built)
+    release_dependency = asyncio.Event()
+    dependency_task = asyncio.get_running_loop().create_future()
     script = {"z": [Verdict(accomplished=False, what_is_missing="a parser"), Verdict(accomplished=True)]}
 
     async def _judge(*, node, **_kwargs):
+        if node.id == "g":
+            dependency_task.set_result(asyncio.current_task())
+            await release_dependency.wait()
         remaining = script.get(node.id)
         return remaining.pop(0) if remaining else Verdict(accomplished=True)
+
+    async def _build_after_dependency_settles(node):
+        release_dependency.set()
+        await (await dependency_task)
+        return await build_target(node)
 
     async def _announce(run_id, node_id, report, origin, *, awaiting_decision, informational=False, output=None):
         if not awaiting_decision:
@@ -14172,16 +14183,17 @@ async def test_a_sibling_opens_the_destination_before_the_reassigned_node(tmp_pa
         )
         desk.resolve(node_id, REASSIGN, "use the parser", agent="beta", expected_waiter=waiter, reassignment=plan)
 
-    result = await _run_graph(
-        tmp_path,
-        nodes,
-        {"alpha": alpha, "beta": beta},
-        state=state,
-        desk=desk,
-        judge=_judge,
-        announce=_announce,
-        builder=_backend_builder({"alpha": alpha, "beta": beta}, built),
-    )
+    async with asyncio.timeout(30):
+        result = await _run_graph(
+            tmp_path,
+            nodes,
+            {"alpha": alpha, "beta": beta},
+            state=state,
+            desk=desk,
+            judge=_judge,
+            announce=_announce,
+            builder=_build_after_dependency_settles,
+        )
 
     assert [call["task_id"] for call in beta.calls] == ["a", "z"]
     first, second = beta.calls
