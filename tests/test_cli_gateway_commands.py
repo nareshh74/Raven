@@ -18,13 +18,14 @@ from raven.config.loader import set_config_path
 runner = CliRunner()
 
 
-@pytest.mark.parametrize("outcome", ["success", "failure", "cancel", "start_failure"])
+@pytest.mark.parametrize("outcome", ["success", "sweep_failure", "failure", "cancel", "start_failure"])
 def test_watchdog_wraps_gateway_and_stops_on_every_exit(tmp_path, monkeypatch, outcome):
     import ast
     import asyncio
     from types import SimpleNamespace
-    from unittest.mock import Mock
+    from unittest.mock import AsyncMock, Mock
 
+    from raven.agent.subagent import instances
     from raven.cli import gateway_commands
     from raven.config.schema import GatewayConfig
     from raven.gateway import watchdog
@@ -43,6 +44,12 @@ def test_watchdog_wraps_gateway_and_stops_on_every_exit(tmp_path, monkeypatch, o
     monkeypatch.setattr(watchdog, "LoopWatchdog", factory)
     if outcome == "start_failure":
         factory.return_value.start.side_effect = RuntimeError("start failed")
+    registry = Mock()
+    registry.sweep_stale_running.return_value = 2 if outcome == "success" else 0
+    if outcome == "sweep_failure":
+        registry.sweep_stale_running.side_effect = RuntimeError("sweep failed")
+    monkeypatch.setattr(instances, "get_registry", lambda: registry)
+    logger = gateway_commands.logger.bind(watchdog_test=True)
 
     async def run():
         factory.return_value.start.assert_called_once()
@@ -56,7 +63,8 @@ def test_watchdog_wraps_gateway_and_stops_on_every_exit(tmp_path, monkeypatch, o
         "bounded_asyncio": SimpleNamespace(run=asyncio.run),
         "config": SimpleNamespace(gateway=GatewayConfig()),
         "log_path": tmp_path / "gateway.log",
-        "run": run,
+        "logger": logger,
+        "run": AsyncMock(side_effect=run),
     }
     harness = ast.FunctionDef(
         name="harness",
@@ -65,11 +73,33 @@ def test_watchdog_wraps_gateway_and_stops_on_every_exit(tmp_path, monkeypatch, o
         decorator_list=[],
     )
     exec(compile(ast.fix_missing_locations(ast.Module(body=[harness], type_ignores=[])), "<watchdog>", "exec"), namespace)
-    if outcome == "success":
-        namespace["harness"]()
-    else:
-        with pytest.raises(asyncio.CancelledError if outcome == "cancel" else RuntimeError):
+    records = []
+    sink = logger.add(
+        lambda message: records.append(message.record),
+        filter=lambda record: record["extra"].get("watchdog_test"),
+    )
+    try:
+        if outcome in {"success", "sweep_failure"}:
             namespace["harness"]()
+        else:
+            with pytest.raises(asyncio.CancelledError if outcome == "cancel" else RuntimeError):
+                namespace["harness"]()
+    finally:
+        logger.remove(sink)
+    if outcome != "start_failure":
+        namespace["run"].assert_awaited_once_with()
+    if outcome == "success":
+        (record,) = records
+        assert record["level"].name == "INFO"
+        assert record["message"] == "marked 2 stale running subagent rows interrupted"
+    if outcome == "sweep_failure":
+        (record,) = records
+        assert record["level"].name == "WARNING"
+        assert record["message"] == "stale subagent row sweep failed"
+        exception = record["exception"]
+        assert exception is not None
+        assert exception.value is registry.sweep_stale_running.side_effect
+        assert exception.traceback is not None
     factory.return_value.stop.assert_called_once()
     assert factory.call_args.args[1] == tmp_path / "gateway-hangs.log"
 
