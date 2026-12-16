@@ -1672,9 +1672,9 @@ def register(app: typer.Typer) -> None:  # noqa: C901 (cc 87: pre-existing, abov
 
                 swept = await asyncio.to_thread(get_registry().sweep_stale_running)
                 if swept:
-                    _logger.info("marked {} stale running subagent rows interrupted", swept)
+                    logger.info("marked {} stale running subagent rows interrupted", swept)
             except Exception:
-                _logger.warning("stale subagent row sweep failed", exc_info=True)
+                logger.opt(exception=True).warning("stale subagent row sweep failed")
             await run()
 
         try:
