@@ -18415,6 +18415,60 @@ async def test_flush_completed_times_out_waiting_for_index_guard(monkeypatch: py
         stop()
 
 
+async def test_flush_timeout_keeps_guard_until_atomic_writer_finishes(tmp_path, monkeypatch) -> None:
+    import threading
+
+    from raven.agent.subagent import dag_runner as runner_mod
+    from raven.agent.subagent import prompt_backend
+    from raven.agent.subagent.dag_store import index_guard
+
+    root = tmp_path / "history"
+    out = root / "nodes"
+    out.mkdir(parents=True)
+    (out / "n1.out.md").write_text("done", encoding="utf-8")
+    (root / "nodes.json").write_text(
+        json.dumps({"nodes": {"n1": {"kind": "dag", "run_id": "r", "status": "running"}}, "runs": []}),
+        encoding="utf-8",
+    )
+    store = DagRunStore(prompt_backend.LocalFileBackend(), str(root / "mas_dag"), "r", str(out), str(root))
+    started, release = threading.Event(), threading.Event()
+    replace = prompt_backend.atomic_replace
+
+    def blocked_replace(*args, **kwargs):
+        started.set()
+        if not release.wait(5):
+            raise TimeoutError("Test did not release the atomic writer")
+        return replace(*args, **kwargs)
+
+    monkeypatch.setattr(prompt_backend, "atomic_replace", blocked_replace)
+    monkeypatch.setattr(runner_mod, "_REGISTRY_WRITE_TIMEOUT_S", 0.05)
+    flush = asyncio.create_task(runner_mod._flush_completed(store, "n1"))
+    entered = asyncio.Event()
+
+    async def newer_receipt():
+        async with index_guard(store.registry_root):
+            entered.set()
+            data = json.loads((root / "nodes.json").read_text(encoding="utf-8"))
+            data["nodes"]["n1"]["resume"] = {"done": True}
+            (root / "nodes.json").write_text(json.dumps(data), encoding="utf-8")
+
+    newer = None
+    try:
+        assert await asyncio.to_thread(started.wait, 2)
+        newer = asyncio.create_task(newer_receipt())
+        await asyncio.sleep(0.15)
+        assert not entered.is_set(), "Timeout released the guard while the stale writer was still running"
+        flush.cancel()
+        await asyncio.sleep(0)
+        assert not entered.is_set(), "A second cancellation released the live writer"
+    finally:
+        release.set()
+        await asyncio.gather(flush, *([newer] if newer else []), return_exceptions=True)
+    data = json.loads((root / "nodes.json").read_text(encoding="utf-8"))
+    assert data["nodes"]["n1"]["status"] == "completed"
+    assert data["nodes"]["n1"]["resume"] == {"done": True}
+
+
 @pytest.mark.parametrize("blocked", ["judge", "bookkeeping"])
 async def test_restart_records_only_unjudged_nodes_as_interrupted(blocked, monkeypatch) -> None:
     from raven.agent.subagent import dag_runner as runner_mod

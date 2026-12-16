@@ -82,17 +82,28 @@ def _restart_cut(entry: dict[str, Any], meta: dict[str, Any]) -> bool:
     if entry.get("status") == "running":
         return True  # a hard kill: the claim was never closed
     ending = entry.get("ending") or meta.get("ending")
-    return entry.get("status") == "cancelled" and isinstance(ending, dict) and ending.get("cause") == "gateway_restart"
+    # "skipped" is how recovery marks a never-dispatched node; it stays retryable until acknowledged.
+    return entry.get("status") in ("cancelled", "skipped") and isinstance(ending, dict) \
+        and ending.get("cause") == "gateway_restart"
 
 
 def _stored_child_wakes(session: Any) -> set[str]:
-    """The parent runner files its inbound runtime message before model work."""
-    return {
-        hashlib.sha256(text.encode()).hexdigest()
-        for row in session.messages
-        if row.get("role") == "user" and row.get("origin") == Origin.SUBAGENT
-        and isinstance(text := row.get("content"), str) and text.startswith(_CHILD_WAKE)
-    }
+    """A saved inbound wake is consumed only once its own durable assistant reply follows it."""
+    consumed = set()
+    replied = broken = False
+    for row in reversed(session.messages):
+        if row.get("role") == "user":
+            text = row.get("content")
+            if replied and not broken and row.get("origin") == Origin.SUBAGENT \
+                    and isinstance(text, str) and text.startswith(_CHILD_WAKE):
+                consumed.add(hashlib.sha256(text.encode()).hexdigest())
+            replied = broken = False
+        elif row.get("role") == "assistant":
+            if row.get("turn_ended"):
+                broken = broken or not replied  # text before a notice (a streamed partial) never completed; a later reply did
+            elif row.get("content") and not row.get("tool_calls") and not broken:
+                replied = True
+    return consumed
 
 
 def ephemeral_lane() -> bool:
@@ -503,14 +514,30 @@ class ActiveTurnStore:
 
     def _child_candidates(self, root: Path, live_runs: set[str]) -> dict[str, Any] | None:
         """Reconcile the registry's run-wide claims with per-node evidence of execution."""
+        from raven.acp_client import remote_runs
+
         registry = _read_json(root / "nodes.json")
         nodes = registry.get("nodes") if isinstance(registry.get("nodes"), dict) else {}
+        remote_tasks = {run.task_id for run in remote_runs.pending()}
         out_dir = nodes_root_in(root)
         now = time.time() * 1000
         interrupted, completed, pending, targets = {}, {}, {}, {}
         manifests, graphs = {}, {}
+        unfinished_runs: set[str] = set()
+        changed = False
+        # A summary written by a restart cancel is not delivery: it stays retryable until acknowledged.
+        finalized = {r.get("run_id") for r in registry.get("runs") or [] if isinstance(r, dict) and "summary" in r
+                     and (r.get("ending") or {}).get("cause") != "gateway_restart"}
+        by_run: dict[Any, list[str]] = {}
+        for entry in nodes.values():
+            if isinstance(entry, dict) and entry.get("run_id"):
+                by_run.setdefault(entry["run_id"], []).append(entry.get("status"))
+        # Crash after the last node flushed but before _finalize: every claim is completed, the run row has no summary.
+        unfinalized = {rid for rid, st in by_run.items() if rid not in finalized and set(st) == {"completed"}}
         for nid, entry in nodes.items():
             if not isinstance(entry, dict) or (rid := entry.get("run_id")) in live_runs:
+                continue
+            if not rid and nid in remote_tasks:
                 continue
             meta = _read_json(out_dir / f"{nid}.meta.json")
             cut = _restart_cut(entry, meta)
@@ -530,9 +557,10 @@ class ActiveTurnStore:
             started = entry.get("started_at_ms") or entry.get("ended_at_ms")
             owed = (cut and not receipt.get("done") and not receipt.get("quarantined")
                     and isinstance(started, (int, float)) and now - started <= _CHILD_TTL * 1000)
-            began = (meta or entry.get("dispatched") or reported.get("started_at")
-                     or reported.get("status") == "running" or (out_dir / f"{nid}.prompt.md").is_file())
-            if status == "completed" or (cut and (has_output or reported.get("status") == "completed")):
+            began = (meta or has_output or entry.get("dispatched") or reported.get("started_at")
+                     or reported.get("status") in ("running", "completed")
+                     or (out_dir / f"{nid}.prompt.md").is_file())
+            if status == "completed":
                 completed[nid] = (rid, str(output) if has_output else None)
             elif ((status == "running" and not began and (reported.get("status") == "pending" or spec is not None))
                   or (status == "skipped" and (entry.get("ending") or {}).get("cause") == "gateway_restart"
@@ -547,10 +575,24 @@ class ActiveTurnStore:
                 }
             if owed:
                 targets[nid] = rid
+            elif (status == "completed" and rid in unfinalized and not receipt.get("done")
+                  and not receipt.get("quarantined")
+                  and isinstance(ended := entry.get("ended_at_ms") or started, (int, float))
+                  and now - ended <= _CHILD_TTL * 1000):
+                targets[nid] = rid
+                unfinished_runs.add(rid)
+            if rid and status == "running":
+                entry.update(status="skipped" if nid in pending else "cancelled", dispatched=bool(began),
+                             ending={"kind": "cancelled", "cause": "gateway_restart"})
+                changed = True
+        if changed:
+            with self._lock:
+                self._check_owner()
+                atomic_replace(root / "nodes.json", json.dumps(registry, ensure_ascii=False, indent=2))
         if not targets:
             return None
         runs = set(targets.values()) - {None}
-        return {"targets": list(targets), "interrupted": interrupted,
+        return {"unfinished_runs": sorted(unfinished_runs), "targets": list(targets), "interrupted": interrupted,
                 "completed": {nid: path for nid, (rid, path) in completed.items() if rid in runs or nid in targets},
                 "pending": [nid for nid, rid in pending.items() if rid in runs]}
 
@@ -588,7 +630,7 @@ class ActiveTurnStore:
             return text, len(claimed)
 
     def _child_done(self, root: Path, key: str, consumed: set[str]) -> None:
-        """Acknowledge persisted parent messages, including across interrupted receipt writes."""
+        """Acknowledge durable parent replies, including across interrupted receipt writes."""
         if not consumed:
             return
         with self._lock:
@@ -630,6 +672,9 @@ class ActiveTurnStore:
             for nid, meta in found["interrupted"].items():
                 lines.append(f"- {nid}: agent={meta.get('agent') or '?'} handle={meta.get('handle') or '-'} "
                              f"cwd={meta.get('working_directory') or '-'} task={meta.get('task_summary') or '-'}")
+        if found.get("unfinished_runs"):
+            lines.append("Every node of DAG run(s) " + ", ".join(found["unfinished_runs"]) + " completed before the "
+                         "restart, but the run was never finalized or delivered to you.")
         if found["completed"]:
             lines.append("Completed before the restart:")
             lines += [f"- {nid}: {path}" if path else f"- {nid}" for nid, path in found["completed"].items()]

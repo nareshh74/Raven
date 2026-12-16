@@ -3631,13 +3631,13 @@ async def _run_group(
                 pool_leases=pool_leases,
                 pool_acquire=pool_acquire,
             )
+            if status[nid] == "completed":
+                await _flush_completed(store, nid)
         finally:
             if unsettled is not None:
                 unsettled.discard(nid)
             if settled is not None:
                 settled.set()
-        if status[nid] == "completed":
-            await _flush_completed(store, nid)
 
 
 async def _write_node_transcript(store: DagRunStore, node_id: str, did: Any, attempt: int = 1) -> None:

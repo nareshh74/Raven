@@ -6725,6 +6725,21 @@ async def test_cancel_all_tells_every_parent_why(tmp_path, monkeypatch):
     assert mgr._cancel_reasons == {}
 
 
+async def test_restart_cancel_all_persists_the_cause_recovery_reads(tmp_path, monkeypatch):
+    mgr, backend, _ = _cancel_harness(tmp_path, monkeypatch)
+    task_id = await _spawn_and_wait(mgr, backend)
+
+    await mgr.cancel_all(reason="reload", restart=True)
+
+    import json
+
+    from raven.agent.subagent.history import session_history_root
+
+    reg = json.loads((session_history_root(mgr.session_dir_for("tui:s1")) / "nodes.json").read_text("utf-8"))
+    entry = reg["nodes"][task_id]
+    assert entry["status"] == "cancelled" and entry["ending"]["cause"] == "gateway_restart"
+
+
 async def test_a_bare_task_cancel_still_announces_with_no_stated_reason(tmp_path, monkeypatch):
     """A cancellation that reaches the run without passing through a cancel
     method -- its parent task torn down, a caller holding the task itself --

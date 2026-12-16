@@ -4432,6 +4432,55 @@ async def test_a_handle_resumes_the_same_session(tmp_path: Path) -> None:
     await backend.run("two", task_id="t2", workspace=tmp_path, session_key="s", instance="work", executor=None)
 
 
+@pytest.mark.parametrize("failure", ["empty_turn", "prompt", "settle"])
+async def test_a_definitively_failed_first_turn_unbinds_its_session(tmp_path: Path, monkeypatch, failure) -> None:
+    cfg = stub_config("a", mode="empty_turn" if failure == "empty_turn" else "ok")
+    registry = InstanceRegistry(path=tmp_path / "instances.json")
+    backend = AcpAgentBackend(
+        name="a", command=cfg.command, env=dict(cfg.env),
+        snapshot=_snapshot("a", cfg, can_resume=True, can_load=True), registry=registry,
+    )
+    if failure == "settle":
+        async def refused(*args, **kwargs):
+            raise AcpEmptyTurnError("Definitive session setup failure")
+
+        monkeypatch.setattr(backend, "_settle_session", refused)
+    elif failure == "prompt":
+        from raven.acp_client.client import AcpClient
+
+        request = AcpClient.request
+
+        async def refused(client, method, *args, **kwargs):
+            if method == "session/prompt":
+                raise AcpEmptyTurnError("Definitive prompt refusal")
+            return await request(client, method, *args, **kwargs)
+
+        monkeypatch.setattr(AcpClient, "request", refused)
+    with pytest.raises(AcpEmptyTurnError):
+        await backend.run("one", task_id="t1", workspace=tmp_path, session_key="s", instance="work", executor=None)
+    assert await registry.lookup("s", "a", "work", kind="acp") is None
+    persisted = InstanceRegistry(path=registry._path)
+    assert await persisted.lookup("s", "a", "work", kind="acp") is None
+
+
+async def test_cancelled_session_setup_keeps_early_binding(tmp_path: Path, monkeypatch) -> None:
+    cfg = stub_config("a")
+    registry = InstanceRegistry(path=tmp_path / "instances.json")
+    backend = AcpAgentBackend(
+        name="a", command=cfg.command, env=dict(cfg.env),
+        snapshot=_snapshot("a", cfg, can_resume=True, can_load=True), registry=registry,
+    )
+
+    async def interrupted(client, session_id, **kwargs):
+        assert await registry.lookup("s", "a", "work", kind="acp") == session_id
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(backend, "_settle_session", interrupted)
+    with pytest.raises(asyncio.CancelledError):
+        await backend.run("one", task_id="t1", workspace=tmp_path, session_key="s", instance="work", executor=None)
+    assert await InstanceRegistry(path=registry._path).lookup("s", "a", "work", kind="acp") is not None
+
+
 async def test_an_interrupted_first_turn_still_binds_its_session(tmp_path: Path) -> None:
     """Ctrl+C on the first turn must not cost the instance its session.
 
@@ -4762,7 +4811,7 @@ async def test_any_other_refusal_of_a_load_still_starts_a_fresh_session(
 
     assert opened == ("fresh-session", False)
     assert methods == ["session/load", "session/new"]
-    assert bound is None
+    assert bound == "fresh-session"
 
 
 async def _open_resume_only(
@@ -4837,14 +4886,14 @@ async def test_a_session_this_connection_already_serves_is_not_resumed_again(tmp
 
 async def test_a_refused_resume_starts_a_fresh_session_like_a_refused_load(tmp_path: Path) -> None:
     """An id the agent no longer has is the same stale binding a pruned load is,
-    and gets the same recovery: a fresh session now, the binding dropped."""
+    and gets the same recovery: a fresh session now, with its early binding."""
     refusal = AcpRemoteError("session/resume", -32602, "Invalid params: session is not resumable: held-session")
 
     opened, calls, bound = await _open_resume_only(tmp_path, refusal=refusal)
 
     assert opened == ("fresh-session", False)
     assert [method for method, _params in calls] == ["session/resume", "session/new"]
-    assert bound is None
+    assert bound == "fresh-session"
 
 
 async def test_a_session_the_process_holds_but_this_connection_did_not_open_is_kept(tmp_path: Path) -> None:

@@ -35,7 +35,18 @@ class LocalFileBackend:
     async def write_file_atomic(self, path: str, data: bytes) -> None:
         p = Path(path)
         p.parent.mkdir(parents=True, exist_ok=True)
-        await asyncio.to_thread(atomic_replace, p, data.decode("utf-8"), newline="")
+        writer = asyncio.create_task(asyncio.to_thread(atomic_replace, p, data.decode("utf-8"), newline=""))
+        try:
+            await asyncio.shield(writer)
+        except asyncio.CancelledError:
+            # A thread cannot be cancelled: keep the caller's registry guard until it stops writing.
+            while not writer.done():
+                try:
+                    await asyncio.shield(writer)
+                except asyncio.CancelledError:
+                    continue
+            writer.result()
+            raise
 
     async def file_exists(self, path: str) -> bool:
         # `is_file`, not `exists`: every caller is asking whether there is a file

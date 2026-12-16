@@ -873,6 +873,8 @@ class DagRunStore:
         ended_at = int(time.time() * 1000)
         for node_id, outcome in status.items():
             entry = registry["nodes"].get(node_id) or {"kind": "dag", "run_id": self.run_id}
+            if entry.get("status") == "completed" and outcome != "completed":
+                continue  # a stale/provisional write must not undo durable completion
             registry["nodes"][node_id] = {
                 **entry,
                 "status": outcome,
