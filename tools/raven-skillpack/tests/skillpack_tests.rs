@@ -1659,6 +1659,103 @@ fn test_track_b_fts_prompt_hook_cache_and_turn_disambiguation() {
 }
 
 #[test]
+fn test_native_skill_calls_verify_reads_only_after_success() {
+    let tmp = tempdir().unwrap();
+    let (release, db) = build_fixture_release(tmp.path());
+    let directory = tmp.path().join("coding/ship");
+    for (runtime, event, result) in [
+        (
+            "claude",
+            "PostToolUse",
+            json!({"tool_response":{"success":true}}),
+        ),
+        (
+            "codex",
+            "PostToolUse",
+            json!({"tool_response":"Skill body."}),
+        ),
+        (
+            "copilot",
+            "postToolUse",
+            json!({"toolResult":{"resultType":"success"}}),
+        ),
+        (
+            "opencode",
+            "tool.execute.after",
+            json!({"output":{"output":"Skill body.","metadata":{"exit":0,"directory":directory}}}),
+        ),
+        (
+            "hermes",
+            "post_tool_call",
+            json!({"extra":{"status":"ok","result":json!({"skill_dir":directory}).to_string()}}),
+        ),
+    ] {
+        for tool in ["Skill", "skill", "read_skill"] {
+            let session = format!("{runtime}-{tool}");
+            let mut payload = json!({
+                "sessionID":session, "session_id":session, "cwd":tmp.path(),
+                "tool":tool, "tool_name":tool, "args":{"skill":"ship"},
+                "tool_input":{"skill":"ship"}
+            });
+            payload
+                .as_object_mut()
+                .unwrap()
+                .extend(result.as_object().unwrap().clone());
+            let mut failed = payload.clone();
+            failed["session_id"] = json!(format!("{session}-failed"));
+            failed["sessionID"] = failed["session_id"].clone();
+            failed["error"] = json!("Error: skill lookup failed");
+            handle_hook(
+                runtime,
+                event,
+                &failed.to_string(),
+                &release,
+                &db,
+                &HookOptions::default(),
+            )
+            .unwrap();
+            assert!(Ledger::open(&db)
+                .unwrap()
+                .list_residency(runtime, &format!("{session}-failed"))
+                .unwrap()
+                .is_empty());
+
+            handle_hook(
+                runtime,
+                event,
+                &payload.to_string(),
+                &release,
+                &db,
+                &HookOptions::default(),
+            )
+            .unwrap();
+            handle_hook(
+                runtime,
+                event,
+                &payload.to_string(),
+                &release,
+                &db,
+                &HookOptions::default(),
+            )
+            .unwrap();
+            let rows = Ledger::open(&db)
+                .unwrap()
+                .list_residency(runtime, &session)
+                .unwrap();
+            assert_eq!(rows.len(), 1, "{runtime} {tool}");
+            assert!(rows[0].refs_read.contains(&"SKILL.md".to_string()));
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            let count: i64 = conn.query_row(
+                "SELECT count(*) FROM skill_telemetry WHERE session_id=?1 AND event_name='verified_read'
+                 AND decision='skill_tool' AND ref_path='SKILL.md'",
+                [session], |row| row.get(0),
+            ).unwrap();
+            assert_eq!(count, 1, "{runtime} {tool}");
+        }
+    }
+}
+
+#[test]
 fn test_track_b_all_harnesses_verify_manual_and_reference_reads() {
     let tmp = tempdir().unwrap();
     let (release, db) = build_fixture_release(tmp.path());
@@ -1688,6 +1785,11 @@ fn test_track_b_all_harnesses_verify_manual_and_reference_reads() {
             "post_tool_call",
             json!({"extra":{"status":"ok","result":"{\"exit_code\":0}"}}),
         ),
+        (
+            "opencode",
+            "tool.execute.after",
+            json!({"output":{"output":"Skill body.","metadata":{"exit":0}}}),
+        ),
     ] {
         for path in [
             tmp.path().join("coding/ship/SKILL.md"),
@@ -1709,6 +1811,7 @@ fn test_track_b_all_harnesses_verify_manual_and_reference_reads() {
             )
             .unwrap();
         }
+
         let rows = Ledger::open(&db)
             .unwrap()
             .list_residency(runtime, runtime)
@@ -1724,7 +1827,222 @@ fn test_track_b_all_harnesses_verify_manual_and_reference_reads() {
                 .contains(&"references/pr-checklist.md".to_string()),
             "{runtime}"
         );
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT decision FROM skill_telemetry WHERE runtime=?1 AND session_id=?1
+             AND event_name='verified_read' ORDER BY id",
+        ).unwrap();
+        let decisions = stmt.query_map([runtime], |row| row.get::<_, String>(0))
+            .unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap();
+        assert_eq!(decisions, ["read", "read_ref"], "{runtime}");
     }
+}
+
+#[test]
+fn test_hermes_skill_view_reference_without_skill_directory() {
+    use raven_skillpack::catalog::{default_roots, reindex};
+    let tmp = tempdir().unwrap();
+    let (release, db) = build_fixture_release(tmp.path());
+    let extra = tmp.path().join("extra");
+    fs::create_dir_all(extra.join("reference-reader/references")).unwrap();
+    fs::write(extra.join("reference-reader/SKILL.md"),
+        "---\nname: reference-reader\ndescription: Read references\n---\n# Reference reader\n").unwrap();
+    fs::write(extra.join("reference-reader/references/guide.md"), "# Guide\n").unwrap();
+    let dirs = vec![extra.to_string_lossy().to_string()];
+    reindex(&db, &default_roots(&tmp.path().join("home"), tmp.path(), "hermes", &dirs)).unwrap();
+    let opts = HookOptions { extra_dirs: dirs, ..HookOptions::default() };
+    let mut payload = json!({
+        "session_id":"hermes-reference","turn_id":"reference-turn","cwd":tmp.path(),
+        "tool_name":"skill_view","tool_input":{"name":"reference-reader","file_path":"references/guide.md"},
+        "extra":{"status":"ok","result":json!({
+            "success":true,"name":"reference-reader","file":"references/guide.md",
+            "content":"# Guide\n","file_type":".md"
+        }).to_string()}
+    });
+    for _ in 0..2 {
+        handle_hook("hermes", "post_tool_call", &payload.to_string(), &release, &db, &opts).unwrap();
+    }
+    let rows = Ledger::open(&db).unwrap().list_residency("hermes", "hermes-reference").unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].refs_read, vec!["references/guide.md"]);
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    let count: i64 = conn.query_row(
+        "SELECT count(*) FROM skill_telemetry WHERE session_id='hermes-reference' AND event_name='verified_read'",
+        [], |row| row.get(0),
+    ).unwrap();
+    assert_eq!(count, 1);
+    payload["tool_input"]["file_path"] = json!("SKILL.md");
+    payload["extra"]["result"] = json!(json!({"success":true,"name":"reference-reader"}).to_string());
+    handle_hook("hermes", "post_tool_call", &payload.to_string(), &release, &db, &opts).unwrap();
+    payload["tool_name"] = json!("Read");
+    payload["tool_input"] = json!({"file_path":extra.join("reference-reader/SKILL.md")});
+    handle_hook("hermes", "post_tool_call", &payload.to_string(), &release, &db, &opts).unwrap();
+    let count: i64 = conn.query_row(
+        "SELECT count(*) FROM skill_telemetry WHERE session_id='hermes-reference' AND event_name='verified_read'",
+        [], |row| row.get(0),
+    ).unwrap();
+    assert_eq!(count, 3, "distinct reference paths and delivery kinds must survive");
+    let mut stmt = conn.prepare(
+        "SELECT decision,ref_path FROM skill_telemetry
+         WHERE session_id='hermes-reference' AND event_name='verified_read' ORDER BY id"
+    ).unwrap();
+    let evidence = stmt.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))
+        .unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap();
+    assert_eq!(evidence, vec![
+        ("read_ref".to_string(), "references/guide.md".to_string()),
+        ("skill_tool".to_string(), "SKILL.md".to_string()),
+        ("read".to_string(), "SKILL.md".to_string()),
+    ]);
+    payload["session_id"] = json!("hermes-escape");
+    payload["tool_name"] = json!("skill_view");
+    payload["tool_input"] = json!({
+        "name":"reference-reader","file_path":tmp.path().join("coding/ship/references/pr-checklist.md")
+    });
+    handle_hook("hermes", "post_tool_call", &payload.to_string(), &release, &db, &opts).unwrap();
+    assert!(Ledger::open(&db).unwrap().list_residency("hermes", "hermes-escape").unwrap().is_empty());
+
+    let copy_root = tmp.path().join("copies");
+    fs::create_dir_all(copy_root.join("reference-reader/references")).unwrap();
+    for file in ["SKILL.md", "references/guide.md"] {
+        fs::copy(extra.join("reference-reader").join(file), copy_root.join("reference-reader").join(file)).unwrap();
+    }
+    let mut opts = opts;
+    opts.extra_dirs.push(copy_root.to_string_lossy().to_string());
+    reindex(&db, &default_roots(&tmp.path().join("home"), tmp.path(), "hermes", &opts.extra_dirs)).unwrap();
+    payload["session_id"] = json!("hermes-ambiguous");
+    payload["tool_input"]["file_path"] = json!("references/guide.md");
+    handle_hook("hermes", "post_tool_call", &payload.to_string(), &release, &db, &opts).unwrap();
+    assert!(Ledger::open(&db).unwrap().list_residency("hermes", "hermes-ambiguous").unwrap().is_empty());
+}
+
+#[test]
+fn test_telemetry_reference_migration_preserves_existing_rows() {
+    let tmp = tempdir().unwrap();
+    let (_, db) = build_fixture_release(tmp.path());
+    Ledger::open(&db).unwrap().telemetry(
+        "copilot", "legacy", "turn", "verified_read", "ship", "read", None, 0.0, "ok"
+    ).unwrap();
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    conn.execute("DROP INDEX skill_telemetry_verified_read_call_identity", []).unwrap();
+    conn.execute("ALTER TABLE skill_telemetry DROP COLUMN call_id", []).unwrap();
+    Ledger::open_hook(&db).unwrap();
+    let mut stmt = conn.prepare("PRAGMA table_info(skill_telemetry)").unwrap();
+    let columns = stmt.query_map([], |row| row.get::<_, String>(1)).unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>().unwrap();
+    assert!(!columns.iter().any(|column| column == "call_id"), "hooks must not migrate");
+    drop(stmt);
+    for _ in 0..2 {
+        Ledger::open(&db).unwrap();
+    }
+    let legacy: (String, String, String) = conn.query_row(
+        "SELECT decision,ref_path,call_id FROM skill_telemetry WHERE session_id='legacy'",
+        [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    ).unwrap();
+    assert_eq!(legacy, ("read".to_string(), String::new(), String::new()));
+    let version: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0)).unwrap();
+    assert_eq!(version, 1);
+    let ledger = Ledger::open_hook(&db).unwrap();
+    for reference in ["SKILL.md", "SKILL.md", "references/guide.md"] {
+        ledger.telemetry_with_ref(
+            "copilot", "migrated", "turn", "verified_read", "ship", "read", None, 0.0, "ok", reference, ""
+        ).unwrap();
+    }
+    let count: i64 = conn.query_row(
+        "SELECT count(*) FROM skill_telemetry WHERE session_id='migrated' AND decision='read'",
+        [], |row| row.get(0),
+    ).unwrap();
+    assert_eq!(count, 2);
+}
+
+#[test]
+fn test_opencode_post_tool_call_ids_and_unverified_failures() {
+    let tmp = tempdir().unwrap();
+    let (release, db) = build_fixture_release(tmp.path());
+    let mut payload = json!({
+        "sessionID": "opencode", "turn_id": "same-turn", "cwd": tmp.path(), "tool": "read",
+        "args": {"file_path": tmp.path().join("coding/ship/SKILL.md")},
+        "output": {"output": "Skill body.", "metadata": {"exit": 0}}
+    });
+    for (session, call_id, metadata) in [
+        ("opencode", "call-1", json!({"exit": 0})),
+        ("opencode", "call-1", json!({"exit": 0})),
+        ("opencode", "call-2", json!({"exit": 0})),
+        ("failed", "call-3", json!({"error": "read failed"})),
+    ] {
+        payload["sessionID"] = json!(session);
+        payload["callID"] = json!(call_id);
+        payload["output"]["metadata"] = metadata;
+        handle_hook("opencode", "tool.execute.after", &payload.to_string(), &release, &db,
+                    &HookOptions::default()).unwrap();
+    }
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    let mut stmt = conn.prepare(
+        "SELECT call_id FROM skill_telemetry WHERE event_name='verified_read' ORDER BY call_id"
+    ).unwrap();
+    let calls = stmt.query_map([], |row| row.get::<_, String>(0)).unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>().unwrap();
+    assert_eq!(calls, ["call-1", "call-2"]);
+    let status: String = conn.query_row(
+        "SELECT status FROM skill_telemetry WHERE session_id='failed' AND event_name='tool.execute.after'",
+        [], |row| row.get(0),
+    ).unwrap();
+    assert_eq!(status, "unverified");
+    assert!(Ledger::open(&db).unwrap().list_residency("opencode", "failed").unwrap().is_empty());
+}
+
+#[test]
+fn test_read_failure_envelopes_do_not_mark_skills_verified() {
+    let tmp = tempdir().unwrap();
+    let (release, db) = build_fixture_release(tmp.path());
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    let markdown = "# Skill manual\nUse the word \"error\" when reporting a failure.";
+    for (session, runtime, event, result, verified) in [
+        ("truncated", "opencode", "tool.execute.after",
+         json!({"output":{"output":markdown,"metadata":{"exit":0,"truncated":true}}}), false),
+        ("json-error", "codex", "PostToolUse",
+         json!({"tool_response":"{\"error\":\"example\"}"}), true),
+        ("json-exit", "copilot", "postToolUse",
+         json!({"toolResult":{"resultType":"success","textResultForLlm":"{\"exit_code\":1}"}}), true),
+        ("markdown", "copilot", "postToolUse",
+         json!({"toolResult":{"resultType":"success","textResultForLlm":markdown}}), true),
+    ] {
+        let mut payload = json!({
+            "session_id": session, "tool_name": "Read",
+            "tool_input": {"file_path": tmp.path().join("coding/ship/SKILL.md")},
+        });
+        payload.as_object_mut().unwrap().extend(result.as_object().unwrap().clone());
+        handle_hook(runtime, event, &payload.to_string(), &release, &db, &HookOptions::default())
+            .unwrap();
+
+        let status: String = conn.query_row(
+            "SELECT status FROM skill_telemetry WHERE session_id=?1 AND event_name=?2",
+            [session, event], |row| row.get(0),
+        ).unwrap();
+        let reads: i64 = conn.query_row(
+            "SELECT count(*) FROM skill_telemetry WHERE session_id=?1 AND event_name='verified_read'",
+            [session], |row| row.get(0),
+        ).unwrap();
+        assert_eq!((status.as_str(), reads), if verified { ("ok", 1) } else { ("unverified", 0) }, "{session}");
+    }
+}
+
+#[test]
+fn test_native_skill_read_rejects_ambiguous_ids() {
+    let tmp = tempdir().unwrap();
+    let (release, db) = build_fixture_release(tmp.path());
+    let mut manifest = raven_skillpack::router::load_release_manifest(&release).unwrap();
+    let mut duplicate = manifest.skills.iter().find(|skill| skill.id == "ship").unwrap().clone();
+    let directory = tmp.path().join("duplicate/ship");
+    fs::create_dir_all(&directory).unwrap();
+    fs::write(directory.join("SKILL.md"), "# Different ship skill").unwrap();
+    duplicate.source_dir = directory.to_string_lossy().to_string();
+    duplicate.skill_md_path = directory.join("SKILL.md").to_string_lossy().to_string();
+    manifest.skills.push(duplicate);
+    raven_skillpack::read_tracking::mark_verified_read(
+        "copilot", "ambiguous", "turn", "", "Skill", Some(&json!({"skill":"ship"})),
+        &json!({"cwd":tmp.path()}), &manifest, &db, &[],
+    ).unwrap();
+    assert!(Ledger::open(&db).unwrap().list_residency("copilot", "ambiguous").unwrap().is_empty());
 }
 
 #[test]

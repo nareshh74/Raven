@@ -502,10 +502,11 @@ class SkillRouter:
 
         # Precompute BM25F field term frequencies, average field lengths, and corpus IDF.
         self._doc_count = len(snapshot.skills)
-        self._field_tfs: list[dict[str, dict[str, int]]] = []
-        self._field_lens: list[dict[str, int]] = []
+        field_tfs: list[dict[str, dict[str, int]]] = []
+        field_lens: list[dict[str, int]] = []
+        self._term_scores: list[dict[str, float]] = []
         self._doc_token_sets: list[frozenset[str]] = []
-        self._avg_field_len: dict[str, float] = {}
+        self._normalized_names = tuple(_normalize_phrase(skill.name) for skill in snapshot.skills)
         self._idf: dict[str, float] = {}
 
         field_len_totals: dict[str, int] = {f: 0 for f in FIELD_WEIGHTS}
@@ -526,24 +527,36 @@ class SkillRouter:
                 tf_by_field[fname] = counts
             for t in doc_terms:
                 df[t] = df.get(t, 0) + 1
-            self._field_tfs.append(tf_by_field)
-            self._field_lens.append(len_by_field)
+            field_tfs.append(tf_by_field)
+            field_lens.append(len_by_field)
             self._doc_token_sets.append(frozenset(doc_terms))
 
         n = max(1, self._doc_count)
-        for fname, total in field_len_totals.items():
-            self._avg_field_len[fname] = (total / n) if total > 0 else 1.0
+        avg_field_len = {fname: total / n if total else 1.0 for fname, total in field_len_totals.items()}
 
         for term, freq in df.items():
             # Standard Robertson-Sparck Jones IDF with +1 smoothing so rare terms stay positive.
             self._idf[term] = math.log(1.0 + (n - freq + 0.5) / (freq + 0.5))
 
+        for tf_by_field, len_by_field in zip(field_tfs, field_lens):
+            weighted_tfs: dict[str, float] = {}
+            for fname, weight in FIELD_WEIGHTS.items():
+                counts = tf_by_field[fname]
+                if not counts:
+                    continue
+                norm = 1.0 - self._b + self._b * (len_by_field[fname] / avg_field_len[fname])
+                for term, tf in counts.items():
+                    weighted_tfs[term] = weighted_tfs.get(term, 0.0) + weight * (tf / norm)
+            self._term_scores.append({
+                term: self._idf[term] * (tf / (self._k1 + tf))
+                for term, tf in weighted_tfs.items() if tf > 0.0
+            })
+
     def _bm25f_score(self, doc_idx: int, query_terms: Sequence[str]) -> tuple[float, int, float]:
         """Return ``(score, distinct_hits, covered_idf_ratio)`` for ``doc_idx``."""
         if not query_terms:
             return 0.0, 0, 0.0
-        tf_by_field = self._field_tfs[doc_idx]
-        len_by_field = self._field_lens[doc_idx]
+        term_scores = self._term_scores[doc_idx]
         score = 0.0
         distinct_hits = 0
         covered_idf = 0.0
@@ -556,19 +569,10 @@ class SkillRouter:
             seen_terms.add(term)
             idf = self._idf.get(term, 0.0)
             total_idf += idf if idf > 0.0 else 0.5
-            weighted_tf = 0.0
-            for fname, weight in FIELD_WEIGHTS.items():
-                tf = tf_by_field[fname].get(term, 0)
-                if tf == 0:
-                    continue
-                avg_len = self._avg_field_len[fname]
-                dl = len_by_field[fname]
-                norm = 1.0 - self._b + self._b * (dl / avg_len)
-                weighted_tf += weight * (tf / norm)
-            if weighted_tf > 0.0:
+            if (term_score := term_scores.get(term)) is not None:
                 distinct_hits += 1
                 covered_idf += idf if idf > 0.0 else 0.5
-                score += idf * (weighted_tf / (self._k1 + weighted_tf))
+                score += term_score
 
         ratio = (covered_idf / total_idf) if total_idf > 0.0 else 0.0
         return score, distinct_hits, ratio
@@ -582,7 +586,7 @@ class SkillRouter:
                 matched.append(p)
         return tuple(matched)
 
-    def _match_exact_trigger_or_name(self, skill: IndexedSkill, norm_query: str) -> str:
+    def _match_exact_trigger_or_name(self, skill: IndexedSkill, norm_name: str, norm_query: str) -> str:
         """Return matched literal trigger phrase or exact skill name, or ``""``."""
         if not norm_query:
             return ""
@@ -590,7 +594,6 @@ class SkillRouter:
         for raw, norm_trig in zip(skill.triggers, skill.normalized_triggers):
             if norm_trig and f" {norm_trig} " in padded:
                 return raw
-        norm_name = _normalize_phrase(skill.name)
         if norm_name and len(norm_name) >= 3 and f" {norm_name} " in padded:
             return skill.name
         return ""
@@ -649,6 +652,7 @@ class SkillRouter:
                 touched.append(norm)
         norm_query = _normalize_phrase(strip_quoted_regions(user_message))
         query_terms = tokenize(user_message, drop_stopwords=True)
+        query_term_set = set(query_terms)
 
         # 1. Explicit selections (/skill-name or $skill-name) bypass path scope & disable_model_invocation.
         explicit_hits: list[RoutedSkillHit] = []
@@ -696,8 +700,11 @@ class SkillRouter:
             if skill.paths and rel_paths and not matched_paths and not touched_paths:
                 continue
 
-            matched_trigger = self._match_exact_trigger_or_name(skill, norm_query)
-            raw_bm25, distinct_hits, idf_ratio = self._bm25f_score(idx, query_terms)
+            matched_trigger = self._match_exact_trigger_or_name(skill, self._normalized_names[idx], norm_query)
+            raw_bm25, distinct_hits, idf_ratio = (
+                (0.0, 0, 0.0) if self._doc_token_sets[idx].isdisjoint(query_term_set)
+                else self._bm25f_score(idx, query_terms)
+            )
             score = raw_bm25
             if matched_trigger:
                 score += 4.0
@@ -738,15 +745,17 @@ class SkillRouter:
                 elif matched_paths and path_in_turn:
                     tier = MatchTier.PATH_AND_LEXICAL_AUTO
 
-            hit = RoutedSkillHit(
-                skill=skill, tier=tier, score=score, matched_paths=matched_paths, matched_trigger=matched_trigger
-            )
             if tier >= MatchTier.PATH_AND_LEXICAL_AUTO:
-                auto_candidates.append(hit)
+                candidates = auto_candidates
             elif matched_paths:
-                shortlist_candidates.append(RoutedSkillHit(**{**hit.__dict__, "tier": MatchTier.PATH_SHORTLIST}))
+                tier, candidates = MatchTier.PATH_SHORTLIST, shortlist_candidates
             elif score >= self._min_score and (distinct_hits >= 1 or matched_trigger):
-                shortlist_candidates.append(RoutedSkillHit(**{**hit.__dict__, "tier": MatchTier.LEXICAL_SHORTLIST}))
+                tier, candidates = MatchTier.LEXICAL_SHORTLIST, shortlist_candidates
+            else:
+                continue
+            candidates.append(RoutedSkillHit(
+                skill=skill, tier=tier, score=score, matched_paths=matched_paths, matched_trigger=matched_trigger
+            ))
 
         auto_candidates.sort(key=lambda h: (-int(h.tier), -h.score, -h.skill.priority, h.skill.canonical_id))
         shortlist_candidates.sort(key=lambda h: (-int(h.tier), -h.score, -h.skill.priority, h.skill.canonical_id))

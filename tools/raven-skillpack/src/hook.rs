@@ -55,15 +55,16 @@ pub fn handle_hook(
             "PostToolUse"
                 | "postToolUse"
                 | "post_tool_call"
+                | "tool.execute.after"
                 | "PostToolUseFailure"
                 | "postToolUseFailure"
         );
-            let session_id = extract_session_id(harness, &payload);
-            let epoch = ledger.current_epoch(harness, &session_id).unwrap_or(0);
-            let _ = ledger.telemetry(
-                harness,
-                &session_id,
-                &extract_turn_id(&payload, harness, epoch),
+        let session_id = extract_session_id(harness, &payload);
+        let epoch = ledger.current_epoch(harness, &session_id).unwrap_or(0);
+        let _ = ledger.telemetry(
+            harness,
+            &session_id,
+            &extract_turn_id(&payload, harness, epoch),
             event,
             "",
             "hook",
@@ -71,7 +72,21 @@ pub fn handle_hook(
             started.elapsed().as_secs_f64() * 1000.0,
             if result.is_err() {
                 "error"
-            } else if post && !crate::read_tracking::succeeded(harness, event, &payload) {
+            } else if post
+                && (!crate::read_tracking::succeeded(harness, event, &payload)
+                    || crate::read_tracking::rejected_partial_read(
+                        &extract_str(&payload, &["tool_name", "toolName", "tool"]).unwrap_or_default(),
+                        parse_tool_input(
+                            payload
+                                .get("tool_input")
+                                .or_else(|| payload.get("toolArgs"))
+                                .or_else(|| payload.get("args")),
+                        )
+                        .as_ref(),
+                        &payload,
+                        &crate::sync::default_home_dir(),
+                    ))
+            {
                 "unverified"
             } else {
                 "ok"
@@ -103,16 +118,18 @@ fn handle_hook_inner(
         "PostToolUse"
             | "postToolUse"
             | "post_tool_call"
+            | "tool.execute.after"
             | "PostToolUseFailure"
             | "postToolUseFailure"
     ) {
         if crate::read_tracking::succeeded(&h, ev, &payload) {
             let release = load_release_manifest(release_dir)?;
-            let tool = extract_str(&payload, &["tool_name", "toolName"]).unwrap_or_default();
+            let tool = extract_str(&payload, &["tool_name", "toolName", "tool"]).unwrap_or_default();
             let input = parse_tool_input(
                 payload
                     .get("tool_input")
-                    .or_else(|| payload.get("toolArgs")),
+                    .or_else(|| payload.get("toolArgs"))
+                    .or_else(|| payload.get("args")),
             );
             let session_id = extract_session_id(&h, &payload);
             let epoch = ledger.current_epoch(&h, &session_id).unwrap_or(0);
@@ -120,6 +137,7 @@ fn handle_hook_inner(
                 &h,
                 &session_id,
                 &extract_turn_id(&payload, &h, epoch),
+                &extract_call_id(&payload).unwrap_or_default(),
                 &tool,
                 input.as_ref(),
                 &payload,
@@ -159,7 +177,7 @@ fn extract_str(v: &Value, keys: &[&str]) -> Option<String> {
 }
 
 fn extract_session_id(harness: &str, v: &Value) -> String {
-    if let Some(s) = extract_str(v, &["session_id", "sessionId", "thread_id", "conversation_id"]) {
+    if let Some(s) = extract_str(v, &["session_id", "sessionId", "sessionID", "thread_id", "conversation_id"]) {
         return s;
     }
     if harness == "codex" {
@@ -196,6 +214,17 @@ fn extract_turn_id(v: &Value, harness: &str, epoch: i64) -> String {
         format!("{prompt}|{marker}")
     };
     crate::router::deterministic_turn_id(&extract_session_id(harness, v), epoch, &base_prompt)
+}
+
+fn extract_call_id(payload: &Value) -> Option<String> {
+    ["tool_use_id", "toolCallId", "callID", "call_id", "tool_call_id", "event_id"]
+        .iter()
+        .find_map(|key| {
+            [Some(payload), payload.get("extra")].into_iter().flatten().find_map(|envelope| {
+                let id = envelope.get(*key)?;
+                extract_str(envelope, &[*key]).or_else(|| id.is_number().then(|| id.to_string()))
+            })
+        })
 }
 
 fn parse_tool_input(v: Option<&Value>) -> Option<Value> {

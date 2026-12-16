@@ -9,6 +9,8 @@ from raven.contracts.llm_provider import LLMResponse, ToolCallRequest
 from raven.contracts.tool import Tool
 from raven.spine.message import ChatType, Source
 from raven.spine.turn import Origin, TurnRequest
+from raven.token_wise import usage_context
+from raven.token_wise.usage_tracker import UsageTracker, read_usage_rows
 
 
 class _Provider:
@@ -93,3 +95,33 @@ async def test_loop_dispatches_a_tool_that_takes_no_tool_call_id(tmp_path) -> No
     agent.tools.register(_PlainTool())
 
     assert await _drive(agent) == "done"
+
+
+async def test_usage_records_read_skill_lookup_failure_and_success(tmp_path) -> None:
+    skill = tmp_path / "skills" / "probe"
+    skill.mkdir(parents=True)
+    (skill / "SKILL.md").write_text("---\nname: probe\ndescription: Probe skill\n---\nSkill body.\n", encoding="utf-8")
+    provider = _Provider("read_skill")
+    provider.responses[0].tool_calls = [
+        ToolCallRequest(id="missing", name="read_skill", arguments={"skill_id": "local/does-not-exist"}),
+        ToolCallRequest(
+            id="bad-path", name="read_skill", arguments={"skill_id": "local/../probe"}
+        ),
+        ToolCallRequest(id="found", name="read_skill", arguments={"skill_id": "local/probe"}),
+    ]
+    agent = AgentLoop(provider=provider, workspace=tmp_path, model="fake/model")
+    telemetry = tmp_path / "telemetry-test"
+    agent.strategies.register(UsageTracker(telemetry_dir=telemetry, persist=True, flush_every=1))
+
+    with usage_context.bind("session-a", {"telemetry_dir": str(telemetry)}):
+        assert await _drive(agent) == "done"
+
+    rows = [
+        row
+        for path in telemetry.glob("usage-*.jsonl")
+        for row in read_usage_rows(path)
+        if row.get("_type") == "tool_call"
+    ]
+    assert [(row["tool_call_id"], row["ok"]) for row in rows] == [
+        ("missing", False), ("bad-path", False), ("found", True)
+    ]

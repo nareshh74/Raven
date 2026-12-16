@@ -155,6 +155,7 @@ from raven.contracts.loop_hooks import HookDecision
 from raven.observability.purpose import purpose as _llm_purpose
 from raven.permissions.turn import set_current_tool_call_id
 from raven.providers import usage_record
+from raven.providers.base import LLMProvider as _BaseLLMProvider
 from raven.providers.base import bound_llm_detail, canonical_llm_error, llm_error_summary, parse_llm_error
 from raven.providers.deadline import Deadline, LLMDeadlineExceeded, llm_deadline
 from raven.providers.first_byte import first_byte_budget
@@ -435,6 +436,20 @@ def _digest_form(value: Any) -> Any:
     return value
 
 
+_RELOAD_BLOCK = __import__("re").compile(
+    r'\n*<raven-skill-context\s+source="active_reload".*?</raven-skill-context>', __import__("re").DOTALL
+)
+
+
+def _drop_reload(value: Any) -> Any:
+    if isinstance(value, str):
+        return _RELOAD_BLOCK.sub("", value)
+    if isinstance(value, list):
+        return [{**p, "text": _RELOAD_BLOCK.sub("", p["text"])} if isinstance(p, dict) and isinstance(p.get("text"), str)
+                else p for p in value]
+    return value
+
+
 def _row_digest(entry: dict[str, Any]) -> str:
     """The display and replay forms a row was filed with.
 
@@ -445,8 +460,11 @@ def _row_digest(entry: dict[str, Any]) -> str:
     """
     from raven.context_engine.runtime_context import WIRE_AFTER_FIELD, WIRE_CONTENT_FIELD
 
+    from raven.context_engine.runtime_context import SKILL_CONTEXT_FIELD, SKILL_RELOAD_STATES
+
     return _content_digest(
-        _digest_form([entry.get("content"), entry.get(WIRE_CONTENT_FIELD), entry.get(WIRE_AFTER_FIELD)])
+        _digest_form([entry.get("content"), entry.get(WIRE_CONTENT_FIELD), entry.get(WIRE_AFTER_FIELD),
+                      entry.get(SKILL_CONTEXT_FIELD), entry.get(SKILL_RELOAD_STATES)])
     )
 
 
@@ -1120,6 +1138,58 @@ class _TurnLeave:
 
 _ADMISSION: "contextvars.ContextVar[list[asyncio.Lock] | None]" = contextvars.ContextVar("admission", default=None)
 
+class _RecordingProvider(_BaseLLMProvider):
+    """The provider as an Action sees it: each non-error answer settles its own payload, in order."""
+
+    def __init__(self, provider: Any, delivered: Any) -> None:  # no super().__init__: state is the wrapped one's
+        self._provider, self._delivered = provider, delivered
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self.__dict__["_provider"], name)
+
+    def get_default_model(self) -> str:
+        return self._provider.get_default_model()
+
+    def _note(self, args: tuple, kwargs: dict, response: Any) -> None:
+        rows = kwargs.get("messages", args[0] if args else None)
+        if rows is not None and getattr(response, "finish_reason", None) != "error":
+            self._delivered(list(rows))
+
+    async def chat(self, *args: Any, **kwargs: Any) -> Any:
+        response = await self._provider.chat(*args, **kwargs)
+        self._note(args, kwargs, response)
+        return response
+
+    # Runs on the wrapped provider, whose own ``chat`` is not this one, so it records once.
+    async def chat_with_retry(self, *args: Any, **kwargs: Any) -> Any:
+        response = await self._provider.chat_with_retry(*args, **kwargs)
+        self._note(args, kwargs, response)
+        return response
+
+    async def chat_stream(self, *args: Any, **kwargs: Any) -> Any:
+        failed = settled = False
+        async for delta in self._provider.chat_stream(*args, **kwargs):
+            reason = getattr(delta, "finish_reason", None)
+            failed = failed or reason == "error"
+            if reason and not failed and not settled:  # terminal success: settle before an early break can skip it
+                settled = True
+                self._note(args, kwargs, None)
+            yield delta
+        if not failed and not settled:
+            self._note(args, kwargs, None)
+
+
+def _recording_stream(call: Any, delivered: Any) -> Any:
+    async def stream(*args: Any, **kwargs: Any) -> Any:
+        response = await call(*args, **kwargs)
+        rows = kwargs.get("messages", args[0] if args else None)
+        if rows is not None and getattr(response, "finish_reason", None) != "error":
+            delivered(list(rows))
+        return response
+
+    return stream
+
+
 class TurnPathMixin:
     """The turn execution path: dispatch, the agent loop, streaming, recovery,
     persistence."""
@@ -1379,6 +1449,7 @@ class TurnPathMixin:
         fallback: str | None = None,
         synthesis_policy: TurnSynthesisPolicy | None = None,
         iteration_cap: Any = _ITERATION_CAP_FROM_LOOP,
+        session_key: str | None = None,
     ) -> str:
         """Wrap up an interrupted turn with tools withheld from the model.
 
@@ -1481,8 +1552,15 @@ class TurnPathMixin:
                     **call_kwargs,
                 )
 
+        def _settle_attempt(rows: list[dict], response: LLMResponse) -> None:
+            if session_key and response.finish_reason != "error":
+                # Every successful attempt delivered its payload, whatever it said back.
+                self._restore_skill_tracker(session_key, [])  # re-stage the turn's staging only
+                self._settle_skill_tracker(session_key, rows)
+
         async def _call_with_length_retry(rows: list[dict], *, stream: bool) -> tuple[LLMResponse, str]:
             response = await _invoke(rows, effort_kwargs, stream=stream)
+            _settle_attempt(rows, response)
             text = (self._strip_think(response.content) or "") if response.finish_reason != "error" else ""
             # A context-window cut is not the output ceiling: less thinking
             # cannot make the prompt fit, so that re-ask only bills it again.
@@ -1498,6 +1576,7 @@ class TurnPathMixin:
                     # The first attempt's reasoning was already shown; a second
                     # copy of it would read as the model thinking twice.
                     response = await _invoke(rows, retry_kwargs, stream=stream, stream_reasoning=False)
+                    _settle_attempt(rows, response)
                     text = (self._strip_think(response.content) or "") if response.finish_reason != "error" else ""
             return response, text
 
@@ -2323,6 +2402,7 @@ class TurnPathMixin:
                     fallback=HookDecision(),
                 )
                 if decision.short_circuit_result is not None:
+                    # No model call: an earlier call's confirmed delivery stands; the turn's close clears the rest.
                     final_content = str(decision.short_circuit_result)
                     messages = self.context.add_assistant_message(messages, final_content)
                     break
@@ -2395,6 +2475,8 @@ class TurnPathMixin:
             # shape the messages arrived in, and the prompt-cache prefix stays
             # stable because the same arrivals always fold the same way.
             call_messages = merge_mid_turn(call_messages, replay=True)
+            if session_key:
+                self._restore_skill_tracker(session_key, call_messages)
             # Sized to the prompt it goes out beside, which is the room the
             # history strategy's trigger holds back: near that line the model's
             # whole ceiling no longer fits, and a provider that checks
@@ -2444,6 +2526,14 @@ class TurnPathMixin:
                 usage_context.bind(session_key) if session_key else contextlib.nullcontext(),
             ):
                 unstreamed, unstreamed_next = unstreamed_next, False
+                sent_payloads: list[list[dict]] = []
+
+                def _delivered(rows: list[dict], _sent: list[list[dict]] = sent_payloads) -> None:
+                    if session_key:  # each call settles on its own payload, so a later failure cannot unsettle it
+                        if _sent:  # a later call starts from the staged state, as the tool loop's next call would
+                            self._restore_skill_tracker(session_key, [])
+                        self._settle_skill_tracker(session_key, rows)
+                    _sent.append(rows)
                 continuing = bool(recovery.parts)
                 try:
                     if decision_deadline is None and self._llm_deadline_seconds is not None:
@@ -2451,7 +2541,7 @@ class TurnPathMixin:
                     async with llm_deadline(decision_deadline):
                         response = await self.harness.action.decide(
                             ActionRequest(
-                                provider=self.provider,
+                                provider=_RecordingProvider(self.provider, _delivered),
                                 messages=call_messages,
                                 tools=call_tools,
                                 model=call_model,
@@ -2462,10 +2552,13 @@ class TurnPathMixin:
                                 # continuation (``ReplyKind.NETWORK_CUT``) follows it. The
                                 # wrap-up and the watch-work judgement call the same method
                                 # and have nothing to follow them.
-                                stream_call=functools.partial(
-                                    self._llm_call_stream,
-                                    hand_back_partial=True,
-                                    on_tool_call_delta=None if unstreamed else on_tool_call_delta,
+                                stream_call=_recording_stream(
+                                    functools.partial(
+                                        self._llm_call_stream,
+                                        hand_back_partial=True,
+                                        on_tool_call_delta=None if unstreamed else on_tool_call_delta,
+                                    ),
+                                    _delivered,
                                 ),
                                 # Spliced here rather than inside the module: the gates are
                                 # the shell's own, and which sink a delta reaches is not a
@@ -2552,6 +2645,13 @@ class TurnPathMixin:
                 # of them can still end the turn on a reply in the preamble's place.
                 await silence_gate.release()
             _log_what_the_model_said(response)
+            if session_key:  # delivered: the provider answered on exactly these messages
+                # An error delivered nothing and may be retried: keep turn-scoped state (the turn's close clears it).
+                if getattr(response, "finish_reason", None) != "error":
+                    # What the Action actually sent (it may filter, or call more than once); its own
+                    # payload when it answered without calling the provider.
+                    if not sent_payloads:
+                        self._settle_skill_tracker(session_key, call_messages)
             # TokenWise after-hook: strategies observe the response for
             # usage tracking, budget enforcement, etc. Errors are swallowed.
             usage_snapshot = self._build_usage_snapshot(response, call_model, session_key or "")
@@ -2778,6 +2878,8 @@ class TurnPathMixin:
                 _batch_active = _skill_tracker is not None and len(response.tool_calls) > 1
                 if _batch_active:
                     _skill_tracker.begin_tool_batch(session_key=session_key)
+                pending_usage_call = None
+                usage_ok = None
                 try:
                     for tool_call_index, tool_call in enumerate(response.tool_calls):
                         if report and report.requested.is_set():
@@ -2817,7 +2919,8 @@ class TurnPathMixin:
                         tool_t0 = time.monotonic()
                         tracker = self.strategies.get("usage_tracker")
                         if tracker is not None:
-                            await tracker.record_tool_call(tool_call.name, tool_call.id)
+                            pending_usage_call = (tracker, tool_call.name, tool_call.id)
+                            usage_ok = None
                         preempted = ""
                         call_args = tool_call.arguments if isinstance(tool_call.arguments, dict) else {}
                         producing_tool = self.tools.get(tool_call.name)
@@ -2887,6 +2990,7 @@ class TurnPathMixin:
                                 result = await self.tools.execute(
                                     tool_call.name, tool_call.arguments, run_meta=tool_call.run_meta
                                 )
+                            usage_ok = not call_failed(result)
                             duration_ms = int((time.monotonic() - tool_t0) * 1000)
                             if _ap_guard is not None:
                                 _ap_guard.note_result(produced_name, tool_call.arguments, result)
@@ -2946,6 +3050,10 @@ class TurnPathMixin:
                         # the model-facing text, with the optional display string
                         # riding along on it (ToolOutput). The model always gets the
                         # model text; the UI preview prefers the display string.
+                        if pending_usage_call is not None:
+                            usage_tracker, name, call_id = pending_usage_call
+                            pending_usage_call = None
+                            await usage_tracker.record_tool_call(name, call_id, ok=usage_ok)
                         agent_output = getattr(result, "agent_output", False)
                         model_text = _scrubbed_result(tool_call.arguments, str(result), agent_output=agent_output)
                         display_text = getattr(result, "display_text", None)
@@ -3144,6 +3252,9 @@ class TurnPathMixin:
                             no_progress.record(tool_call.name, tool_call.arguments, model_text, blocks or attach_blocks)
 
                 finally:
+                    if pending_usage_call is not None:
+                        usage_tracker, name, call_id = pending_usage_call
+                        await usage_tracker.record_tool_call(name, call_id, ok=usage_ok)
                     if _batch_active:
                         _skill_tracker.commit_tool_batch(session_key=session_key)
 
@@ -3847,6 +3958,7 @@ class TurnPathMixin:
                 _model_facing(messages),
                 active_model,
                 list(fallbacks_left),
+                session_key=session_key,
                 on_token_delta=wrap_up_gate or on_token_delta,
                 on_reasoning_delta=on_reasoning_delta,
                 reasoning_effort=turn_effort,
@@ -4153,6 +4265,7 @@ class TurnPathMixin:
             _admit.enter_turn(key)  # under the gate, before the load: recovery sees every origin
             _holder.append(_TurnLeave(_admit, key))
         session = self.sessions.get_or_create(key)
+        self._discard_skill_tracker(session.key)
 
         # Slash commands
         surface: SurfaceName = "cli"
@@ -4166,7 +4279,7 @@ class TurnPathMixin:
 
         input_resolution: Any = getattr(req, "skill_input_resolution", None)
         if input_resolution is None and getattr(self, "_skill_engine_mode", "legacy") == "v2":
-            router = self._get_session_skill_router(key)
+            router = await asyncio.to_thread(self._get_session_skill_router, key)
             skills = router.snapshot.skills if router is not None else ()
             budgets = getattr(getattr(self, "_skill_forge_config", None), "budgets", None)
             explicit_stack_max = getattr(budgets, "explicit_stack_max", 5) if budgets is not None else 5
@@ -4449,8 +4562,18 @@ class TurnPathMixin:
                 inbound_original=inbound_original,
                 trace_id=turn_trace_id,
             )
+        else:
+            # The resume row is synthetic and never filed: settle the tracker on what it delivers, file no state.
+            self.__dict__.setdefault("_skill_nofile", set()).add(session.key)  # restoration never files either
+            # Both the pending staging and the copy later calls re-stage from: no historical row may be refiled.
+            for store, slot in (("_pending_skill_tracker", None), ("_skill_restore", 3)):
+                held = self.__dict__.get(store, {}).get(session.key)
+                staged = held if slot is None else (held[slot] if held else None)
+                if staged:
+                    cleared = (staged[0], staged[1], None, *staged[3:])
+                    self.__dict__[store][session.key] = cleared if slot is None else (*held[:3], cleared, *held[4:])
         question = session.messages[question_at:]
-        self.sessions.save(session)
+        self.sessions.save(session)  # tracker staging commits after before_iteration hooks (_settle_skill_tracker)
         if req.origin == Origin.USER and (store := getattr(self, "_active_turn_store", None)) is not None:
             await store.io(store.write_running, req)
         for _held in [h for h in (_holder or ()) if not isinstance(h, _TurnLeave)]:
@@ -4986,6 +5109,7 @@ class TurnPathMixin:
         live["filed_ids"].update(self._save_turn(session, turn_msgs, filed_upto))
         turn_entries = session.messages[_turn_start() :]
         self.sessions.save(session)
+        self._discard_skill_tracker(session.key)  # anything still staged was never delivered
         if (store := getattr(self, "_active_turn_store", None)) is not None and store.owns():
             await store.io(store.clear, key, req.turn_id)
         # Filing detail only, and popped after the closing save so the answer
@@ -5317,7 +5441,12 @@ class TurnPathMixin:
             from raven.session.manager import repair_dangling_tool_calls
 
             _attach_wire_after(messages, start=skip - 1)
-            start = skip - 1 if 0 < skip <= len(messages) and messages[skip - 1].get(WIRE_AFTER_FIELD) else skip
+            from raven.context_engine.runtime_context import SKILL_RELOAD_STATES
+
+            opening = messages[skip - 1] if 0 < skip <= len(messages) else {}
+            # A delivered reload lives on the opening row: refile it so disk agrees with the tracker.
+            reloaded = bool(opening.get(SKILL_RELOAD_STATES)) and opening.get("role") == "user"
+            start = skip - 1 if opening.get(WIRE_AFTER_FIELD) or reloaded else skip
             tail: list[dict] = [dict(m) for m in messages[start:]]
             tail = repair_dangling_tool_calls(tail)
             text = (streamed.get("text") or "").strip()
@@ -5537,8 +5666,11 @@ class TurnPathMixin:
             RUNTIME_CONTEXT_KEY,
             SKILL_CONTEXT_FIELD,
             SKILL_CONTEXT_KEY,
+            SKILL_RELOAD_STATES,
             WIRE_CONTENT_FIELD,
             carries_runtime_context,
+            carries_skill_blocks,
+            surviving_skill_blocks,
         )
         from raven.context_engine.scratch import TURN_SCRATCH_KEY
         from raven.utils.image_store import IMAGE_REFS_KEY, capture_images
@@ -5611,6 +5743,7 @@ class TurnPathMixin:
             recalled = entry.pop(RECALLED_ITEMS_KEY, None)
             runtime_lines = entry.pop(RUNTIME_CONTEXT_KEY, None)
             skill_context_block = entry.pop(SKILL_CONTEXT_KEY, None)
+            reload_states = entry.pop(SKILL_RELOAD_STATES, None)
             # Whether the model's own view carried the envelope. A hook can
             # rewrite the assembled question past it (or remove it), so this is
             # read from the live body, not from the display form the save keeps.
@@ -5760,12 +5893,20 @@ class TurnPathMixin:
                     # rewrite a multimodal question as text and lose the
                     # placeholder.
                     inbound_filed[row_id] = entry.get("content")
+            # Confirmed states may also cover restored history on a copied row: the live row's own must be among them.
+            delivered = self.__dict__.get("_confirmed_reload", {}).get(session.key)
+            confirmed = delivered == reload_states or (
+                bool(reload_states) and bool(delivered)
+                and all(delivered.get(k) == v for k, v in reload_states.items()))
             if restored is not None:
                 # Back to the display form now that the sent form is read: the
                 # wire body above is the live row's, so restoring first would
                 # leave nothing for it to be read from on a string inbound.
                 entry["content"] = restored
                 entry.pop(ATTACHMENT_NOTES_KEY, None)
+            if role == "user" and reload_states and not confirmed:
+                wire_content = _drop_reload(wire_content)
+                entry["content"] = _drop_reload(entry["content"])
             _file_wire_content(entry, wire_content)
             # Filed beside the user's words only when the model saw the block
             # and the form that will replay does not already carry it. A hook
@@ -5783,9 +5924,23 @@ class TurnPathMixin:
             else:
                 entry.pop(RUNTIME_CONTEXT_FIELD, None)
             _file_turn_scratch(entry, sent_scratch, slot_parts, recalled)
-            if role == "user" and isinstance(skill_context_block, str) and skill_context_block:
-                if not carries_runtime_context(replayed_form, skill_context_block):
-                    entry[SKILL_CONTEXT_FIELD] = skill_context_block
+            if role == "user":
+                kept = (
+                    surviving_skill_blocks(content, skill_context_block)
+                    if isinstance(skill_context_block, str) and skill_context_block else ""
+                )
+                if reload_states and not confirmed and kept:
+                    # staged, not yet delivered: neither the reload body nor its state is filed (opening save)
+                    kept = _RELOAD_BLOCK.sub("", kept).strip()
+                if kept:
+                    if not carries_skill_blocks(replayed_form, kept):
+                        entry[SKILL_CONTEXT_FIELD] = kept
+                    if reload_states and confirmed and 'source="active_reload"' in kept:
+                        entry[SKILL_RELOAD_STATES] = reload_states
+                    elif reload_states and confirmed:
+                        self._unconfirm_reload(session.key)
+                elif reload_states and confirmed:
+                    self._unconfirm_reload(session.key)
             if stored is not None:
                 self._refile_stored_row(session, row_id, entry, stored)
                 continue

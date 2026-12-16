@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from typing import TYPE_CHECKING, Any, Callable
 
 from raven.context_engine.segments import render
@@ -30,9 +31,7 @@ class ActiveSkillsSegmentBuilder:
     ) -> None:
         self._skills = skill_catalog
         self._get_tool_definitions = get_tool_definitions
-        # Keyed by session_key -> (log_id, Segment | None) so a /clear (new log_id)
-        # automatically invalidates the old entry without unbounded growth.
-        self._session_cache: dict[str, tuple[str | None, Segment | None]] = {}
+        self._session_cache: dict[str, tuple[tuple, Segment | None]] = {}
 
     def invalidate_session(self, session_key: str | None = None) -> None:
         if session_key is None:
@@ -42,12 +41,17 @@ class ActiveSkillsSegmentBuilder:
 
     @trace.instrument("skill.inject", kind="skill", detached=True, extract=semconv.skill_inject_active)
     async def build(self, ctx: AssemblyContext) -> Segment | None:
+        return await asyncio.to_thread(self._build, ctx)
+
+    def _build(self, ctx: AssemblyContext) -> Segment | None:
         session_key = getattr(ctx, "session_key", None) or ""
         rev = getattr(ctx, "session_revision", None)
         log_id = getattr(rev, "log_id", None) if rev is not None else None
+        revision = getattr(getattr(self._skills, "registry", None), "revision", None)
+        cache_key = (log_id, revision() if callable(revision) else None, getattr(self._skills, "blocklist", ()))
         if session_key and session_key in self._session_cache:
-            cached_log_id, cached_seg = self._session_cache[session_key]
-            if cached_log_id == log_id:
+            cached_key, cached_seg = self._session_cache[session_key]
+            if cached_key == cache_key:
                 return cached_seg
         always_skills = self._require_tools(self._skills.get_always_skills())
         if not always_skills:
@@ -73,7 +77,7 @@ class ActiveSkillsSegmentBuilder:
                 else None
             )
         if session_key:
-            self._session_cache[session_key] = (log_id, seg)
+            self._session_cache[session_key] = (cache_key, seg)
         return seg
 
     def _require_tools(self, skills: "list[SkillMeta]") -> "list[SkillMeta]":

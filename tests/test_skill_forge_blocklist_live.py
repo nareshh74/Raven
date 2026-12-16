@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 from raven.config.live import LiveConfig, skill_blocklist
 from raven.memory_engine import LocalSkillCatalog
@@ -83,3 +84,51 @@ def test_skill_blocklist_reads_both_spellings(tmp_path: Path) -> None:
         json.dumps({"skill_forge": {"blocklist": ["A"]}, "skillForge": {"blocklist": ["b"]}}), encoding="utf-8"
     )
     assert skill_blocklist(LiveConfig(cfg)) == frozenset({"a", "b"})
+
+
+def test_pack_created_after_catalog_start_is_reloaded(tmp_path: Path, monkeypatch) -> None:
+    clock = [100.0]
+    monkeypatch.setattr("raven.memory_engine.skill_local.registry.time.monotonic", lambda: clock[0])
+    pack = tmp_path / "late-pack"
+    catalog = LocalSkillCatalog(
+        tmp_path / "workspace",
+        config=SimpleNamespace(local_dirs=[SimpleNamespace(path=str(pack), enabled=True)], enabled=True),
+        builtin_skills_dir=tmp_path / "no-builtin",
+        start_watcher=False,
+    )
+    assert catalog.pool.search("codeword") == []
+    _write_skill(pack, "codeword")
+    clock[0] += 5.0
+    assert [hit.name for hit in catalog.pool.search("codeword")] == ["codeword"]
+
+    (pack / "codeword" / "SKILL.md").unlink()
+    clock[0] += 5.0
+    assert catalog.pool.search("codeword") == []
+
+
+def test_catalog_listing_checks_availability_without_per_skill_lookups(tmp_path: Path, monkeypatch) -> None:
+    workspace = tmp_path / "workspace"
+    for index in range(20):
+        _write_skill(workspace / "skills", f"probe-{index}")
+    catalog = LocalSkillCatalog(
+        workspace, builtin_skills_dir=tmp_path / "no-builtin", start_watcher=False,
+    )
+    monkeypatch.delenv("RAVEN_TEST_MISSING_REQUIREMENT", raising=False)
+    unavailable = catalog.registry.get("probe-0")
+    unavailable.requires = {"env": ["RAVEN_TEST_MISSING_REQUIREMENT"]}
+    unavailable.always = True
+    calls = []
+    original = catalog.registry.get
+
+    def get(*args, **kwargs):
+        calls.append(args)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(catalog.registry, "get", get)
+    assert len(catalog.list_skills()) == 19
+    assert len(catalog.list_skills(filter_unavailable=False)) == 20
+    assert catalog.get_always_skills() == []
+    summary = catalog.build_skills_summary()
+    assert '<skill available="false">' in summary
+    assert "ENV: RAVEN_TEST_MISSING_REQUIREMENT" in summary
+    assert calls == []

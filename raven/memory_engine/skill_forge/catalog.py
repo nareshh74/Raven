@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable
 
 from raven.memory_engine.skill_local.local_pool import LocalPool
-from raven.memory_engine.skill_local.registry import SkillRegistry
+from raven.memory_engine.skill_local.registry import SkillRegistry, _check_requirements, _missing_requirements
 from raven.memory_engine.skill_local.types import SkillMeta
 from raven.skill_hub.policy import is_blocked, normalize_blocklist
 
@@ -147,15 +147,16 @@ class LocalSkillCatalog:
         if config is not None and getattr(config, "enabled", False):
             seen_names: dict[str, int] = {}
             for entry in getattr(config, "local_dirs", []) or []:
-                entry_path = Path(os.path.expanduser(getattr(entry, "path", "") or "")).resolve()
+                raw_path = getattr(entry, "path", "") or ""
                 entry_enabled = getattr(entry, "enabled", True)
-                if not entry_enabled or not entry_path or not entry_path.is_dir():
-                    if entry_enabled and getattr(entry, "path", ""):
-                        log.warning(
-                            "local_dirs: path does not exist or is not a directory: %s",
-                            entry_path,
-                        )
+                if not entry_enabled or not raw_path:
                     continue
+                entry_path = Path(os.path.expanduser(raw_path)).resolve()
+                if not entry_path.is_dir():
+                    log.warning(
+                        "local_dirs: path does not exist or is not a directory: %s",
+                        entry_path,
+                    )
                 entry_name = getattr(entry, "name", None) or entry_path.name
                 seen_names[entry_name] = seen_names.get(entry_name, 0) + 1
                 if seen_names[entry_name] > 1:
@@ -321,7 +322,7 @@ class LocalSkillCatalog:
         """
         metas = self._registry.list_all()
         if filter_unavailable:
-            metas = [m for m in metas if self._registry.check_available(m.name, source=m.source)]
+            metas = [m for m in metas if _check_requirements(m.requires)]
         # One read for the whole listing, like ``_BlocklistRegistryView`` and
         # ``ext_list``: the reader re-reads the file on every ask, and a list
         # that mixed two answers would both cost N reads and hide a skill whose
@@ -367,7 +368,7 @@ class LocalSkillCatalog:
         all_always = [
             m
             for m in self._registry.list_all()
-            if m.always and not self._is_blocked(m.name) and self._registry.check_available(m.name, source=m.source)
+            if m.always and not self._is_blocked(m.name) and _check_requirements(m.requires)
         ]
         all_always.sort(key=self._always_sort_key)
         cap = int(getattr(self._config, "always_max", 5) or 5)
@@ -639,16 +640,13 @@ class LocalSkillCatalog:
         for m in metas:
             name_x = _escape_xml(m.name)
             desc_x = _escape_xml(m.description or m.name)
-            available = self._registry.check_available(m.name, source=m.source)
+            available = _check_requirements(m.requires)
             lines.append(f'  <skill available="{str(available).lower()}">')
             lines.append(f"    <name>{name_x}</name>")
             lines.append(f"    <description>{desc_x}</description>")
             lines.append(f"    <location>{m.path}</location>")
             if not available:
-                missing = self._registry.get_missing_requirements(
-                    m.name,
-                    source=m.source,
-                )
+                missing = _missing_requirements(m.requires)
                 if missing:
                     lines.append(f"    <requires>{_escape_xml(missing)}</requires>")
             lines.append("  </skill>")
@@ -685,14 +683,8 @@ class _BlocklistRegistryView:
         self._reader = reader
         self._logged: frozenset[str] | None = None
 
-    def revision(self) -> frozenset[str]:
-        """What a cached view of this registry would have to be rebuilt for.
-
-        The pool holds a BM25 index over what `list_all` returned; the only
-        thing that changes what it returns without a file event is this list,
-        so the list is the token.
-        """
-        return self._reader()
+    def revision(self) -> tuple[int, frozenset[str]]:
+        return self._registry.revision(), self._reader()
 
     def list_all(self) -> list[SkillMeta]:
         blocklist = self._reader()

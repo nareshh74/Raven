@@ -56,6 +56,7 @@ impl Ledger {
             .with_context(|| format!("opening sqlite db {}", path.display()))?;
         conn.busy_timeout(Duration::from_millis(5000))?;
         if conn.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))? == 1 {
+            Self::migrate_telemetry_ref(&conn)?;
             return Ok(Self { conn });
         }
         conn.pragma_update(None, "journal_mode", "WAL")?;
@@ -132,8 +133,32 @@ impl Ledger {
             )?;
         }
         conn.execute_batch(crate::catalog::SCHEMA)?;
+        Self::migrate_telemetry_ref(&conn)?;
         conn.pragma_update(None, "user_version", 1)?;
         Ok(Self { conn })
+    }
+
+    fn migrate_telemetry_ref(conn: &Connection) -> Result<()> {
+        let columns = {
+            let mut stmt = conn.prepare("PRAGMA table_info(skill_telemetry)")?;
+            let cols = stmt.query_map([], |row| row.get::<_, String>(1))?;
+            cols.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        for column in ["ref_path", "call_id"] {
+            if !columns.iter().any(|existing| existing == column) {
+                conn.execute(
+                    &format!("ALTER TABLE skill_telemetry ADD COLUMN {column} TEXT NOT NULL DEFAULT ''"),
+                    [],
+                )?;
+            }
+        }
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS skill_telemetry_verified_read_call_identity
+             ON skill_telemetry(runtime,session_id,turn_id,skill_id,decision,status,ref_path,call_id)
+             WHERE event_name='verified_read'",
+            [],
+        )?;
+        Ok(())
     }
 
     pub fn open_hook(path: &Path) -> Result<Self> {
@@ -157,11 +182,36 @@ impl Ledger {
         latency: f64,
         status: &str,
     ) -> Result<()> {
+        self.telemetry_with_ref(
+            runtime, session, turn, event, skill, decision, score, latency, status, "", "",
+        )
+    }
+
+    pub fn telemetry_with_ref(
+        &self,
+        runtime: &str,
+        session: &str,
+        turn: &str,
+        event: &str,
+        skill: &str,
+        decision: &str,
+        score: Option<f64>,
+        latency: f64,
+        status: &str,
+        ref_path: &str,
+        call_id: &str,
+    ) -> Result<()> {
+        // shortcut: without a host ID, same-turn reads of the same skill and path coalesce.
         self.conn.execute(
             "INSERT INTO skill_telemetry
-            (runtime,session_id,turn_id,event_name,skill_id,decision,score,latency_ms,status)
-            VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
-            params![runtime, session, turn, event, skill, decision, score, latency, status],
+            (runtime,session_id,turn_id,event_name,skill_id,decision,score,latency_ms,status,ref_path,call_id)
+            SELECT ?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11
+            WHERE ?4 != 'verified_read' OR NOT EXISTS (
+                SELECT 1 FROM skill_telemetry
+                WHERE runtime=?1 AND session_id=?2 AND turn_id=?3
+                  AND event_name='verified_read' AND skill_id=?5 AND decision=?6 AND status=?9 AND ref_path=?10 AND call_id=?11
+            )",
+            params![runtime, session, turn, event, skill, decision, score, latency, status, ref_path, call_id],
         )?;
         Ok(())
     }

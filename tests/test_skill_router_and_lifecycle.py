@@ -68,6 +68,45 @@ def _write_skill(
     return d
 
 
+@pytest.mark.parametrize("snapshot_kind", ["router", "v2"])
+def test_existing_session_refreshes_skill_catalog_without_rewriting_history(
+    tmp_path: Path, monkeypatch, snapshot_kind: str,
+) -> None:
+    from raven.agent.loop.organ_glue import OrganGlueMixin
+
+    clock = [100.0]
+    monkeypatch.setattr("raven.memory_engine.skill_local.registry.time.monotonic", lambda: clock[0])
+    root = tmp_path / "skills"
+    original = _write_skill(root, "probe", body="Original instructions.")
+    registry = SkillRegistry(tmp_path, builtin_skills_dir=tmp_path / "no-builtin")
+    loop = OrganGlueMixin()
+    loop.context = SimpleNamespace(skills=SimpleNamespace(registry=registry))
+
+    def snapshot():
+        if snapshot_kind == "router":
+            return loop._get_session_skill_router("same-session", log_id="same-log").snapshot
+        return loop._v2_catalog_snapshot("same-session", log_id="same-log")
+
+    first = snapshot()
+    historical_plan = SkillRouter(first).route("/probe")
+    historical_block = render_skill_context_block(historical_plan)
+    assert "Original instructions." in historical_block
+    assert snapshot() is first
+
+    _write_skill(root, "probe", body="Updated instructions.")
+    _write_skill(root, "added", body="New skill instructions.")
+    clock[0] += 5.0
+    second = snapshot()
+    assert second is not first
+    assert "Updated instructions." in render_skill_context_block(SkillRouter(second).route("/probe"))
+    assert "New skill instructions." in render_skill_context_block(SkillRouter(second).route("/added"))
+
+    (original / "SKILL.md").unlink()
+    clock[0] += 5.0
+    assert "probe" not in snapshot().by_name
+    assert render_skill_context_block(historical_plan) == historical_block
+
+
 class _StubTool(Tool):
     def __init__(self, name: str, parameters: dict[str, Any] | None = None, result: str = "ok") -> None:
         self._name = name

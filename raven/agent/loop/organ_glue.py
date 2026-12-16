@@ -7,7 +7,8 @@ from __future__ import annotations
 import asyncio
 import re
 import time
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
+from dataclasses import replace
 
 from raven.agent.loop._shared import (
     _STORE_DRAIN_BUDGET_S,
@@ -28,6 +29,17 @@ from loguru import logger
 from raven.memory_engine import DrainOutcome
 from raven.observability.purpose import purpose as _llm_purpose
 from raven.session.refs import tool_result_view
+
+
+_REVOKED = "revoked"
+_RELOAD_RE = re.compile(r'<raven-skill-context\s+source="active_reload".*?</raven-skill-context>', re.DOTALL)
+
+
+def _message_texts(message: Mapping[str, Any]) -> list[str]:
+    content = message.get("content")
+    if isinstance(content, str):
+        return [content]
+    return [p["text"] for p in content or [] if isinstance(p, Mapping) and isinstance(p.get("text"), str)]
 
 
 class OrganGlueMixin:
@@ -177,7 +189,7 @@ class OrganGlueMixin:
         # Invalidate per-session SkillRouter if /clear minted a new log_id.
         router_cache = getattr(self, "_session_skill_routers", None)
         if isinstance(router_cache, dict) and session_key in router_cache:
-            cached_log_id, _ = router_cache[session_key]
+            cached_log_id = router_cache[session_key][0]
             if cached_log_id != log_id:
                 router_cache.pop(session_key, None)
 
@@ -298,13 +310,15 @@ class OrganGlueMixin:
         messages = assembled.messages
         log_id = revision.log_id if revision is not None else None
         active_full_ids = (
-            frozenset(assembled.metadata.get("active_full_skill_ids", ()))
+            assembled.metadata.get("active_full_skill_digests",
+                                   frozenset(assembled.metadata.get("active_full_skill_ids", ())))
             if assembled.metadata
             else None
         )
         if assembled.metadata.get(HISTORY_COMPACTED_META):
-            self._apply_compaction_skill_survival(
-                session_key, messages, log_id=log_id, active_full_ids=active_full_ids
+            await asyncio.to_thread(
+                self._apply_compaction_skill_survival,
+                session_key, messages, log_id=log_id, active_full_ids=active_full_ids,
             )
         meta_ids = assembled.metadata.get("injected_skill_ids") if assembled.metadata else None
         startup_degraded = bool(
@@ -337,25 +351,28 @@ class OrganGlueMixin:
         session_key: str,
         *,
         log_id: str | None = None,
-        active_full_ids: frozenset[str] | None = None,
+        active_full_ids: Mapping[str, str] | frozenset[str] | None = None,
         ignore_switch: bool = False,
     ) -> Any:
-        """Return the immutable per-session SkillRouter, invalidated on ``log_id`` change."""
+        """Return a SkillRouter snapshot for the current log and catalog revision."""
         if not ignore_switch and not getattr(self, "_turn_skill_router_enabled", True):
             return None
         cache = getattr(self, "_session_skill_routers", None)
         if cache is None:
             cache = {}
             self._session_skill_routers = cache
-        cached = cache.get(session_key)
-        if cached is not None:
-            cached_log_id, cached_router = cached
-            if log_id is None or cached_log_id == log_id:
-                return cached_router
         skills_catalog = getattr(getattr(self, "context", None), "skills", None)
         registry = getattr(skills_catalog, "registry", None)
         if registry is None:
             return None
+        revision_fn = getattr(registry, "revision", None)
+        blocked = frozenset(getattr(skills_catalog, "blocklist", ()) or ())
+        revision = (revision_fn() if callable(revision_fn) else None, blocked, active_full_ids)
+        cached = cache.get(session_key)
+        if cached is not None:
+            cached_log_id, cached_router, cached_revision = cached
+            if (log_id is None or cached_log_id == log_id) and cached_revision == revision:
+                return cached_router
         from raven.agent.skills.router import SkillRouter, build_session_snapshot
 
         metas = registry.list_all()
@@ -374,7 +391,6 @@ class OrganGlueMixin:
                 for m in (skills_catalog.get_always_skills() if hasattr(skills_catalog, "get_always_skills") else ())
                 if getattr(m, "inject", "full") != "description"
             }
-        blocked = getattr(skills_catalog, "blocklist", ()) or ()
         specialist_id = getattr(getattr(self, "memory_config", None), "agent_id", None)
         snapshot = build_session_snapshot(
             metas,
@@ -383,12 +399,235 @@ class OrganGlueMixin:
             system_full_ids=system_full_ids,
             blocked_names=blocked,
         )
-        router = SkillRouter(snapshot)
-        cache[session_key] = (log_id, router)
+        router = SkillRouter(self._match_frozen_skill_digests(snapshot, active_full_ids))
+        cache[session_key] = (log_id, router, revision)
         return router
 
     @staticmethod
-    def _append_to_user_message_tail(messages: list[dict[str, Any]], block: str) -> None:
+    def _match_frozen_skill_digests(snapshot: Any, active_full_ids: Any) -> Any:
+        if not isinstance(active_full_ids, Mapping):
+            return snapshot
+        return replace(snapshot, system_full_ids=frozenset(
+            skill_id for skill_id, digest in active_full_ids.items()
+            if (skill := snapshot.by_canonical_id.get(skill_id)) is not None
+            and skill.content_digest == digest
+        ))
+
+    @staticmethod
+    def _render_active_skill_changes(skills: list[Any], states: Mapping[str, str]) -> str:
+        """Render only the skill bodies and revocations named by the supplied states."""
+        from raven.agent.skills.router import render_restored_skills_block
+
+        block, _ = render_restored_skills_block(skills, max_skills=len(skills), max_tokens=float("inf"))
+        notice = "\n".join(
+            f"- {skill_id}: revoked; disregard its earlier instructions."
+            for skill_id, digest in states.items() if digest == _REVOKED
+        )
+        recorded = "|".join(f"{k}={v}" for k, v in states.items())
+        return (
+            f'<raven-skill-context source="active_reload" states="{recorded}">\n'
+            'These updates supersede earlier copies of the same skills.\n'
+            f"{notice}\n{block}\n</raven-skill-context>"
+        )
+
+    def _append_active_skill_changes(
+        self, session_key: str, log_id: str | None, messages: list[dict[str, Any]],
+        active_full_ids: Mapping[str, str] | frozenset[str] | None, snapshot: Any,
+    ) -> None:
+        if not isinstance(active_full_ids, Mapping) or not active_full_ids or not messages:
+            return
+        if messages[-1].get("role") != "user":
+            return
+        from raven.context_engine.runtime_context import SKILL_RELOAD_STATES
+
+        self.__dict__.get("_skill_settled", {}).pop(session_key, None)
+        self.__dict__.get("_skill_superseded", {}).pop(session_key, None)
+        visible = dict(active_full_ids)
+        history_blocks: dict[str, str] = {}
+        for message in messages[:-1]:
+            states = message.get(SKILL_RELOAD_STATES)
+            if message.get("role") != "user" or not isinstance(states, Mapping):
+                continue
+            for text in _message_texts(message):
+                for block in _RELOAD_RE.findall(text):
+                    header = block.partition(">")[0]
+                    recorded = header.partition(' states="')[2].partition('"')[0].split("|")
+                    for skill_id, digest in states.items():
+                        if skill_id in active_full_ids and f"{skill_id}={digest}" in recorded:
+                            visible[skill_id] = digest
+                            history_blocks[skill_id] = block
+        current = {}
+        updates = []
+        revoked = []
+        present = []
+        absent = []
+        for skill_id in active_full_ids:
+            skill = snapshot.by_canonical_id.get(skill_id)
+            digest = skill.content_digest if skill is not None else _REVOKED
+            if skill is None:
+                absent.append(skill_id)
+            else:
+                present.append(skill)
+            if visible[skill_id] != digest:
+                current[skill_id] = digest
+                if skill is None:
+                    revoked.append(skill_id)
+                else:
+                    updates.append(skill)
+        reload_block = None
+        if updates or revoked:
+            self.__dict__.get("_confirmed_reload", {}).pop(session_key, None)
+            reload_block = self._render_active_skill_changes(updates, current)
+            self._append_to_user_message_tail(messages, reload_block)
+            messages[-1][SKILL_RELOAD_STATES] = current  # _save_turn files it only once confirmed (_commit_skill_tracker)
+        hist = {skill_id: block for skill_id, block in history_blocks.items() if skill_id not in current}
+        # A restored block is a second accepted form of its history block (a strategy may keep either).
+        by_id = {skill.canonical_id: skill for skill in present}
+        alt = {k: self._render_active_skill_changes([by_id[k]] if k in by_id else [], {k: visible[k]}) for k in hist}
+        required = {**hist, **{skill_id: reload_block for skill_id in current}}
+        staged = None
+        if reload_block or (getattr(self, "_skill_read_tracker", None) is not None and (absent or present)):
+            # Staged, not applied: reload state reaches history only at commit (confirmed delivery), so the
+            # opening save never files state for a block the model may not see.
+            staged = (absent, present, reload_block, any(visible[k] != v for k, v in active_full_ids.items()),
+                      current, required, visible, dict(active_full_ids), alt)
+            self.__dict__.setdefault("_pending_skill_tracker", {})[session_key] = staged
+        # Per-turn model: this survives settlement, so every provider call of the turn (tool loops)
+        # re-restores history and re-settles against its own final payload.
+        self.__dict__.setdefault("_skill_restore", {})[session_key] = (present, hist, visible, staged, alt)
+
+    def _discard_skill_tracker(self, session_key: str) -> None:
+        self.__dict__.get("_pending_skill_tracker", {}).pop(session_key, None)
+        self.__dict__.get("_skill_restore", {}).pop(session_key, None)
+        self.__dict__.get("_confirmed_reload", {}).pop(session_key, None)
+        self.__dict__.get("_skill_settled", {}).pop(session_key, None)
+        self.__dict__.get("_skill_superseded", {}).pop(session_key, None)
+        self.__dict__.get("_skill_nofile", set()).discard(session_key)
+
+    def _unconfirm_reload(self, session_key: str) -> None:
+        """The saved row lost its reload block: drop only the confirmation; turn-scoped tracking lives on."""
+        self.__dict__.get("_confirmed_reload", {}).pop(session_key, None)
+
+    def _restore_skill_tracker(self, session_key: str, messages: list[dict[str, Any]]) -> None:
+        """Reattach pruned historical changes after hooks, before the provider call."""
+        keep = self.__dict__.get("_skill_restore", {}).get(session_key)
+        if keep is None:
+            return
+        present_list, hist, visible, base, alt = keep
+        if base is not None:  # re-stage a settled turn so this call is settled afresh
+            gone = self._superseded_skills(session_key)
+            if gone:  # a mid-turn read_skill moved these: its residency outranks the turn-opening snapshot
+                base = (
+                    [k for k in base[0] if k not in gone], [s for s in base[1] if s.canonical_id not in gone],
+                    base[2], base[3], {k: v for k, v in base[4].items() if k not in gone},
+                    {k: v for k, v in base[5].items() if k not in gone}, *base[6:])
+                hist = {k: v for k, v in hist.items() if k not in gone}
+            self.__dict__.setdefault("_pending_skill_tracker", {}).setdefault(session_key, base)
+        pending = self.__dict__.get("_pending_skill_tracker", {}).get(session_key)
+        texts = [t for m in messages if m.get("role") == "user" for t in _message_texts(m)]
+        missing = {k: block for k, block in hist.items() if not any(block in t or alt[k] in t for t in texts)}
+        if not missing:
+            return
+        last = next((i for i in range(len(messages) - 1, -1, -1) if messages[i].get("role") == "user"), None)
+        if last is None:
+            return
+        block = "\n\n".join(alt[k] for k in missing)
+        # Append only: blocks that survived filtering (on any row) stay verbatim and in place.
+        self._append_to_user_message_tail(messages[:last + 1], block, replace=False)
+        if not any(block in t for t in _message_texts(messages[last])):
+            return
+        from raven.context_engine.runtime_context import SKILL_RELOAD_STATES
+
+        states = {**(pending[4] if pending else messages[last].get(SKILL_RELOAD_STATES) or {}),
+                  **{k: visible[k] for k in missing}}
+        messages[last][SKILL_RELOAD_STATES] = states
+        if pending:
+            self.__dict__["_pending_skill_tracker"][session_key] = (
+                pending[0], pending[1], pending[2] or (None if session_key in self.__dict__.get("_skill_nofile", ()) else block),
+                pending[3], states, *pending[5:])
+
+    def _superseded_skills(self, session_key: str) -> set[str]:
+        """Skills whose tracker residency moved since reload settlement last wrote it (a mid-turn read_skill)."""
+        tracker = getattr(self, "_skill_read_tracker", None)
+        settled = self.__dict__.get("_skill_settled", {}).get(session_key)
+        if tracker is None or settled is None:
+            return set()
+        moved = {k for k, digests in settled.items() if self._resident_digests(tracker, session_key, k) != digests}
+        # Turn-scoped: once a read_skill outranked the opening snapshot it does so for every later call.
+        kept = self.__dict__.setdefault("_skill_superseded", {}).setdefault(session_key, set())
+        kept |= moved
+        return set(kept)
+
+    @staticmethod
+    def _resident_digests(tracker: Any, session_key: str, skill_id: str) -> frozenset[str]:
+        return frozenset(d for i, d in tracker.resident_keys(session_key=session_key) if i == skill_id)
+
+    def _settle_skill_tracker(self, session_key: str, messages: list[dict[str, Any]]) -> None:
+        """Commit each staged skill only if its exact required block reached the model."""
+        pending = self.__dict__.get("_pending_skill_tracker", {}).get(session_key)
+        if pending is None:
+            return
+        # Every staged skill is validated on its own complete block, historical or new: a skill whose
+        # block was stripped (wholly or to header + closing tag) is not delivered, so it must not turn resident.
+        texts_all = [t for m in messages if m.get("role") == "user" or m.get("_recovery_synthetic")
+                     for t in _message_texts(m)]
+        unseen = {k for k, block in pending[5].items()
+                  if not any(block in t or pending[8].get(k, block) in t for t in texts_all)}
+        if unseen:
+            tracker = getattr(self, "_skill_read_tracker", None)
+            if tracker is not None:
+                tracker.revoke(unseen, session_key=session_key)
+                for record in tracker.records(session_key=session_key):
+                    if record.canonical_id in unseen and (
+                        record.canonical_id in pending[0]
+                        or pending[4].get(record.canonical_id, pending[6][record.canonical_id])
+                        != pending[6][record.canonical_id]
+                    ):
+                        tracker.mark_read(record.skill_name, session_key=session_key, canonical_id=record.canonical_id,
+                                          content_digest=pending[7][record.canonical_id])
+            pending = ([k for k in pending[0] if k not in unseen],
+                       [s for s in pending[1] if s.canonical_id not in unseen], *pending[2:])
+        states = {k: v for k, v in pending[4].items() if k not in unseen}
+        if pending[2] and not states:
+            self.__dict__.get("_confirmed_reload", {}).pop(session_key, None)
+            from raven.context_engine.runtime_context import SKILL_RELOAD_STATES
+
+            rows = getattr(getattr(self, "sessions", None), "peek", lambda k: None)(session_key)
+            if row := next((m for m in reversed(getattr(rows, "messages", None) or []) if m.get("role") == "user"), None):
+                row.pop(SKILL_RELOAD_STATES, None)  # an earlier call filed it; this call's model never saw it
+        self.__dict__["_pending_skill_tracker"][session_key] = (
+            pending[0], pending[1], pending[2] if states else None, pending[3], states, *pending[5:])
+        self._commit_skill_tracker(session_key)
+
+    def _commit_skill_tracker(self, session_key: str) -> None:
+        """Apply tracker changes staged by ``_append_active_skill_changes`` once the turn is persisted and delivered."""
+        pending = self.__dict__.get("_pending_skill_tracker", {}).pop(session_key, None)
+        tracker = getattr(self, "_skill_read_tracker", None)
+        if pending is None:
+            return
+        if pending[2]:
+            self.__dict__.setdefault("_confirmed_reload", {})[session_key] = pending[4]
+        if pending[2] and (sessions := getattr(self, "sessions", None)) is not None:
+            from raven.context_engine.runtime_context import SKILL_RELOAD_STATES
+
+            rows = getattr(sessions.peek(session_key), "messages", None) or []
+            if row := next((m for m in reversed(rows) if m.get("role") == "user"), None):
+                row[SKILL_RELOAD_STATES] = pending[4]
+        if tracker is None:
+            return
+        absent, present = pending[0], pending[1]
+        if absent:
+            tracker.revoke(absent, session_key=session_key)
+        resident = tracker.resident_keys(session_key=session_key)
+        for skill in present:
+            if (skill.canonical_id, skill.content_digest) not in resident:
+                tracker.mark_read(skill.name, session_key=session_key, canonical_id=skill.canonical_id,
+                                  content_digest=skill.content_digest)
+        self.__dict__.setdefault("_skill_settled", {})[session_key] = {
+            k: self._resident_digests(tracker, session_key, k) for k in [*absent, *(s.canonical_id for s in present)]}
+
+    @staticmethod
+    def _append_to_user_message_tail(messages: list[dict[str, Any]], block: str, replace: bool = True) -> None:
         """Append ``block`` to the tail of the current user message and stamp ``SKILL_CONTEXT_KEY`` for persistence."""
         if not block or not messages:
             return
@@ -411,7 +650,7 @@ class OrganGlueMixin:
                 old = re.search(rf'<{tag}\s+source="{src_attr}"[^>]*>.*?</{tag}>', prior, re.DOTALL)
             else:
                 old = re.search(rf"<{tag}>.*?</{tag}>", prior, re.DOTALL)
-        if old:
+        if old and replace:
             seg = old.group(0)
 
             def _drop(text: str) -> str:
@@ -455,7 +694,7 @@ class OrganGlueMixin:
         messages: list[dict[str, Any]],
         *,
         log_id: str | None = None,
-        active_full_ids: frozenset[str] | None = None,
+        active_full_ids: Mapping[str, str] | frozenset[str] | None = None,
         read_only: bool = False,
     ) -> None:
         """Re-inject up to 3 most recently read resident skills after compaction and evict the rest."""
@@ -475,6 +714,8 @@ class OrganGlueMixin:
         recent = tracker.most_recent_records(session_key=session_key, resident_only=True)
         candidates = []
         for rec in recent:
+            if isinstance(active_full_ids, Mapping) and rec.canonical_id in active_full_ids:
+                continue
             if rec.loaded_sections != "FULL":
                 continue
             skill = snapshot.by_canonical_id.get(rec.canonical_id) or snapshot.by_name.get(rec.skill_name)
@@ -522,7 +763,7 @@ class OrganGlueMixin:
         messages: list[dict[str, Any]],
         *,
         log_id: str | None = None,
-        active_full_ids: frozenset[str] | None = None,
+        active_full_ids: Mapping[str, str] | frozenset[str] | None = None,
         scent_ids: Sequence[str] | None = None,
         input_resolution: Any = None,
         read_only: bool = False,
@@ -534,7 +775,11 @@ class OrganGlueMixin:
             skill_engine = getattr(self.context_engine, "skill_engine", None)
             if skill_engine is None:
                 raise RuntimeError("skillForge.engine is 'v2' but no skill_engine is attached to the context engine")
-            snapshot = self._v2_catalog_snapshot(session_key, log_id=log_id, active_full_ids=active_full_ids)
+            snapshot = await asyncio.to_thread(
+                self._v2_catalog_snapshot, session_key, log_id=log_id, active_full_ids=active_full_ids,
+            )
+            if not read_only:
+                self._append_active_skill_changes(session_key, log_id, messages, active_full_ids, snapshot)
             from types import SimpleNamespace
 
             await self._apply_v2_explicit_skills(
@@ -544,7 +789,17 @@ class OrganGlueMixin:
                 token_budget=token_budget, startup_degraded=startup_degraded,
             )
             return
-        router = self._get_session_skill_router(session_key, log_id=log_id, active_full_ids=active_full_ids)
+        router = await asyncio.to_thread(
+            self._get_session_skill_router, session_key, log_id=log_id, active_full_ids=active_full_ids,
+        )
+        reload_router = router
+        if reload_router is None and isinstance(active_full_ids, Mapping) and active_full_ids and not read_only:
+            reload_router = await asyncio.to_thread(
+                self._get_session_skill_router, session_key, log_id=log_id,
+                active_full_ids=active_full_ids, ignore_switch=True,
+            )
+        if reload_router is not None and not read_only:
+            self._append_active_skill_changes(session_key, log_id, messages, active_full_ids, reload_router.snapshot)
         if router is None or (not current_message and not getattr(input_resolution, "explicit_skills", ())):
             if router is None and current_message and self._skill_engine_mode == "shadow":
                 await self._shadow_observe(
@@ -838,18 +1093,20 @@ class OrganGlueMixin:
                 pass
     def _v2_catalog_snapshot(
         self, session_key: str, *, log_id: str | None = None,
-        active_full_ids: frozenset[str] | None = None,
+        active_full_ids: Mapping[str, str] | frozenset[str] | None = None,
     ) -> Any:
-        from dataclasses import replace
         from raven.agent.skills.router import build_session_snapshot
 
         cache = getattr(self, "_v2_skill_snapshots", None)
         if cache is None:
             cache = self._v2_skill_snapshots = {}
+        catalog = getattr(getattr(self, "context", None), "skills", None)
+        registry = getattr(catalog, "registry", None)
+        revision_fn = getattr(registry, "revision", None)
+        blocked = frozenset(getattr(catalog, "blocklist", ()) or ())
+        revision = (revision_fn() if callable(revision_fn) else None, blocked, active_full_ids)
         cached = cache.get(session_key)
-        if cached is None or cached[0] != log_id:
-            catalog = getattr(getattr(self, "context", None), "skills", None)
-            registry = getattr(catalog, "registry", None)
+        if cached is None or cached[0] != log_id or cached[2] != revision:
             if registry is None and type(self)._get_session_skill_router is not OrganGlueMixin._get_session_skill_router:
                 legacy_router = self._get_session_skill_router(
                     session_key, log_id=log_id, active_full_ids=active_full_ids,
@@ -860,13 +1117,12 @@ class OrganGlueMixin:
             snapshot = build_session_snapshot(
                 metas, session_key=session_key,
                 specialist_id=getattr(getattr(self, "memory_config", None), "agent_id", None),
-                blocked_names=getattr(catalog, "blocklist", ()) or (),
+                blocked_names=blocked, system_full_ids=active_full_ids or (),
             )
-            cache[session_key] = (log_id, snapshot)
+            snapshot = self._match_frozen_skill_digests(snapshot, active_full_ids)
+            cache[session_key] = (log_id, snapshot, revision)
         else:
             snapshot = cached[1]
-        if active_full_ids is not None:
-            snapshot = replace(snapshot, system_full_ids=active_full_ids)
         return snapshot
 
     async def _shadow_observe(

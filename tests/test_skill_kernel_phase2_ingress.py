@@ -804,6 +804,7 @@ async def test_turn_send_with_wire_resolution_is_not_reparsed_by_turn_path(tmp_p
         _skill_forge_config = SimpleNamespace(budgets=SimpleNamespace(explicit_stack_max=5))
         hooks = ()
         personalization_enabled = False
+        _discard_skill_tracker = staticmethod(lambda key: None)
         sessions = _Sessions()
         memory_consolidator = _Consolidator()
         harness = SimpleNamespace(memory=_Mem())

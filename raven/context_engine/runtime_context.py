@@ -47,6 +47,9 @@ SKILL_CONTEXT_KEY = "_skill_context"
 SKILL_CONTEXT_FIELD = "skill_context"
 """Persisted harness skill context/restored blocks replayed on subsequent turns for KV-cache invariance."""
 
+SKILL_RELOAD_STATES = "_skill_reload_states"
+"""Harness-authored startup skill changes, persisted on user rows and replayed as metadata."""
+
 
 PROVIDER_MESSAGE_KEYS = frozenset(
     {
@@ -90,6 +93,24 @@ def carries_runtime_context(content: Any, lines: str) -> bool:
     if isinstance(content, list):
         return _block_holding(content, lines) is not None
     return False
+
+
+def carries_skill_blocks(content: Any, blocks: str) -> bool:
+    """``carries_runtime_context`` for ``blocks`` joined from several skill blocks, each its own text part."""
+    if carries_runtime_context(content, blocks):
+        return True
+    if not isinstance(content, list):
+        return False
+    parts = [p for p in re.split(r"\n\n(?=<raven-)", blocks) if p.strip()]
+    return len(parts) > 1 and all(_block_holding(content, p) is not None for p in parts)
+
+
+def surviving_skill_blocks(content: Any, blocks: str) -> str:
+    """The blocks of ``blocks`` (joined skill blocks) that ``content`` still carries, joined again."""
+    if carries_runtime_context(content, blocks):
+        return blocks
+    parts = [p for p in re.split(r"\n\n(?=<raven-)", blocks) if p.strip()]
+    return "\n\n".join(p for p in parts if carries_runtime_context(content, p))
 
 
 def _block_holding(content: list[Any], lines: str) -> int | None:

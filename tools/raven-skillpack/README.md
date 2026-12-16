@@ -38,11 +38,33 @@ cache hits, and verified reads; it does not store prompts or tool output.
 ## Verified invocation
 
 Only successful post-tool events record reads. Pre-tool hooks never do.
+Native `Skill`, `skill`, `read_skill`, and Hermes `skill_view` calls also record
+`verified_read` for installed Claude Code, Copilot, Codex, DSH, and Hermes hooks
+when the returned directory or skill ID resolves unambiguously. A verified read proves loading,
+not that the model followed the instructions; full-body injection alone is
+not invocation evidence.
 Structured file arguments and a conservative literal shell-read parser support
 manuals and `references` files. Shell commands are never executed by the parser.
 Paths must resolve within an approved skill directory; remote shares, ambiguous
 commands, unknown variables, wildcards, substitutions, and link escapes do not
 produce read evidence. Missing or failed tool results produce no evidence.
+Exact verified-read replays within a turn are idempotent. Distinct host call
+IDs record distinct reads; without a call ID, identical reads coalesce. The `decision` is
+`read` for direct `SKILL.md` reads, `read_ref` for direct reference reads, and
+`skill_tool` for native skill-tool calls. `ref_path` stores the relative path
+(for example, `references/guide.md`). Different paths or delivery kinds remain
+distinct. Run `reindex` or `sync --apply` before using updated hooks against an
+existing database: initialization adds missing `ref_path` and `call_id` columns with empty defaults without
+changing existing rows or the schema version. The post-tool observer does not migrate it.
+
+OpenCode is not installed by `sync`. To enable verified reads, manually wire an
+OpenCode plugin's `tool.execute.after` callback to invoke
+`raven-skillpack hook opencode tool.execute.after --release <release> --db <db>`.
+Send JSON on stdin containing `sessionID`, `turn_id`, `callID`, `cwd`, `tool`, and `args`
+from the tool input, plus the callback's `output` object, including its `output`
+text and `metadata`. Native skill metadata must provide `dir` or `directory`,
+or the input skill ID must resolve unambiguously. The existing CLI handler
+supports this payload; there is no OpenCode plugin installer.
 
 Explicit turn IDs take precedence, including Hermes `extra.turn_id`. Otherwise,
 IDs derive from session, normalized prompt, and a host timestamp or conversation

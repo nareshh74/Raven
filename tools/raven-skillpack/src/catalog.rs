@@ -42,7 +42,8 @@ CREATE TABLE IF NOT EXISTS skill_telemetry (
  id INTEGER PRIMARY KEY, ts INTEGER NOT NULL DEFAULT (unixepoch()),
  runtime TEXT NOT NULL, session_id TEXT NOT NULL, turn_id TEXT NOT NULL,
  event_name TEXT NOT NULL, skill_id TEXT NOT NULL DEFAULT '', decision TEXT NOT NULL,
- score REAL, latency_ms REAL NOT NULL DEFAULT 0, status TEXT NOT NULL);
+ score REAL, latency_ms REAL NOT NULL DEFAULT 0, status TEXT NOT NULL,
+ ref_path TEXT NOT NULL DEFAULT '');
 ";
 
 #[derive(Clone, Debug)]
@@ -334,6 +335,23 @@ pub(crate) fn reindex_locked(db: &Path, roots: &[CatalogRoot]) -> Result<Reindex
 }
 
 pub fn search(db: &Path, roots: &[CatalogRoot], prompt: &str) -> Result<Vec<ManifestSkill>> {
+    search_catalog(db, roots, prompt, false)
+}
+
+pub(crate) fn search_read_candidates(
+    db: &Path,
+    roots: &[CatalogRoot],
+    prompt: &str,
+) -> Result<Vec<ManifestSkill>> {
+    search_catalog(db, roots, prompt, true)
+}
+
+fn search_catalog(
+    db: &Path,
+    roots: &[CatalogRoot],
+    prompt: &str,
+    include_copies: bool,
+) -> Result<Vec<ManifestSkill>> {
     let conn = open_read_only(db)?;
     let mut tokens = prompt
         .split(|c: char| !c.is_alphanumeric() && c != '-' && c != '_')
@@ -388,8 +406,9 @@ pub fn search(db: &Path, roots: &[CatalogRoot], prompt: &str) -> Result<Vec<Mani
         if seen.insert((skill.id.clone(), skill.sha256.clone())) {
             *variants.entry(skill.id.clone()).or_default() += 1;
             unique.push((root, rowid, skill));
-        } else if matching.contains(&rowid) {
+        } else if include_copies {
             // Exact-byte copies have identical indexed text, so the winner also matches.
+            unique.push((root, rowid, skill));
         }
     }
     let mut out = Vec::new();

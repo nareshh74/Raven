@@ -24,7 +24,7 @@ import re
 import shlex
 import subprocess
 import threading
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -274,6 +274,19 @@ class SkillReadTracker:
                 last_used_seq=self._seq,
                 loaded_sections=loaded_sections,
             )
+
+    def revoke(self, canonical_ids: Collection[str], *, session_key: str | None = None) -> None:
+        key = self._resolve_session_key(session_key)
+        with self._lock:
+            for name, record in self._records_by_session.get(key, {}).items():
+                if record.canonical_id not in canonical_ids:
+                    continue
+                record.resident_in_context = False
+                self._read_by_session.get(key, set()).discard(name)
+                self._session_start_by_session.get(key, set()).discard(name)
+                self._startup_seeded_by_session.get(key, set()).discard(name)
+                self._tail_read_by_session.get(key, set()).discard(name)
+                self._pending_batch_reads.get(key, set()).discard(name)
 
     def has_read(self, skill_name: str, *, session_key: str | None = None) -> bool:
         """Return True only when the skill is currently resident in context (and not pending same-batch)."""
