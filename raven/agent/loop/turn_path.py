@@ -2340,8 +2340,7 @@ class TurnPathMixin:
                     fallback=HookDecision(),
                 )
                 if decision.short_circuit_result is not None:
-                    if session_key:
-                        self._discard_skill_tracker(session_key)  # no model call: nothing delivered
+                    # No model call: an earlier call's confirmed delivery stands; the turn's close clears the rest.
                     final_content = str(decision.short_circuit_result)
                     messages = self.context.add_assistant_message(messages, final_content)
                     break
@@ -2574,9 +2573,8 @@ class TurnPathMixin:
                 await silence_gate.release()
             _log_what_the_model_said(response)
             if session_key:  # delivered: the provider answered on exactly these messages
-                if getattr(response, "finish_reason", None) == "error":
-                    self._discard_skill_tracker(session_key)
-                else:
+                # An error delivered nothing and may be retried: keep turn-scoped state (the turn's close clears it).
+                if getattr(response, "finish_reason", None) != "error":
                     self._settle_skill_tracker(session_key, call_messages)
             # TokenWise after-hook: strategies observe the response for
             # usage tracking, budget enforcement, etc. Errors are swallowed.

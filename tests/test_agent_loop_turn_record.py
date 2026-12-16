@@ -1444,3 +1444,96 @@ async def test_incremental_save_keeps_turn_tracking_when_a_hook_strips_a_deliver
     assert ("a", "A3") in resident and ("a", "A1") not in resident  # protected across calls 2 and 3
     rows = [m for m in _reloaded(agent) if m.get("role") == "user"]
     assert not any("B2-BODY" in str(m) or SKILL_RELOAD_STATES in m for m in rows)
+
+
+def _a2_setup(agent, monkeypatch, stage_at, strip_at=None):
+    import re
+    from types import SimpleNamespace
+
+    from raven.agent.tools.skill_gates import SkillReadTracker
+
+    tracker = agent._skill_read_tracker = SkillReadTracker()
+    tracker.mark_read("a", session_key=_KEY, canonical_id="a", content_digest="A1")
+    snap = SimpleNamespace(by_canonical_id={
+        "a": SimpleNamespace(name="a", canonical_id="a", content_digest="A2", body="A2-BODY")})
+    original = agent.strategies.before_llm_call
+    calls = [0]
+
+    async def hook(messages, tools, model):
+        messages, tools, model = await original(messages, tools, model)
+        calls[0] += 1
+        if calls[0] == stage_at:
+            agent._append_active_skill_changes(_KEY, "log", [next(m for m in messages if m.get("role") == "user")], {"a": "A1"}, snap)
+        if calls[0] == strip_at:
+            for m in messages:
+                if m.get("role") == "user" and isinstance(m.get("content"), str):
+                    m["content"] = re.sub(r"<raven-skill-context.*?</raven-skill-context>", "", m["content"], flags=re.S)
+        return messages, tools, model
+
+    monkeypatch.setattr(agent.strategies, "before_llm_call", hook)
+    return tracker
+
+
+def _overflow_script():
+    err = LLMResponse(content="maximum context length (8192 tokens) was exceeded", finish_reason="error")
+    return [_tool_step(i) for i in range(4)] + [err, LLMResponse(content="done", finish_reason="stop")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("retry_keeps_a2", [True, False])
+async def test_overflow_retry_settles_against_the_retry_payload(workspace, monkeypatch, retry_keeps_a2):
+    from raven.context_engine.runtime_context import SKILL_RELOAD_STATES
+
+    provider = _ScriptProvider(_overflow_script())
+    agent = _agent(workspace, provider, compact=False)
+    tracker = _a2_setup(agent, monkeypatch, stage_at=5, strip_at=None if retry_keeps_a2 else 6)
+    seen = []
+    real = agent._restore_skill_tracker
+
+    def watch(key, messages):
+        seen.append(key in agent.__dict__.get("_pending_skill_tracker", {}))
+        real(key, messages)
+
+    monkeypatch.setattr(agent, "_restore_skill_tracker", watch)
+    await agent._process_message(_turn("go"))
+    assert len(provider.main_calls) == 6
+    assert seen[-1] is True  # pending state survived the error into the retry
+    resident = tracker.resident_keys(session_key=_KEY)
+    rows = [m for m in _reloaded(agent) if m.get("role") == "user"]
+    if retry_keeps_a2:
+        assert ("a", "A2") in resident and ("a", "A1") not in resident
+        assert any("A2-BODY" in str(m) and m.get(SKILL_RELOAD_STATES) == {"a": "A2"} for m in rows)
+    else:
+        assert ("a", "A1") in resident and ("a", "A2") not in resident
+        assert not any("A2-BODY" in str(m) or SKILL_RELOAD_STATES in m for m in rows)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("after_delivery", [True, False])
+async def test_a_short_circuit_keeps_an_earlier_delivery(workspace, monkeypatch, after_delivery):
+    from raven.context_engine.runtime_context import SKILL_RELOAD_STATES
+
+    class Stop(AgentHook):
+        name = "stop"
+        n = 0
+
+        async def before_iteration(self, ctx):
+            Stop.n += 1
+            if Stop.n == (2 if after_delivery else 1):
+                return HookDecision(short_circuit_result="stopped")
+            return HookDecision()
+
+    provider = _ScriptProvider([_tool_step(1), LLMResponse(content="done", finish_reason="stop")])
+    agent = _agent(workspace, provider, compact=False, hooks=[Stop()])
+    tracker = _a2_setup(agent, monkeypatch, stage_at=1)
+    if not after_delivery:  # call 1 never reaches a provider: stage on the opening row directly
+        pass
+    await agent._process_message(_turn("go"))
+    rows = [m for m in _reloaded(agent) if m.get("role") == "user"]
+    if after_delivery:
+        assert ("a", "A2") in tracker.resident_keys(session_key=_KEY)
+        assert any("A2-BODY" in str(m) and m.get(SKILL_RELOAD_STATES) == {"a": "A2"} for m in rows)
+    else:
+        assert not provider.main_calls
+        assert ("a", "A1") in tracker.resident_keys(session_key=_KEY)
+        assert not any("A2-BODY" in str(m) or SKILL_RELOAD_STATES in m for m in rows)
