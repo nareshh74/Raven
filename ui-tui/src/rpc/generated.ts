@@ -403,6 +403,10 @@ export interface TranscriptTurnEnded {
   status: string;
   reason?: string;
   /**
+   * Recovery notices only: the id the live notice carried.
+   */
+  notice_id?: string;
+  /**
    * The failure's long account beside the bounded reason, for a reader who expands the row: the runner's own text, credentials scrubbed, capped at 8000 characters. Absent when the bounded text already is the whole account.
    */
   full_detail?: string;
@@ -1715,6 +1719,16 @@ export interface CommandsCatalogResponse {
    * Optional warning pushed to TUI activity strip (e.g. 'skill store not initialized').
    */
   warning?: string;
+  /**
+   * Dynamic V2 skill slash commands (skill_engine_mode == 'v2' only).
+   */
+  skill_commands?: {
+    [k: string]: unknown;
+  }[];
+  /**
+   * 'v2' when the V2 skill engine owns slash ingress.
+   */
+  skill_engine_mode?: string;
 }
 /**
  * A turn the runtime opened (a delegated result re-entering the session) has begun. `turn.send` owns `message.start`, and the spine suppresses it for these turns, so this event is the client's only live signal that a new turn started. It advances the client's live turn bookkeeping (the workspace record's turn number, which the artifact bar reads), enters the busy state, and -- when `delegated` is present -- carries the delivery identity AND the injected text, so the delivery row is drawn at the moment the result is actually visible (its turn started), not when it was submitted. A stored delegated user entry draws the same row on replay, which is what keeps the two views in step.
@@ -1850,6 +1864,14 @@ export interface NoticeEvent {
      */
     transient?: boolean;
     target?: DirectTarget;
+    /**
+     * For `session_resume`: why the turn was parked, if it was.
+     */
+    reason?: string;
+    /**
+     * For `session_resume`: stable id so a replayed frame draws once.
+     */
+    notice_id?: string;
   };
 }
 /**
@@ -3931,6 +3953,14 @@ export interface SessionResumeParams {
    */
   session_id?: string;
   cols?: number;
+  /**
+   * Load earlier: serve the page of rows that ends just before this row index.
+   */
+  before?: number;
+  /**
+   * Page size for ``before``; defaults to the resume tail.
+   */
+  limit?: number;
 }
 /**
  * This interface was referenced by `RavenRpcRoot`'s JSON-Schema
@@ -3940,9 +3970,21 @@ export interface SessionResumeResult {
   session_id: string;
   info: SessionInitInfo;
   /**
-   * Every stored message, not a sliced history: N stored is N on the wire.
+   * The last ``sessions.resume_tail`` stored messages (all of them when that is 0), or the page asked for with ``before``.
    */
   messages: TranscriptMessage[];
+  /**
+   * Stored rows in the whole transcript; absent when all are served.
+   */
+  total_messages?: number;
+  /**
+   * Row index of ``messages[0]`` in the stored transcript.
+   */
+  oldest_index?: number;
+  /**
+   * True when rows older than ``messages[0]`` exist.
+   */
+  has_more?: boolean;
 }
 /**
  * This interface was referenced by `RavenRpcRoot`'s JSON-Schema
@@ -4215,6 +4257,10 @@ export interface TurnSubscribeResult {
    * A turn is in flight on this session, and this subscription receives the rest of it.
    */
   running?: boolean;
+  /**
+   * Newest restart-recovery notice published for this session, when there is one.
+   */
+  latest_resume_notice_id?: string | null;
 }
 /**
  * This interface was referenced by `RavenRpcRoot`'s JSON-Schema
@@ -4686,6 +4732,8 @@ export interface ConfigSetResult {
  */
 export interface ConfigUnsetParams {
   key: string;
+  session_id?: string;
+  scope?: 'session' | 'default';
 }
 /**
  * This interface was referenced by `RavenRpcRoot`'s JSON-Schema
@@ -7514,6 +7562,13 @@ export interface SlashExecParams {
 export interface SlashExecResult {
   output: string;
   warning?: string;
+  action?: string;
+  message?: string;
+  error_code?: string;
+  disambiguation_choices?: string[];
+  skill_input_resolution?: {
+    [k: string]: unknown;
+  };
 }
 /**
  * This interface was referenced by `RavenRpcRoot`'s JSON-Schema
@@ -8562,6 +8617,12 @@ export interface CommandDispatchResult {
   output?: string;
   name?: string;
   message?: string;
+  notice?: string;
+  error_code?: string;
+  disambiguation_choices?: string[];
+  skill_input_resolution?: {
+    [k: string]: unknown;
+  };
 }
 /**
  * This interface was referenced by `RavenRpcRoot`'s JSON-Schema

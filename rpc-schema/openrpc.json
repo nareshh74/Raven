@@ -787,6 +787,14 @@
             "running": {
               "type": "boolean",
               "description": "A turn is in flight on this session, and this subscription receives the rest of it."
+            },
+            "latest_resume_notice_id": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "default": null,
+              "description": "Newest restart-recovery notice published for this session, when there is one."
             }
           }
         }
@@ -13629,6 +13637,11 @@
           "reason": {
             "type": "string"
           },
+          "notice_id": {
+            "type": "string",
+            "default": "",
+            "description": "Recovery notices only: the id the live notice carried."
+          },
           "full_detail": {
             "type": "string",
             "description": "The failure's long account beside the bounded reason, for a reader who expands the row: the runner's own text, credentials scrubbed, capped at 8000 characters. Absent when the bounded text already is the whole account."
@@ -16182,6 +16195,16 @@
               },
               "target": {
                 "$ref": "#/components/schemas/DirectTarget"
+              },
+              "reason": {
+                "type": "string",
+                "default": "",
+                "description": "For `session_resume`: why the turn was parked, if it was."
+              },
+              "notice_id": {
+                "type": "string",
+                "default": "",
+                "description": "For `session_resume`: stable id so a replayed frame draws once."
               }
             }
           }
