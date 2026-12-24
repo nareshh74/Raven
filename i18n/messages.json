@@ -8722,16 +8722,20 @@
       "zh": "正在加载更早的消息…"
     },
     "gui.transcript.earlier_failed": {
-      "en": "Couldn't load earlier messages."
+      "en": "Couldn't load earlier messages.",
+      "zh": "无法加载更早的消息。"
     },
     "gui.transcript.earlier_mismatch": {
-      "en": "Couldn't continue scrollback."
+      "en": "Couldn't continue scrollback.",
+      "zh": "无法继续向上滚动查看历史消息。"
     },
     "gui.transcript.retry": {
-      "en": "Retry"
+      "en": "Retry",
+      "zh": "重试"
     },
     "gui.transcript.reload_history": {
-      "en": "Reload history"
+      "en": "Reload history",
+      "zh": "重新加载历史消息"
     },
     "gui.transcript.jump_latest": {
       "en": "Jump to latest",

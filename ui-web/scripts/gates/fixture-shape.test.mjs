@@ -285,6 +285,8 @@ const UNSENT = new Set([
   'system.hello.platform',
   // turn.cancel: 1 -- the offline stop always lands, and busy rides a refusal alone
   'turn.cancel.busy',
+  // Scripted turns never park; the registry's recovery tests exercise this field.
+  'turn.subscribe.latest_resume_notice_id',
   // session.compress / session.create: 1 each -- only resuming an Imported Session sets read_only
   'session.compress.info.read_only', 'session.create.info.read_only',
   // model.options: 1 -- decision-model protocol choices are only populated when a decision model is configured
