@@ -70,6 +70,7 @@ repository's commit conventions.
 | `security` | Outbound address policy and prompt-injection fences |
 | `session` | Session storage, session resolution, titles, and transcript export |
 | `skill_hub` | SkillHub search, skill retrieval, bundle installation, and install policy |
+| `skills` | Shared contracts for skill activation and runtime selection |
 | `spine` | Turn scheduling, concurrency lanes, cancellation, and event delivery |
 | `stint` | What one multi-round run needs: the record, its checkout, ownership grades, the journal window and the checks |
 | `templates` | Packaged workspace files, prompt packs, and agent scaffolding templates |

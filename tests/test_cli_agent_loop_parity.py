@@ -56,6 +56,10 @@ class Difference(NamedTuple):
 # tests below make either shape visible -- an undeclared difference fails, and so
 # does an entry that no longer matches the code.
 LEDGER: dict[str, Difference] = {
+    "acp_mcp_prewarm_timeout_seconds": Difference(
+        absent_from=frozenset({"agent", "gateway"}),
+        reason="Only the shared TUI/ACP engine stack serves ACP and reads its first-turn prewarm timeout.",
+    ),
     "cron_service": Difference(
         absent_from=frozenset({"agent"}),
         reason=(

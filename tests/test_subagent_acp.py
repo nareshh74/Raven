@@ -4437,10 +4437,14 @@ async def test_a_definitively_failed_first_turn_unbinds_its_session(tmp_path: Pa
     cfg = stub_config("a", mode="empty_turn" if failure == "empty_turn" else "ok")
     registry = InstanceRegistry(path=tmp_path / "instances.json")
     backend = AcpAgentBackend(
-        name="a", command=cfg.command, env=dict(cfg.env),
-        snapshot=_snapshot("a", cfg, can_resume=True, can_load=True), registry=registry,
+        name="a",
+        command=cfg.command,
+        env=dict(cfg.env),
+        snapshot=_snapshot("a", cfg, can_resume=True, can_load=True),
+        registry=registry,
     )
     if failure == "settle":
+
         async def refused(*args, **kwargs):
             raise AcpEmptyTurnError("Definitive session setup failure")
 
@@ -4467,8 +4471,11 @@ async def test_cancelled_session_setup_keeps_early_binding(tmp_path: Path, monke
     cfg = stub_config("a")
     registry = InstanceRegistry(path=tmp_path / "instances.json")
     backend = AcpAgentBackend(
-        name="a", command=cfg.command, env=dict(cfg.env),
-        snapshot=_snapshot("a", cfg, can_resume=True, can_load=True), registry=registry,
+        name="a",
+        command=cfg.command,
+        env=dict(cfg.env),
+        snapshot=_snapshot("a", cfg, can_resume=True, can_load=True),
+        registry=registry,
     )
 
     async def interrupted(client, session_id, **kwargs):
@@ -4581,7 +4588,9 @@ async def test_a_prompt_timeout_with_unsettled_cancel_drops_the_stateful_binding
     )
     with charter_scope(Charter(timeout_s=0.05)) if charter_deadline else contextlib.nullcontext():
         with pytest.raises(AcpTimeoutError, match=r"session/prompt timed out after 0\.05s.*hard ceiling"):
-            await backend.run("hang on", task_id="t1", workspace=tmp_path, session_key="s", instance="work", executor=None)
+            await backend.run(
+                "hang on", task_id="t1", workspace=tmp_path, session_key="s", instance="work", executor=None
+            )
     assert await registry.lookup("s", "a", "work", kind="acp") is None
     assert [(r["agent"], r["handle"]) for r in registry.list_instances("s")] == [("a", "work")]
 
@@ -5854,10 +5863,7 @@ async def test_live_steps_finish_offloads_disk_writes_from_event_loop(
 
     monkeypatch.setattr(observability, "_write_step", _slow_write)
 
-    events = [
-        {"t": "say", "text": f"step {i}", "at": "2026-01-01T00:00:01+00:00"}
-        for i in range(4)
-    ]
+    events = [{"t": "say", "text": f"step {i}", "at": "2026-01-01T00:00:01+00:00"} for i in range(4)]
 
     ticks = 0
     stop = False
@@ -6367,10 +6373,10 @@ async def test_responsiveness_probes_only_the_idle_and_stale() -> None:
 
         return SimpleNamespace(prompting=prompting, idle_seconds=idle, probe=probe, name=name)
 
-    busy = SimpleNamespace(client=_client(prompting=True, idle=9999.0, answers=False, name="busy"))
-    fresh = SimpleNamespace(client=_client(prompting=False, idle=1.0, answers=False, name="fresh"))
-    stale_live = SimpleNamespace(client=_client(prompting=False, idle=9999.0, answers=True, name="ok"))
-    stale_dead = SimpleNamespace(client=_client(prompting=False, idle=9999.0, answers=False, name="gone"))
+    busy = SimpleNamespace(alive=True, client=_client(prompting=True, idle=9999.0, answers=False, name="busy"))
+    fresh = SimpleNamespace(alive=True, client=_client(prompting=False, idle=1.0, answers=False, name="fresh"))
+    stale_live = SimpleNamespace(alive=True, client=_client(prompting=False, idle=9999.0, answers=True, name="ok"))
+    stale_dead = SimpleNamespace(alive=True, client=_client(prompting=False, idle=9999.0, answers=False, name="gone"))
 
     assert await AcpConnectionPool._responsive(busy) is True
     assert await AcpConnectionPool._responsive(fresh) is True

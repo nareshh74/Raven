@@ -62,6 +62,8 @@ def test_the_private_key_is_renamed_for_storage(tmp_path) -> None:
     from raven.agent.loop.main import AgentLoop
 
     class _Session:
+        key = "tui:default"
+
         def __init__(self):
             self.entries = []
 
@@ -83,6 +85,8 @@ def test_an_unmarked_turn_stores_no_origin() -> None:
     from raven.agent.loop.main import AgentLoop
 
     class _Session:
+        key = "tui:default"
+
         def __init__(self):
             self.entries = []
 
@@ -224,6 +228,8 @@ def test_the_silent_key_is_renamed_for_storage() -> None:
     from raven.agent.loop.main import AgentLoop
 
     class _Session:
+        key = "tui:default"
+
         def __init__(self):
             self.entries = []
 
@@ -245,6 +251,8 @@ def test_an_ordinary_assistant_row_stores_no_silent_flag() -> None:
     from raven.agent.loop.main import AgentLoop
 
     class _Session:
+        key = "tui:default"
+
         def __init__(self):
             self.entries = []
 
