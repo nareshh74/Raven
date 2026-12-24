@@ -590,13 +590,23 @@ pub fn mark_verified_read(
         if !marked.insert((routed_id.to_string(), rel.clone())) {
             continue;
         }
-        ledger.mark_ref_read(
-            runtime,
-            session,
-            routed_id,
-            &rel,
-            Some(&release.pack_digest),
-        )?;
+        if runtime == "hermes" && is_manual && skill.id == "worktrunk"
+            && release.skills.iter().any(|pinned| {
+                pinned.id == skill.id && pinned.sha256 == skill.sha256
+                    && Path::new(&pinned.skill_md_path).canonicalize().ok().as_ref() == Some(&path)
+            })
+        {
+            if crate::types::sha256_file(&path).map(|(digest, _)| digest).ok().as_deref()
+                != Some(skill.sha256.as_str())
+            {
+                continue;
+            }
+            ledger.record_verified_manifest_manual(
+                runtime, session, &release.pack_digest, routed_id, &skill, turn,
+            )?;
+        } else {
+            ledger.mark_ref_read(runtime, session, routed_id, &rel, Some(&release.pack_digest))?;
+        }
         ledger.telemetry_with_ref(
             runtime,
             session,
