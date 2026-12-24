@@ -857,7 +857,9 @@ export function ModelPicker({ gw, launcher, onCancel, onSelect, scope, sessionId
             value: { model, provider: provider.slug, protocol: decisionProtocols[decisionProtocolIdx]?.id ?? null }
           }).then(raw => {
             const result = asRpcResult<{ applied?: boolean; decisionModel?: { advisories?: { message: string }[] } }>(raw)
-            if (!result?.applied) throw new Error('Decision model was not saved')
+            if (!result?.applied) {
+              throw new Error('Decision model was not saved')
+            }
             setDecisionNotice(result.decisionModel?.advisories?.map(item => item.message).join(' · ') || 'Decision model saved')
           }).catch((error: unknown) => setErr(rpcErrorMessage(error))).finally(() => setKeySaving(false))
         } else {

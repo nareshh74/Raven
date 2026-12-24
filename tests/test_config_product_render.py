@@ -1634,9 +1634,13 @@ def test_windows_launchers_wait_for_the_server_and_forward_its_exit(launcher_pat
     )
     monkeypatch.setattr(sys, "platform", "win32")
     calls = []
+    expected_kwargs = {}
+    if launcher_path.parent.name == "agents_scaffold":
+        expected_kwargs = {"creationflags": getattr(launcher.subprocess, "CREATE_NO_WINDOW", 0)}
 
-    def wait_for_child(argv):
+    def wait_for_child(argv, **kwargs):
         calls.append(argv)
+        assert kwargs == expected_kwargs
         return exit_code
 
     monkeypatch.setattr(launcher.subprocess, "call", wait_for_child)

@@ -338,7 +338,7 @@ export interface TranscriptTurnEnded {
   status: string;
   reason?: string;
   /**
-   * Recovery notices only: the id the live notice carried.
+   * Stable id of the recovery notice.
    */
   notice_id?: string;
   /**
@@ -1417,6 +1417,16 @@ export interface CommandsCatalogResponse {
    * Optional warning pushed to TUI activity strip (e.g. 'skill store not initialized').
    */
   warning?: string;
+  /**
+   * Dynamic V2 skill slash commands (skill_engine_mode == 'v2' only).
+   */
+  skill_commands?: {
+    [k: string]: JsonValue;
+  }[];
+  /**
+   * 'v2' when the V2 skill engine owns slash ingress.
+   */
+  skill_engine_mode?: string;
 }
 /**
  * A turn the runtime opened (a delegated result re-entering the session) has begun. `turn.send` owns `message.start`, and the spine suppresses it for these turns, so this event is the client's only live signal that a new turn started. It advances the client's live turn bookkeeping (the workspace record's turn number, which the artifact bar reads), enters the busy state, and -- when `delegated` is present -- carries the delivery identity AND the injected text, so the delivery row is drawn at the moment the result is actually visible (its turn started), not when it was submitted. A stored delegated user entry draws the same row on replay, which is what keeps the two views in step.
@@ -1532,13 +1542,13 @@ export interface NoticeEvent {
     transient?: boolean;
     target?: DirectTarget;
     /**
-     * For `session_resume`: why the turn was parked, if it was.
-     */
-    reason?: string;
-    /**
-     * For `session_resume`: stable id so a replayed frame draws once.
+     * Stable id for a session recovery notice.
      */
     notice_id?: string;
+    /**
+     * Why the turn was parked, for session recovery notices.
+     */
+    reason?: string;
   };
 }
 export interface TokenDeltaEvent {
@@ -3510,9 +3520,9 @@ export interface TurnSubscribeResult {
    */
   running?: boolean;
   /**
-   * Newest restart-recovery notice published for this session, when there is one.
+   * Stable id of the last recovery notice for this session, when available.
    */
-  latest_resume_notice_id?: string | null;
+  latest_resume_notice_id?: string;
 }
 export interface TurnUnsubscribeParams {
   subscription_id: string;
@@ -4393,6 +4403,16 @@ export interface CommandsCatalogResult {
    * Optional warning pushed to TUI activity strip (e.g. 'skill store not initialized').
    */
   warning?: string;
+  /**
+   * Dynamic V2 skill slash commands (skill_engine_mode == 'v2' only).
+   */
+  skill_commands?: {
+    [k: string]: JsonValue;
+  }[];
+  /**
+   * 'v2' when the V2 skill engine owns slash ingress.
+   */
+  skill_engine_mode?: string;
 }
 export interface VoiceToggleParams {
   action?: string;
@@ -5827,6 +5847,13 @@ export interface SlashExecParams {
 export interface SlashExecResult {
   output: string;
   warning?: string;
+  action?: string;
+  message?: string;
+  error_code?: string;
+  disambiguation_choices?: string[];
+  skill_input_resolution?: {
+    [k: string]: JsonValue;
+  };
 }
 export interface CompleteSlashParams {
   word?: string;
@@ -6611,6 +6638,12 @@ export interface CommandDispatchResult {
   output?: string;
   name?: string;
   message?: string;
+  notice?: string;
+  error_code?: string;
+  disambiguation_choices?: string[];
+  skill_input_resolution?: {
+    [k: string]: JsonValue;
+  };
 }
 export interface DelegationStatusParams {}
 export interface DelegationStatusResult {
