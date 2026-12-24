@@ -17,12 +17,15 @@ from types import SimpleNamespace
 import pytest
 
 from raven.agent.loop.main import AgentLoop
+from raven.config.live import LiveConfig
 from raven.config.raven import MemoryConfig, SkillForgeRouterConfig
 from raven.context_engine.segments.identity import IdentitySegmentBuilder
 from raven.context_engine.segments.memory import MemorySegmentBuilder
 from raven.memory_engine.skill_forge.backend_source import BackendSkillSource
 from raven.memory_engine.skill_forge.router import SkillForgeRouter
 from raven.memory_engine.store_pipeline import StorePipeline
+from raven.spine.message import ChatType, Source
+from raven.spine.turn import Origin, TurnRequest
 
 
 class _Backend:
@@ -59,6 +62,7 @@ def _loop(*, builders: list, router: SkillForgeRouter | None) -> AgentLoop:
     stand-in would let a rename or a lost record pass.
     """
     loop = object.__new__(AgentLoop)
+    loop._live_config = LiveConfig()
     loop.backend = None
     loop.memory_config = MemoryConfig()
     loop._skill_forge_router_config = SkillForgeRouterConfig(
@@ -352,12 +356,15 @@ async def test_run_turn_counts_itself_so_a_switch_waits(monkeypatch) -> None:
     old, new = _Backend(), _Backend()
     loop = _loop(builders=[], router=None)
     loop.backend = old
-    loop.sessions = None
+    session = SimpleNamespace(metadata={}, messages=[])
+    loop.sessions = SimpleNamespace(get_or_create=lambda _key: session)
+    loop._provider_pool = None
+    loop._acp_mcp_prewarm_timeout_seconds = 0
     loop.harness = None
     loop._playbooks = None
     loop._with_live_window = lambda binding: binding
     loop.binding_for_session = lambda _key: object()
-    loop._turn_scope = lambda: nullcontext()
+    loop._turn_scope = lambda **_kwargs: nullcontext()
     loop.tools = SimpleNamespace(
         session_scope_for=lambda _key: nullcontext(),
         turn_scope=lambda: nullcontext(),
@@ -397,12 +404,11 @@ async def test_run_turn_counts_itself_so_a_switch_waits(monkeypatch) -> None:
         return "done"
 
     loop._run_turn = _run_turn
-    req = SimpleNamespace(
-        conversation="s1",
-        source=None,
-        direct_target=None,
+    req = TurnRequest(
+        origin=Origin.USER,
+        source=Source("tui", "s1", "user", ChatType.DM),
         text="hi",
-        playbook_mode=None,
+        conversation="s1",
     )
 
     out = await loop.run_turn(req, lambda *_a, **_k: None, lambda *_a, **_k: None)

@@ -204,7 +204,8 @@ class LiteLLMProvider(LiteLLMShape):
         if self._provider_name == "github_copilot":
             import asyncio
             import time
-            from litellm.llms.github_copilot.authenticator import Authenticator, CopilotCachedKey
+
+            from litellm.llms.github_copilot import authenticator
             from litellm.llms.github_copilot.common_utils import get_copilot_default_headers
 
             now_mono = time.monotonic()
@@ -212,16 +213,18 @@ class LiteLLMProvider(LiteLLMShape):
             if cached is not None and now_mono < cached[2]:
                 resolved_base, token = cached[0], cached[1]
             else:
+
                 def credentials() -> tuple[str | None, str, float]:
-                    auth = Authenticator()
+                    auth = authenticator.Authenticator()
                     token_val = auth.get_api_key()
                     base_val = auth.get_api_base()
                     ttl = 60.0
                     unsaved_fn = getattr(auth, "_unsaved_api_key", None)
                     read_fn = getattr(auth, "_read_api_key_file", None)
+                    cached_key_type = getattr(authenticator, "CopilotCachedKey", None)
                     key_obj = unsaved_fn() if callable(unsaved_fn) else None
-                    if key_obj is None and callable(read_fn):
-                        key_obj = read_fn(CopilotCachedKey)
+                    if key_obj is None and callable(read_fn) and cached_key_type is not None:
+                        key_obj = read_fn(cached_key_type)
                     expires_at = getattr(key_obj, "expires_at", None)
                     if isinstance(expires_at, (int, float)):
                         ttl = min(300.0, max(0.0, float(expires_at) - time.time() - 60.0))
@@ -236,6 +239,23 @@ class LiteLLMProvider(LiteLLMShape):
             headers.pop("Authorization", None)
             headers["x-goog-api-key"] = self.api_key
         return base, headers
+
+    def _apply_endpoint_options(self, kwargs: dict[str, Any]) -> None:
+        # Pass api_key directly — more reliable than env vars alone
+        if self.api_key:
+            kwargs["api_key"] = self.api_key
+
+        # Pass api_base for custom endpoints
+        if self.api_base:
+            kwargs["api_base"] = self.api_base
+
+        # Pass extra headers (e.g. APP-Code for AiHubMix)
+        if self.extra_headers:
+            kwargs["extra_headers"] = self.extra_headers
+
+        # Pass provider-specific body extras (e.g. OpenRouter routing pin)
+        if self.extra_body:
+            _merge_extra_body(kwargs, self.extra_body)
 
     def _apply_model_overrides(self, model: str, kwargs: dict[str, Any]) -> None:
         """Layer per-model parameter overrides: registry defaults, config on top.
@@ -478,21 +498,7 @@ class LiteLLMProvider(LiteLLMShape):
         # Apply model-specific overrides (e.g. kimi-k2.5 temperature)
         self._apply_model_overrides(model, kwargs)
 
-        # Pass api_key directly — more reliable than env vars alone
-        if self.api_key:
-            kwargs["api_key"] = self.api_key
-
-        # Pass api_base for custom endpoints
-        if self.api_base:
-            kwargs["api_base"] = self.api_base
-
-        # Pass extra headers (e.g. APP-Code for AiHubMix)
-        if self.extra_headers:
-            kwargs["extra_headers"] = self.extra_headers
-
-        # Pass provider-specific body extras (e.g. OpenRouter routing pin)
-        if self.extra_body:
-            _merge_extra_body(kwargs, self.extra_body)
+        self._apply_endpoint_options(kwargs)
 
         if reasoning_effort:
             kwargs["reasoning_effort"] = reasoning_effort
@@ -614,18 +620,11 @@ class LiteLLMProvider(LiteLLMShape):
 
         self._apply_model_overrides(model, kwargs)
 
-        if self.api_key:
-            kwargs["api_key"] = self.api_key
-        if self.api_base:
-            kwargs["api_base"] = self.api_base
+        self._apply_endpoint_options(kwargs)
         # Same override as chat(): the streaming handlers adopt a prebuilt
         # client too, so a `tls_verify=False` section streams through it.
         if not self.tls_verify:
             kwargs["client"] = self._verify_off_client_for_route()
-        if self.extra_headers:
-            kwargs["extra_headers"] = self.extra_headers
-        if self.extra_body:
-            _merge_extra_body(kwargs, self.extra_body)
         if reasoning_effort:
             kwargs["reasoning_effort"] = reasoning_effort
             kwargs["drop_params"] = True

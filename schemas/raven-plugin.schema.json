@@ -39,6 +39,20 @@
           "title": "Session Observers",
           "type": "array"
         },
+        "skill_engines": {
+          "items": {
+            "$ref": "#/$defs/SkillEngineContribution"
+          },
+          "title": "Skill Engines",
+          "type": "array"
+        },
+        "slash_commands": {
+          "items": {
+            "$ref": "#/$defs/SlashCommandContribution"
+          },
+          "title": "Slash Commands",
+          "type": "array"
+        },
         "tool_gates": {
           "items": {
             "$ref": "#/$defs/ToolGateContribution"
@@ -162,6 +176,65 @@
       "title": "SessionObserverContribution",
       "type": "object"
     },
+    "SkillEngineContribution": {
+      "description": "One skill engine contribution.",
+      "properties": {
+        "api_version": {
+          "title": "Api Version",
+          "type": "integer"
+        },
+        "capabilities": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Capabilities",
+          "type": "array"
+        },
+        "entrypoint": {
+          "minLength": 1,
+          "title": "Entrypoint",
+          "type": "string"
+        },
+        "id": {
+          "minLength": 1,
+          "title": "Id",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "entrypoint",
+        "api_version"
+      ],
+      "title": "SkillEngineContribution",
+      "type": "object"
+    },
+    "SlashCommandContribution": {
+      "description": "One slash command provider contribution.",
+      "properties": {
+        "id": {
+          "minLength": 1,
+          "title": "Id",
+          "type": "string"
+        },
+        "priority": {
+          "default": 50,
+          "title": "Priority",
+          "type": "integer"
+        },
+        "provider": {
+          "minLength": 1,
+          "title": "Provider",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "provider"
+      ],
+      "title": "SlashCommandContribution",
+      "type": "object"
+    },
     "ToolContribution": {
       "description": "One ``[[plugin.contributes.tools]]`` entry.\n\n``factory`` is a ``module.path:callable`` resolving to a\n``Callable[[PluginContext], Tool]`` \u2014 it returns a single\n:class:`~raven.contracts.tool.Tool` the host registers into the\nagent's tool set at boot. One tool per entry; a plugin exposing\nseveral tools lists several entries.",
       "properties": {
@@ -252,6 +325,18 @@
           ],
           "default": null,
           "title": "Raven"
+        },
+        "skill_engine_api_version": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Skill Engine Api Version"
         },
         "version": {
           "minLength": 1,

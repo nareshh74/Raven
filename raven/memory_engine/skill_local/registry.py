@@ -144,6 +144,7 @@ def compute_skill_digest(raw_text: str) -> str:
     """Return the SHA-256 hex digest of a SKILL.md document."""
     return hashlib.sha256(raw_text.encode("utf-8")).hexdigest()
 
+
 # Default builtin skills directory.
 #
 # Resolves to ``raven/memory_engine/skills/`` — the built-in markdown
@@ -194,12 +195,8 @@ def build_skill_meta(
         always_apply = False
     inject = _resolve_inject(frontmatter, nested)
 
-    triggers = _coerce_str_tuple(
-        nested.get("triggers") if "triggers" in nested else frontmatter.get("triggers")
-    )
-    keywords = _coerce_str_tuple(
-        nested.get("keywords") if "keywords" in nested else frontmatter.get("keywords")
-    )
+    triggers = _coerce_str_tuple(nested.get("triggers") if "triggers" in nested else frontmatter.get("triggers"))
+    keywords = _coerce_str_tuple(nested.get("keywords") if "keywords" in nested else frontmatter.get("keywords"))
     try:
         paths = _resolve_paths_aliases(frontmatter, nested)
     except ValueError as exc:
@@ -359,7 +356,11 @@ class _ChangeWatch:
         # file name | dir name | size | last write, whole subtree; slow registration stays outside _guard
         for root in roots:
             ids[root] = self._identity(root)  # before registering: a swap in between shows on the next poll
-            handle = self._k32.FindFirstChangeNotificationW(root, True, 0x1 | 0x2 | 0x8 | 0x10) if os.path.isdir(root) else None
+            handle = (
+                self._k32.FindFirstChangeNotificationW(root, True, 0x1 | 0x2 | 0x8 | 0x10)
+                if os.path.isdir(root)
+                else None
+            )
             ok = handle not in (None, 0, 2**64 - 1, 2**32 - 1)
             fresh[root] = handle if ok else 0
             if not ok and os.path.isdir(root):
@@ -388,9 +389,14 @@ class _ChangeWatch:
                 elif not handle:
                     if check_missing and os.path.isdir(root):  # root appeared since arm
                         return True
-                elif check_ids and self._identity(root) != self._ids.get(root):  # replaced at the same path: handle watches the old dir
+                elif check_ids and self._identity(root) != self._ids.get(
+                    root
+                ):  # replaced at the same path: handle watches the old dir
                     return True
-                elif self._k32.WaitForSingleObject(handle, 0) in (0, 0xFFFFFFFF):  # signalled, or WAIT_FAILED: rescan + rearm
+                elif self._k32.WaitForSingleObject(handle, 0) in (
+                    0,
+                    0xFFFFFFFF,
+                ):  # signalled, or WAIT_FAILED: rescan + rearm
                     return True
             return False
 
@@ -401,6 +407,7 @@ class SkillRegistry:
     Two-layer discovery: ``workspace/skills/`` takes precedence over the
     packaged ``builtin`` directory when names collide.
     """
+
     _BACKOFF_CAP = 30.0
 
     def _backoff(self, fails: int) -> float:
@@ -518,16 +525,21 @@ class SkillRegistry:
                 self._disk_dirty = True
                 return True
         roots = [str(root) for root, _, _ in self._layers()]
-        if self._watch.active and self._watch.poll(roots):
+        watch_active = self._watch.active
+        if watch_active and self._watch.poll(roots):
             self._disk_dirty = True
         else:
             reconcile = self._watch.reconcile_due()
-            if (reconcile and any(
-                self._file_stamp(path) != stamp for path, stamp in self._linked_stamps.items()
-            )) or ((not self._watch.active or self._watch.failed or reconcile) and any(
-                self._file_stamp(path) != stamp
-                for path, stamp in (*self._disk_signature.items(), *self._directory_stamps.items())
-            )):
+            if (
+                (not watch_active or reconcile)
+                and any(self._file_stamp(path) != stamp for path, stamp in self._linked_stamps.items())
+            ) or (
+                (not watch_active or self._watch.failed or reconcile)
+                and any(
+                    self._file_stamp(path) != stamp
+                    for path, stamp in (*self._disk_signature.items(), *self._directory_stamps.items())
+                )
+            ):
                 self._disk_dirty = True
         return self._disk_dirty
 
@@ -559,9 +571,12 @@ class SkillRegistry:
             errs: list[bool] = []
             for root, _, _ in self._layers():
                 for directory, _ in self._iter_skill_dirs(
-                    root, max_depth=self._scan_max_depth, directory_stamps=directories,
+                    root,
+                    max_depth=self._scan_max_depth,
+                    directory_stamps=directories,
                     linked_stamps=linked,
-                    truncated=trunc, errors=errs,
+                    truncated=trunc,
+                    errors=errs,
                 ):
                     path = str(directory / "SKILL.md")
                     stamp = self._file_stamp(path, errors=errs)
@@ -591,8 +606,7 @@ class SkillRegistry:
                 if signature != self._disk_signature or retry:
                     self._snapshot = None
                     self._disk_metas = {
-                        key: cached for key, cached in self._disk_metas.items()
-                        if signature.get(key[0]) == cached[0]
+                        key: cached for key, cached in self._disk_metas.items() if signature.get(key[0]) == cached[0]
                     }
                     self._disk_revision += 1
                 self._disk_signature = signature
@@ -846,7 +860,9 @@ class SkillRegistry:
                 if self._last_complete is not None:
                     log.warning("Skill scan hit the entry cap; serving the last complete catalog")
                     return self._last_complete
-                raise RuntimeError("skill catalog unavailable: scan hit the entry cap before a complete catalog existed")
+                raise RuntimeError(
+                    "skill catalog unavailable: scan hit the entry cap before a complete catalog existed"
+                )
             self._scan_fails, self._scan_retry_at = 0, None
             self._snapshot = self._last_complete = published
             for source, generation in dirty_sources.items():
@@ -984,11 +1000,15 @@ class SkillRegistry:
                     with os.scandir(directory) as it:
                         for entry in it:
                             scanned += 1
-                            if scanned > max_entries:  # shortcut: hard cap on adversarial trees, raise if a real catalog hits it
+                            if (
+                                scanned > max_entries
+                            ):  # shortcut: hard cap on adversarial trees, raise if a real catalog hits it
                                 if truncated is not None:
                                     truncated.append(True)
                                 return
-                            if entry.name == "workspaces" and os.sep == "/":  # the old loader's "/workspaces/" test only ever matched POSIX paths
+                            if (
+                                entry.name == "workspaces" and os.sep == "/"
+                            ):  # the old loader's "/workspaces/" test only ever matched POSIX paths
                                 continue
                             try:
                                 if entry.is_dir(follow_symlinks=True):
@@ -1000,7 +1020,11 @@ class SkillRegistry:
                                     linked_stamps[entry.path] = None  # dangling dir link
                                     linked_stamps[os.path.realpath(entry.path)] = None
                             except OSError as exc:
-                                if errors is not None and not isinstance(exc, _VANISHED) and not _persistent_denial(exc):
+                                if (
+                                    errors is not None
+                                    and not isinstance(exc, _VANISHED)
+                                    and not _persistent_denial(exc)
+                                ):
                                     errors.append(True)
                                 continue
                 except OSError as exc:

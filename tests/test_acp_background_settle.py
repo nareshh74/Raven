@@ -342,7 +342,7 @@ async def _open(snapshot: Any, *, with_meta: bool = True, fresh: bool = False) -
     backend._registry = _KnownSession()
     client = _RecordingClient()
     if fresh:
-        backend._registry = SimpleNamespace(lookup=_none)
+        backend._registry = SimpleNamespace(lookup=_none, commit=_none)
     meta = backend_meta() if with_meta else None
     await backend._open_session(
         client,
@@ -897,6 +897,7 @@ async def test_responsiveness_skips_probing_while_a_session_is_held():
         return False
 
     settling = SimpleNamespace(
+        alive=True,
         client=SimpleNamespace(prompting=False, idle_seconds=9999.0, probe=probe, name="claude"),
         holds_a_session=lambda: True,
     )

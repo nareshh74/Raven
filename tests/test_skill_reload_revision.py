@@ -1,13 +1,15 @@
 """Regression: registry revision tracks disk edits cheaply (H1/H3) and
 organ_glue router/snapshot cache keys include blocklist (H2)."""
-import os
 
-import pytest
+import os
 import subprocess
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import Event
+from types import SimpleNamespace
+
+import pytest
 
 from raven.agent.tools.skill_gates import SkillReadTracker
 from raven.context_engine.runtime_context import SKILL_RELOAD_STATES
@@ -60,7 +62,7 @@ def test_warm_check_220_skills_under_10ms(tmp_path):
         reg.revision()
         times.append(time.perf_counter() - t)
     times.sort()
-    assert times[150] < 0.010 and times[284] < 0.010, f"p50={times[150]*1000:.2f} p95={times[284]*1000:.2f} ms"
+    assert times[150] < 0.010 and times[284] < 0.010, f"p50={times[150] * 1000:.2f} p95={times[284] * 1000:.2f} ms"
     before = reg.revision()
     p = tmp_path / "builtin" / "skill-7" / "SKILL.md"
     p.write_text(p.read_text() + "edited!", encoding="utf-8")
@@ -71,7 +73,8 @@ def _directory_link(link, target):
     if os.name == "nt":
         subprocess.run(
             ["cmd.exe", "/c", "mklink", "/J", str(link), str(target)],
-            check=True, capture_output=True,
+            check=True,
+            capture_output=True,
         )
     else:
         link.symlink_to(target, target_is_directory=True)
@@ -244,6 +247,7 @@ def test_warm_check_does_not_walk_tree(tmp_path, monkeypatch):
 
 def test_router_cache_key_includes_blocklist():
     import inspect
+
     from raven.agent.loop.organ_glue import OrganGlueMixin
 
     src = inspect.getsource(OrganGlueMixin._get_session_skill_router)
@@ -355,7 +359,9 @@ def test_entry_cap_never_publishes_an_incomplete_catalog(tmp_path, monkeypatch):
     with monkeypatch.context() as patch:
         patch.setattr(SkillRegistry, "_MAX_SCAN_ENTRIES", 2)
         initial = reg.revision()
-        with pytest.raises(RuntimeError, match="unavailable"):  # no complete catalog yet: report, never an empty success
+        with pytest.raises(
+            RuntimeError, match="unavailable"
+        ):  # no complete catalog yet: report, never an empty success
             reg.list_all()
         assert reg._snapshot is None and reg._disk_signature is None
     before = reg.list_all()
@@ -509,8 +515,7 @@ def test_multimodal_reload_plus_routed_block_keeps_bookkeeping():
 
     reload_block = '<raven-skill-context source="active_reload" states="a=X">r</raven-skill-context>'
     routed = "<raven-restored-skills>b</raven-restored-skills>"
-    parts = [{"type": "text", "text": "go"}, {"type": "text", "text": reload_block},
-             {"type": "text", "text": routed}]
+    parts = [{"type": "text", "text": "go"}, {"type": "text", "text": reload_block}, {"type": "text", "text": routed}]
     joined = f"{reload_block}\n\n{routed}"
     assert carries_skill_blocks(parts, joined)
     assert not carries_skill_blocks(parts[:2], joined)  # one block stripped
@@ -527,6 +532,7 @@ def test_hook_stripped_reload_is_not_committed():
     msg = _turn(host, ns, [], {"a": "A"}, {})
     host._settle_skill_tracker("s", [msg])  # delivered: commits
     assert not tracker.has_read("a", session_key="s")
+
 
 def test_truncated_reload_body_is_not_committed():
     host, ns = _host()
@@ -596,6 +602,7 @@ def test_watch_poll_is_safe_against_concurrent_rearm(tmp_path):
             f.result()
     assert not errors
 
+
 def test_reload_state_filed_only_after_confirmed_delivery():
     host, ns = _host()
     tracker = host._skill_read_tracker = SkillReadTracker()
@@ -613,10 +620,13 @@ def test_reload_state_filed_only_after_confirmed_delivery():
     assert "active_reload" in msg["content"] or msg.get("content")
     host._settle_skill_tracker("s", [{"role": "user", "content": "go"}])  # stripped before delivery
     assert tracker.resident_keys(session_key="s") == {("a", "A")}  # unseen skill not resident
-    host._append_active_skill_changes("s", "log", [row, msg2 := {"role": "user", "content": "go"}], {"a": "A"}, ns(by_canonical_id=live))
+    host._append_active_skill_changes(
+        "s", "log", [row, msg2 := {"role": "user", "content": "go"}], {"a": "A"}, ns(by_canonical_id=live)
+    )
     host._settle_skill_tracker("s", [msg2])  # delivered
     assert row[SKILL_RELOAD_STATES] == {"a": "B"}
     assert ("a", "B") in tracker.resident_keys(session_key="s")
+
 
 def test_real_save_turn_files_reload_state_only_after_confirmed_delivery():
     from datetime import datetime
@@ -728,8 +738,10 @@ def test_history_validation_is_per_skill():
     for k in "xy":
         tracker.mark_read(k, session_key="s", canonical_id=k, content_digest="A")
     live = {k: ns(content_digest=v, canonical_id=k, name=k, body="b") for k, v in {"x": "B", "y": "C"}.items()}
-    rows = [{"role": "user", "content": "1" + _blk("x", "B"), SKILL_RELOAD_STATES: {"x": "B"}},
-            {"role": "user", "content": "2" + _blk("y", "C"), SKILL_RELOAD_STATES: {"y": "C"}}]
+    rows = [
+        {"role": "user", "content": "1" + _blk("x", "B"), SKILL_RELOAD_STATES: {"x": "B"}},
+        {"role": "user", "content": "2" + _blk("y", "C"), SKILL_RELOAD_STATES: {"y": "C"}},
+    ]
     kept = {"role": "user", "content": _blk("x", "B")}
     msg = {"role": "user", "content": "go"}
     host._append_active_skill_changes("s", "log", [*rows, msg], {"x": "A", "y": "A"}, ns(by_canonical_id=live))
@@ -740,7 +752,6 @@ def test_history_validation_is_per_skill():
 
 def test_confirmed_reload_reaches_disk_and_failed_body_is_not_replayed(tmp_path):
     from datetime import datetime
-    from types import SimpleNamespace as ns
 
     from raven.agent.loop.turn_path import TurnPathMixin
     from raven.context_engine.runtime_context import SKILL_CONTEXT_FIELD
@@ -749,14 +760,14 @@ def test_confirmed_reload_reaches_disk_and_failed_body_is_not_replayed(tmp_path)
     host, _ = _host()
     host._skill_read_tracker = SkillReadTracker()
     host._skill_read_tracker.mark_read("a", session_key="s", canonical_id="a", content_digest="A")
-    live = {"a": ns(content_digest="B", canonical_id="a", name="a", body="b")}
-    saver = ns(_now_fn=datetime.now, _discard_skill_tracker=host._discard_skill_tracker)
+    live = {"a": SimpleNamespace(content_digest="B", canonical_id="a", name="a", body="b")}
+    saver = SimpleNamespace(_now_fn=datetime.now, _discard_skill_tracker=host._discard_skill_tracker)
     saver.__dict__.update(host.__dict__)
     saver._refile_stored_row = lambda *a: TurnPathMixin._refile_stored_row(saver, *a)
     mgr = SessionManager(tmp_path)
     session = mgr.get_or_create("s")
     msg = {"role": "user", "content": "go"}
-    host._append_active_skill_changes("s", "log", [msg], {"a": "A"}, ns(by_canonical_id=live))
+    host._append_active_skill_changes("s", "log", [msg], {"a": "A"}, SimpleNamespace(by_canonical_id=live))
     TurnPathMixin._save_turn(saver, session, [msg], 0)  # opening save
     mgr.save(session)
     row = session.messages[-1]
@@ -764,10 +775,19 @@ def test_confirmed_reload_reaches_disk_and_failed_body_is_not_replayed(tmp_path)
     # (3) failed delivery: turn 2 does not see a replayed reload body and re-issues
     host._discard_skill_tracker("s")
     again = {"role": "user", "content": "go2"}
-    host._append_active_skill_changes("s", "log", [*session.messages, again], {"a": "A"}, ns(by_canonical_id=live))
+    host._append_active_skill_changes(
+        "s", "log", [*session.messages, again], {"a": "A"}, SimpleNamespace(by_canonical_id=live)
+    )
     assert "active_reload" in again["content"] or "active_reload" in str(again.get("_skill_context"))
     # (2) delivered: closing save rewrites the unchanged-content row with state + block
-    host._settle_skill_tracker("s", [again if "active_reload" in again["content"] else {**again, "content": again["content"] + again["_skill_context"]}])
+    host._settle_skill_tracker(
+        "s",
+        [
+            again
+            if "active_reload" in again["content"]
+            else {**again, "content": again["content"] + again["_skill_context"]}
+        ],
+    )
     saver.__dict__.update(host.__dict__)
     TurnPathMixin._save_turn(saver, session, [msg], 0)
     mgr.save(session)
@@ -928,9 +948,10 @@ def test_transient_manual_stat_error_keeps_complete_catalog(tmp_path, monkeypatc
     now[0] += 30
     recovered = reg.list_all()
     assert len(recovered) == 2
-    assert next(m for m in recovered if m.name == "skill-0").content_digest != next(
-        m for m in original if m.name == "skill-0"
-    ).content_digest
+    assert (
+        next(m for m in recovered if m.name == "skill-0").content_digest
+        != next(m for m in original if m.name == "skill-0").content_digest
+    )
     assert reg._scan_retry_at is None
 
 
@@ -956,9 +977,10 @@ def test_transient_manual_read_retains_complete_catalog_until_recovery(tmp_path,
     now[0] = reg._scan_retry_at
     recovered = reg.list_all()
     assert len(recovered) == 2
-    assert next(m for m in recovered if m.name == "skill-0").content_digest != next(
-        m for m in original if m.name == "skill-0"
-    ).content_digest
+    assert (
+        next(m for m in recovered if m.name == "skill-0").content_digest
+        != next(m for m in original if m.name == "skill-0").content_digest
+    )
     assert reg._scan_retry_at is None
     assert not reg._unread
 
@@ -1022,8 +1044,19 @@ def test_metadata_failures_back_off_until_complete_rebuild(tmp_path, monkeypatch
     assert not reg._unread
 
 
+def _stub_native_watch(watch, monkeypatch):
+    monkeypatch.setattr(
+        watch,
+        "_k32",
+        SimpleNamespace(
+            FindFirstChangeNotificationW=lambda *_args: 1234,
+            FindCloseChangeNotification=lambda _handle: True,
+        ),
+    )
+
+
 def test_warm_poll_does_not_scan_unread_deadlines(tmp_path, monkeypatch):
-    from raven.memory_engine.skill_local import registry as R
+    from raven.memory_engine.skill_local import registry as registry_module
 
     reg, now = _reg_with_clock(tmp_path, 220)
 
@@ -1031,7 +1064,7 @@ def test_warm_poll_does_not_scan_unread_deadlines(tmp_path, monkeypatch):
         transient.append(True)
         return None
 
-    monkeypatch.setattr(R, "build_skill_meta", unread)
+    monkeypatch.setattr(registry_module, "build_skill_meta", unread)
     assert reg.list_all() == []
     assert len(reg._unread) == 220
 
@@ -1042,7 +1075,7 @@ def test_warm_poll_does_not_scan_unread_deadlines(tmp_path, monkeypatch):
     reg._unread = NoDeadlineScan(reg._unread)
     monkeypatch.setattr(reg._watch, "poll", lambda roots: False)
     monkeypatch.setattr(reg._watch, "reconcile_due", lambda: False)
-    monkeypatch.setattr(type(reg._watch), "active", property(lambda self: True))
+    _stub_native_watch(reg._watch, monkeypatch)
     revision = reg._disk_revision
     assert [reg.revision() for _ in range(10)] == [revision] * 10
     reg._unread = dict(reg._unread)
@@ -1057,7 +1090,7 @@ def test_linked_stamps_checked_only_when_reconciliation_due(tmp_path, monkeypatc
     reg.list_all()
     revision = reg._disk_revision
     monkeypatch.setattr(reg._watch, "poll", lambda roots: False)
-    monkeypatch.setattr(type(reg._watch), "active", property(lambda self: True))
+    _stub_native_watch(reg._watch, monkeypatch)
     reg._watch._clock = lambda: now[0]
     reg._watch._reconcile_at = now[0] + 30
     real = reg._file_stamp
@@ -1111,10 +1144,7 @@ def test_restored_mixed_history_settles_each_exact_delivered_block(stripped):
     host._settle_skill_tracker("s", [first])
     current = _turn(host, ns, [_history_of(first)], frozen, {"a": "A3", "b": "B2"})
     host._restore_skill_tracker("s", [current])
-    block = next(
-        block for block in _RELOAD_RE.findall(current["content"])
-        if f'states="{stripped}=' in block
-    )
+    block = next(block for block in _RELOAD_RE.findall(current["content"]) if f'states="{stripped}=' in block)
     current["content"] = current["content"].replace(block, "")
     host._settle_skill_tracker("s", [current])
     resident = tracker.resident_keys(session_key="s")
@@ -1148,9 +1178,7 @@ def test_history_restoration_respects_current_update_filtering(filtering):
     resident = tracker.resident_keys(session_key="s")
     assert ("a", "A2") in resident
     assert (("b", "B2") in resident) == (filtering == "kept")
-    assert host._confirmed_reload["s"] == (
-        {"a": "A2", "b": "B2"} if filtering == "kept" else {"a": "A2"}
-    )
+    assert host._confirmed_reload["s"] == ({"a": "A2", "b": "B2"} if filtering == "kept" else {"a": "A2"})
 
 
 @pytest.mark.parametrize("revoked", [False, True])
@@ -1190,10 +1218,10 @@ def test_stripped_reissued_change_does_not_keep_previous_residency(revoked):
 
 
 def test_transient_oserror_retried_with_backoff_past_three_failures(tmp_path, monkeypatch):
-    from raven.memory_engine.skill_local import registry as R
+    from raven.memory_engine.skill_local import registry as registry_module
 
     reg, now = _reg_with_clock(tmp_path)
-    real = R.build_skill_meta
+    real = registry_module.build_skill_meta
     fails = [0]
     lock = [True]
 
@@ -1204,7 +1232,7 @@ def test_transient_oserror_retried_with_backoff_past_three_failures(tmp_path, mo
             return None
         return real(*a, **k)
 
-    monkeypatch.setattr(R, "build_skill_meta", flaky)
+    monkeypatch.setattr(registry_module, "build_skill_meta", flaky)
     assert reg.list_all() == []
     for _ in range(6):  # more than 3 failures, stat unchanged
         now[0] += 40
@@ -1237,10 +1265,10 @@ def test_transient_scandir_error_keeps_catalog_then_recovers(tmp_path, monkeypat
 
 
 def test_deleting_unreadable_skill_stops_rescans(tmp_path, monkeypatch):
-    from raven.memory_engine.skill_local import registry as R
+    from raven.memory_engine.skill_local import registry as registry_module
 
     reg, now = _reg_with_clock(tmp_path, 2)
-    real = R.build_skill_meta
+    real = registry_module.build_skill_meta
     target = str(tmp_path / "builtin" / "skill-0")
 
     def flaky(skill_dir, *a, transient=None, **k):
@@ -1249,7 +1277,7 @@ def test_deleting_unreadable_skill_stops_rescans(tmp_path, monkeypatch):
             return None
         return real(skill_dir, *a, **k)
 
-    monkeypatch.setattr(R, "build_skill_meta", flaky)
+    monkeypatch.setattr(registry_module, "build_skill_meta", flaky)
     reg.list_all()
     assert reg._unread
     import shutil
@@ -1501,7 +1529,9 @@ def _busy(monkeypatch, target, *, winerror, active):
 
     def read_text(self, *a, **k):
         if self == target and active[0]:
-            raise PermissionError(13, "busy", None, winerror)
+            exc = PermissionError(13, "busy")
+            exc.winerror = winerror
+            raise exc
         return real(self, *a, **k)
 
     monkeypatch.setattr(Path, "read_text", read_text)
