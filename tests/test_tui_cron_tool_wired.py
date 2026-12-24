@@ -12,7 +12,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from raven.config.raven import TokenWiseConfig
+from raven.config.raven import RavenConfig
 from tests.conftest import wired_kwarg
 
 
@@ -50,12 +50,7 @@ def patched_tui_build_deps(monkeypatch: pytest.MonkeyPatch, tmp_path):
         lambda _c: MagicMock(),
     )
 
-    ec_config = MagicMock()
-    ec_config.skill_forge = MagicMock()
-    # A real one, not a MagicMock attribute: the loop's TokenWise stack reads
-    # this config's numbers (a breakpoint budget it compares against 1), and a
-    # mock answers every comparison with a TypeError.
-    ec_config.token_wise = TokenWiseConfig()
+    ec_config = RavenConfig()
     monkeypatch.setattr(
         "raven.config.raven.load_raven_config",
         lambda: ec_config,

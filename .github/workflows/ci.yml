@@ -491,6 +491,16 @@ jobs:
       - name: Test regenerated prompt files
         run: uv run --frozen --python 3.13 --no-sync pytest tests/test_config_product_render.py tests/test_atomic_io.py::test_a_failed_replace_takes_its_tmp_with_it tests/test_atomic_io.py::test_a_read_only_tmp_a_dead_writer_left_does_not_block_the_replace -q -n 0 --tb=short
 
+      - name: Provision the ACL fixture group on the hosted runner
+        if: ${{ runner.environment == 'github-hosted' }}
+        shell: pwsh
+        run: |
+          $group = 'CodexSandboxUsers'
+          if (-not (Get-LocalGroup -Name $group -ErrorAction SilentlyContinue)) {
+            New-LocalGroup -Name $group -ErrorAction Stop | Out-Null
+          }
+          Get-LocalGroup -Name $group -ErrorAction Stop | Out-Null
+
       # The path and mode assertions in these files now read the platform's own
       # answer, and only a native Windows host executes that branch. The
       # concurrency test is a known Windows lock-contention failure that also

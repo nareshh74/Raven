@@ -39,14 +39,12 @@ def _write_skill(
 
 def test_skillforge_config_defaults_support_mandatory_packs() -> None:
     cfg = SkillForgeConfig()
-    assert cfg.bootstrap_full_body_max_tokens == 6_144
+    assert cfg.bootstrap_full_body_max_tokens == 8_192
     assert cfg.static_index_max_rows == 64
     assert cfg.static_index_max_tokens == 4_096
 
 
-def test_mandatory_universal_and_coding_packs_load_without_demotion_or_clipping(
-    tmp_path: Path, caplog
-) -> None:
+def test_mandatory_universal_and_coding_packs_load_without_demotion_or_clipping(tmp_path: Path, caplog) -> None:
     ws = tmp_path / "ws"
     ws.mkdir()
     builtin = tmp_path / "builtin"
@@ -112,9 +110,7 @@ def test_mandatory_universal_and_coding_packs_load_without_demotion_or_clipping(
     assert "demoted to high-priority routed skills" not in caplog.text
 
 
-def test_universal_tier0_skills_protected_ahead_of_specialist_full_body_overflow(
-    tmp_path: Path, caplog
-) -> None:
+def test_universal_tier0_skills_protected_ahead_of_specialist_full_body_overflow(tmp_path: Path, caplog) -> None:
     ws = tmp_path / "ws"
     ws.mkdir()
     builtin = tmp_path / "builtin"
@@ -166,8 +162,8 @@ def test_universal_tier0_skills_protected_ahead_of_specialist_full_body_overflow
         )
 
     for name in ("caveman", "surgical-patch", "verify-and-stop"):
-        assert any(
-            rid.endswith(f"/{name}") or rid == name for rid in rendered_full_ids
-        ), f"Tier-0 universal skill {name} was evicted: {rendered_full_ids}"
+        assert any(rid.endswith(f"/{name}") or rid == name for rid in rendered_full_ids), (
+            f"Tier-0 universal skill {name} was evicted: {rendered_full_ids}"
+        )
     assert "demoted to high-priority routed skills" in caplog.text
     assert "### Skill: caveman" in block
