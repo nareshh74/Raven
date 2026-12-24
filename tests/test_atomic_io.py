@@ -120,7 +120,9 @@ def test_private_write_protects_before_payload_and_preserves_other_principals(tm
         "'CodexSandboxUsers','ReadAndExecute','ContainerInherit,ObjectInherit','None','Allow');"
         "$acl.AddAccessRule($rule);[IO.Directory]::SetAccessControl($p,$acl)"
     )
-    subprocess.run([executable, "-NoProfile", "-NonInteractive", "-Command", setup], check=True, capture_output=True, env=env)
+    subprocess.run(
+        [executable, "-NoProfile", "-NonInteractive", "-Command", setup], check=True, capture_output=True, env=env
+    )
 
     def acl(path):
         quoted = str(path).replace("'", "''")
@@ -134,7 +136,10 @@ def test_private_write_protects_before_payload_and_preserves_other_principals(tm
         )
         result = subprocess.run(
             [executable, "-NoProfile", "-NonInteractive", "-Command", script],
-            check=True, capture_output=True, text=True, env=env,
+            check=True,
+            capture_output=True,
+            text=True,
+            env=env,
         )
         return json.loads(result.stdout)
 
@@ -151,8 +156,7 @@ def test_private_write_protects_before_payload_and_preserves_other_principals(tm
         permissions = acl(target)
         assert permissions["protected"]
         assert not any(
-            rule["identity"].endswith("CodexSandboxUsers") and rule["type"] == "Allow"
-            for rule in permissions["rules"]
+            rule["identity"].endswith("CodexSandboxUsers") and rule["type"] == "Allow" for rule in permissions["rules"]
         )
 
     monkeypatch.setattr(atomic_io, "_protect_windows_private_file", protect)
@@ -324,6 +328,7 @@ def test_explicit_mode_on_windows_copies_the_named_sources_dacl(tmp_path: Path, 
     with monkeypatch.context() as patched:
         patched.setattr(atomic_io, "os", _WindowsOS())
         patched.setattr(atomic_io, "_create_with_dacl_of", create_with_dacl)
+        patched.setattr(atomic_io, "_protect_windows_private_file", lambda _tmp, _target: None)
         atomic_io.atomic_replace(target, "private rule\n", mode=0o600, newline="", like=source)
 
     assert copied == [(tmp_path / ".soul.md.addendum.tmp", source)]
@@ -369,6 +374,7 @@ def test_explicit_private_mode_without_a_named_source_copies_the_target_or_folde
     with monkeypatch.context() as patched:
         patched.setattr(atomic_io, "os", _WindowsOS())
         patched.setattr(atomic_io, "_create_with_dacl_of", create_with_dacl)
+        patched.setattr(atomic_io, "_protect_windows_private_file", lambda _tmp, _target: None)
         atomic_io.atomic_replace(target, '{"token": "s3cret"}', mode=0o600)
 
     assert copied == [tmp_path]
