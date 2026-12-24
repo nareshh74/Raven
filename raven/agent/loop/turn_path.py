@@ -159,8 +159,8 @@ from raven.providers.base import LLMProvider as _BaseLLMProvider
 from raven.providers.base import bound_llm_detail, canonical_llm_error, llm_error_summary, parse_llm_error
 from raven.providers.deadline import Deadline, LLMDeadlineExceeded, llm_deadline
 from raven.providers.first_byte import first_byte_budget
-from raven.providers.relay import RelayFaultError
 from raven.providers.reasoning_loop import LOOP_REDIRECT_NOTE, MAX_LOOP_REDIRECTS
+from raven.providers.relay import RelayFaultError
 from raven.providers.text_tool_calls import recover_text_tool_calls
 from raven.providers.tool_calls import openai_tool_call
 from raven.session.manager import BUDGET_STOP_TURN_AT, OUTPUT_LIMIT_TURN_AT, SessionWriterConflictError
@@ -445,8 +445,12 @@ def _drop_reload(value: Any) -> Any:
     if isinstance(value, str):
         return _RELOAD_BLOCK.sub("", value)
     if isinstance(value, list):
-        return [{**p, "text": _RELOAD_BLOCK.sub("", p["text"])} if isinstance(p, dict) and isinstance(p.get("text"), str)
-                else p for p in value]
+        return [
+            {**p, "text": _RELOAD_BLOCK.sub("", p["text"])}
+            if isinstance(p, dict) and isinstance(p.get("text"), str)
+            else p
+            for p in value
+        ]
     return value
 
 
@@ -458,13 +462,23 @@ def _row_digest(entry: dict[str, Any]) -> str:
     the file instead of stopping at a matching display body. Archived picture
     bytes go in by shape rather than by value; see :func:`_refs_shape`.
     """
-    from raven.context_engine.runtime_context import WIRE_AFTER_FIELD, WIRE_CONTENT_FIELD
-
-    from raven.context_engine.runtime_context import SKILL_CONTEXT_FIELD, SKILL_RELOAD_STATES
+    from raven.context_engine.runtime_context import (
+        SKILL_CONTEXT_FIELD,
+        SKILL_RELOAD_STATES,
+        WIRE_AFTER_FIELD,
+        WIRE_CONTENT_FIELD,
+    )
 
     return _content_digest(
-        _digest_form([entry.get("content"), entry.get(WIRE_CONTENT_FIELD), entry.get(WIRE_AFTER_FIELD),
-                      entry.get(SKILL_CONTEXT_FIELD), entry.get(SKILL_RELOAD_STATES)])
+        _digest_form(
+            [
+                entry.get("content"),
+                entry.get(WIRE_CONTENT_FIELD),
+                entry.get(WIRE_AFTER_FIELD),
+                entry.get(SKILL_CONTEXT_FIELD),
+                entry.get(SKILL_RELOAD_STATES),
+            ]
+        )
     )
 
 
@@ -1138,6 +1152,7 @@ class _TurnLeave:
 
 _ADMISSION: "contextvars.ContextVar[list[asyncio.Lock] | None]" = contextvars.ContextVar("admission", default=None)
 
+
 class _RecordingProvider(_BaseLLMProvider):
     """The provider as an Action sees it: each non-error answer settles its own payload, in order."""
 
@@ -1525,7 +1540,9 @@ class TurnPathMixin:
             stream_reasoning: bool = True,
         ) -> LLMResponse:
             async with llm_deadline(synthesis_deadline):
-                return await _invoke_within_deadline(rows, call_kwargs, stream=stream, stream_reasoning=stream_reasoning)
+                return await _invoke_within_deadline(
+                    rows, call_kwargs, stream=stream, stream_reasoning=stream_reasoning
+                )
 
         async def _invoke_within_deadline(
             rows: list[dict],
@@ -2537,6 +2554,7 @@ class TurnPathMixin:
                             self._restore_skill_tracker(session_key, [])
                         self._settle_skill_tracker(session_key, rows)
                     _sent.append(rows)
+
                 continuing = bool(recovery.parts)
                 try:
                     if decision_deadline is None and self._llm_deadline_seconds is not None:
@@ -2922,7 +2940,10 @@ class TurnPathMixin:
                         if report and report.requested.is_set():
                             for skipped in response.tool_calls[tool_call_index:]:
                                 messages = self.context.add_tool_result(
-                                    messages, skipped.id, skipped.name, "Skipped because the host requested a final reply."
+                                    messages,
+                                    skipped.id,
+                                    skipped.name,
+                                    "Skipped because the host requested a final reply.",
                                 )
                             stopped_by = "report_now"
                             break
@@ -2973,9 +2994,7 @@ class TurnPathMixin:
                             if not preempted and (_ap := _autopilot_guard()) is not None:
                                 gate_reason = params.get("gate_reason") if isinstance(params, dict) else None
                                 blocked_target = params.get("blocked_target") if isinstance(params, dict) else None
-                                preempted = _ap.preempt_ask(
-                                    gate_reason=gate_reason, blocked_target=blocked_target
-                                )
+                                preempted = _ap.preempt_ask(gate_reason=gate_reason, blocked_target=blocked_target)
                         # Not asked of a preempted call: the branch below wins, so
                         # the refusal would be spent on something the model never sees.
                         stalled_verdict, stalled_answer = (
@@ -3040,7 +3059,9 @@ class TurnPathMixin:
                                 tool_call.name,
                                 tool_call.arguments,
                                 _scrubbed_result(
-                                    tool_call.arguments, str(result), agent_output=getattr(result, "agent_output", False)
+                                    tool_call.arguments,
+                                    str(result),
+                                    agent_output=getattr(result, "agent_output", False),
                                 ),
                                 watch_request,
                                 reasoning_effort=turn_effort,
@@ -3134,7 +3155,9 @@ class TurnPathMixin:
                             # preview; the derivation stays the only writer.
                             tool_metadata = {**(tool_metadata or {}), "agent_output": True}
                         elif isinstance(tool_metadata, dict) and "agent_output" in tool_metadata:
-                            tool_metadata = {key: value for key, value in tool_metadata.items() if key != "agent_output"}
+                            tool_metadata = {
+                                key: value for key, value in tool_metadata.items() if key != "agent_output"
+                            }
                         # What the tool saw go, plus what this turn wrote and can no
                         # longer find. Settled before this call's own write is noted,
                         # so the file it just wrote is not stat'ed to say it exists.
@@ -3289,7 +3312,10 @@ class TurnPathMixin:
                         # what decides whether this call answered anything new.
                         if stalled_verdict is NoProgressAction.RUN:
                             no_progress.record(
-                                tool_call.name, tool_call.arguments, model_text, blocks or attach_blocks,
+                                tool_call.name,
+                                tool_call.arguments,
+                                model_text,
+                                blocks or attach_blocks,
                                 duration_ms=duration_ms,
                             )
 
@@ -4157,11 +4183,13 @@ class TurnPathMixin:
     @trace.instrument(
         "session.turn", root=True, seed=semconv.turn_seed, on_open=semconv.turn_open, extract=semconv.turn
     )
-    async def _process_message(self, *args: Any, **kwargs: Any) -> Any:
+    async def _process_message(
+        self, req: TurnRequest, session_key: str | None = None, *args: Any, **kwargs: Any
+    ) -> Any:
         holder: list[asyncio.Lock] = []
         token = _ADMISSION.set(holder)
         try:
-            return await self._process_message_inner(*args, **kwargs)
+            return await self._process_message_inner(req, session_key, *args, **kwargs)
         finally:
             _ADMISSION.reset(token)
             while holder:
@@ -4951,7 +4979,9 @@ class TurnPathMixin:
                 if not answered:
                     if outcome.error:
                         raise AnswerlessTurnError(
-                            outcome.error, full_detail=outcome.error_full, no_output=outcome.no_output,
+                            outcome.error,
+                            full_detail=outcome.error_full,
+                            no_output=outcome.no_output,
                             error_category=outcome.failure,
                         )
                     if final_content is None:
@@ -5373,9 +5403,7 @@ class TurnPathMixin:
         autopilot_mode = _ap_guard.policy.mode if _ap_guard is not None else "balanced"
         from raven.permissions.turn import unanswered_lines
 
-        has_active_gate = bool(
-            (_ap_guard is not None and _ap_guard.has_active_gate()) or unanswered_lines()
-        )
+        has_active_gate = bool((_ap_guard is not None and _ap_guard.has_active_gate()) or unanswered_lines())
         board_generation = board.generation(key)
 
         async def _run_with_autopilot_context() -> Any:
@@ -5509,9 +5537,11 @@ class TurnPathMixin:
                     partial["reasoning_content"] = streamed["thought"]
                 tail.append(partial)
             word = (
-                "cancelled by the user" if status == "cancelled" else
-                "interrupted by gateway restart" if status == "interrupted_restart" else
-                f"failed: {_marker_failure(reason)}"
+                "cancelled by the user"
+                if status == "cancelled"
+                else "interrupted by gateway restart"
+                if status == "interrupted_restart"
+                else f"failed: {_marker_failure(reason)}"
             )
             marker: dict[str, Any] = {
                 "role": "assistant",
@@ -5938,8 +5968,8 @@ class TurnPathMixin:
             # Confirmed states may also cover restored history on a copied row: the live row's own must be among them.
             delivered = self.__dict__.get("_confirmed_reload", {}).get(session.key)
             confirmed = delivered == reload_states or (
-                bool(reload_states) and bool(delivered)
-                and all(delivered.get(k) == v for k, v in reload_states.items()))
+                bool(reload_states) and bool(delivered) and all(delivered.get(k) == v for k, v in reload_states.items())
+            )
             if restored is not None:
                 # Back to the display form now that the sent form is read: the
                 # wire body above is the live row's, so restoring first would
@@ -5969,7 +5999,8 @@ class TurnPathMixin:
             if role == "user":
                 kept = (
                     surviving_skill_blocks(content, skill_context_block)
-                    if isinstance(skill_context_block, str) and skill_context_block else ""
+                    if isinstance(skill_context_block, str) and skill_context_block
+                    else ""
                 )
                 if reload_states and not confirmed and kept:
                     # staged, not yet delivered: neither the reload body nor its state is filed (opening save)
