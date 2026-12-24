@@ -461,26 +461,33 @@ fn check_gate_for_tool(
     let residency = ledger.list_residency(runtime, session_id)?;
 
     for cls in classes {
-        let req_skills: Vec<String> = rel
-            .skills
-            .iter()
-            .filter(|s| {
-                s.gated_tool_classes
-                    .iter()
-                    .any(|g| g.eq_ignore_ascii_case(&cls))
-            })
-            .map(|s| {
-                residency
-                    .iter()
-                    .find(|r| {
-                        r.pack_digest == rel.pack_digest
-                            && r.content_digest == s.sha256
-                            && (r.skill_id == s.id || r.skill_id.ends_with(&format!("/{}", s.id)))
+        let mut req_skills = Vec::new();
+        for s in rel.skills.iter().filter(|s| {
+            s.gated_tool_classes.iter().any(|g| g.eq_ignore_ascii_case(&cls))
+        }) {
+            let recover_worktrunk = runtime == "hermes" && s.id == "worktrunk";
+            let epoch = if recover_worktrunk {
+                Some(ledger.current_epoch(runtime, session_id)?)
+            } else {
+                None
+            };
+            let suffix = format!("/{}", s.id);
+            let pinned = residency.iter().find(|r| {
+                r.pack_digest == rel.pack_digest
+                    && r.content_digest == s.sha256
+                    && (r.skill_id == s.id || r.skill_id.ends_with(&suffix))
+                    && epoch.is_none_or(|epoch| {
+                        r.state == "restored" || (r.state == "active" && r.context_epoch == epoch)
                     })
-                    .map(|r| r.skill_id.clone())
-                    .unwrap_or_else(|| s.id.clone())
-            })
-            .collect();
+            });
+            if recover_worktrunk && pinned.is_none() {
+                return Ok(Some(format!(
+                    "Missing active gated skill: worktrunk. Use read_file on the full release manual at `{}` (omit offset and limit), follow it, then retry the requested command. Do not ask the user to activate the skill; normal command and project-hook approvals still apply.",
+                    s.skill_md_path
+                )));
+            }
+            req_skills.push(pinned.map(|r| r.skill_id.clone()).unwrap_or_else(|| s.id.clone()));
+        }
         if req_skills.is_empty() {
             continue;
         }

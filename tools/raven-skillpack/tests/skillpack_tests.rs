@@ -632,6 +632,95 @@ fn build_fixture_release(root: &Path) -> (std::path::PathBuf, std::path::PathBuf
 }
 
 #[test]
+fn test_hermes_worktree_gate_recovers_with_a_verified_release_manual_read() {
+    let tmp = tempdir().unwrap();
+    let (release, db) = build_fixture_release(tmp.path());
+    let manual = tmp.path().join("coding/worktrunk/SKILL.md");
+    let local_copy = tmp.path().join("extra/worktrunk");
+    fs::create_dir_all(&local_copy).unwrap();
+    fs::write(local_copy.join("SKILL.md"), "# Different Worktrunk manual\n").unwrap();
+    let opts = HookOptions {
+        extra_dirs: vec![tmp.path().join("extra").to_string_lossy().into_owned()],
+        ..HookOptions::default()
+    };
+    let roots = raven_skillpack::catalog::default_roots(
+        tmp.path(), tmp.path(), "hermes", &opts.extra_dirs,
+    );
+    raven_skillpack::catalog::reindex(&db, &roots).unwrap();
+    let hook = |event, payload: serde_json::Value| {
+        handle_hook("hermes", event, &payload.to_string(), &release, &db, &opts).unwrap()
+    };
+    let gate = |session, command| {
+        hook("pre_tool_call", json!({"session_id":session, "cwd":tmp.path(),
+            "tool_name":"terminal", "tool_input":{"command":command}}))
+    };
+    let observe = |tool, input, result| {
+        hook("post_tool_call", json!({"session_id":"worktree", "cwd":tmp.path(),
+            "tool_name":tool, "tool_input":input, "extra":{"status":"ok", "result":result}}));
+    };
+    hook("pre_llm_call", json!({"session_id":"worktree", "cwd":tmp.path(),
+        "extra":{"user_message":"Raven is not starting"}}));
+    let command = "wt switch -c fix/startup";
+    assert_eq!(gate("worktree", command)["action"], "block");
+    observe("skill_view", json!({"name":"worktrunk"}), json!({
+        "success":true, "skill_dir":local_copy, "content":"# Different Worktrunk manual"
+    }));
+    let denied = gate("worktree", command);
+    assert_eq!(denied["action"], "block");
+
+    observe("read_file", json!({"path":manual,"limit":1}), json!({"content":"partial"}));
+    assert_eq!(gate("worktree", command)["action"], "block");
+    observe("read_file", json!({"path":manual}), json!({"error":"read failed"}));
+    assert_eq!(gate("worktree", command)["action"], "block");
+    let body = fs::read_to_string(&manual).unwrap();
+    fs::write(&manual, "# Changed since the release was built\n").unwrap();
+    observe("read_file", json!({"path":manual}), json!({"content":"# Changed since the release was built"}));
+    assert_eq!(gate("worktree", command)["action"], "block");
+    fs::write(&manual, &body).unwrap();
+    observe("read_file", json!({"path":manual}), json!({"content":body}));
+    for command in [command, "git worktree add -b fix/startup ../scratch"] {
+        assert_eq!(gate("worktree", command), json!({}));
+    }
+    assert_eq!(gate("other-session", command)["action"], "block");
+    assert_eq!(gate("worktree", "git push origin fix/startup")["action"], "block");
+    let message = denied["message"].as_str().unwrap().replace('\\', "/");
+    assert!(message.contains("read_file"));
+    assert!(message.contains(&manual.to_string_lossy().replace('\\', "/")), "{message}");
+    assert!(!message.contains("/worktrunk "));
+}
+
+#[test]
+fn test_hermes_worktree_recovery_still_requires_manifest_references() {
+    let tmp = tempdir().unwrap();
+    let references = tmp.path().join("coding/worktrunk/references");
+    fs::create_dir_all(&references).unwrap();
+    let checklist = references.join("checklist.md");
+    fs::write(&checklist, "# Check the branch base\n").unwrap();
+    let (release, db) = build_fixture_release(tmp.path());
+    let opts = HookOptions::default();
+    let hook = |event, payload: serde_json::Value| {
+        handle_hook("hermes", event, &payload.to_string(), &release, &db, &opts).unwrap()
+    };
+    let observe = |path: &Path| {
+        hook("post_tool_call", json!({"session_id":"worktree", "cwd":tmp.path(),
+            "tool_name":"read_file", "tool_input":{"path":path},
+            "extra":{"status":"ok", "result":{"content":fs::read_to_string(path).unwrap()}}}));
+    };
+    let gate = || {
+        hook("pre_tool_call", json!({"session_id":"worktree", "cwd":tmp.path(),
+            "tool_name":"terminal", "tool_input":{"command":"wt switch -c fix/startup"}}))
+    };
+    let manual = tmp.path().join("coding/worktrunk/SKILL.md");
+    observe(&manual);
+    let denied = gate();
+    assert_eq!(denied["action"], "block");
+    assert!(denied["message"].as_str().unwrap().contains("references/checklist.md"));
+    observe(&checklist);
+    observe(&manual);
+    assert_eq!(gate(), json!({}));
+}
+
+#[test]
 fn test_residency_cross_turn_dedup_and_post_compact_restore() {
     let tmp = tempdir().unwrap();
     let (rel_dir, db_path) = build_fixture_release(tmp.path());

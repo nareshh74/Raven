@@ -389,6 +389,45 @@ impl Ledger {
         Ok(())
     }
 
+    pub fn record_verified_manifest_manual(
+        &mut self,
+        runtime: &str,
+        session_id: &str,
+        pack_digest: &str,
+        skill_id: &str,
+        skill: &crate::types::ManifestSkill,
+        turn_id: &str,
+    ) -> Result<()> {
+        let epoch = self.current_epoch(runtime, session_id)?;
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "INSERT INTO skill_residency
+             (runtime, session_id, pack_digest, skill_id, content_digest, state, context_epoch, turn_id, refs_read)
+             VALUES (?1, ?2, ?3, ?4, ?5, 'active', ?6, ?7, '[\"SKILL.md\"]')
+             ON CONFLICT(runtime, session_id, pack_digest, skill_id) DO UPDATE SET
+               refs_read = CASE WHEN content_digest != excluded.content_digest OR context_epoch != excluded.context_epoch
+                                THEN excluded.refs_read
+                                WHEN EXISTS (SELECT 1 FROM json_each(refs_read) WHERE value = 'SKILL.md')
+                                THEN refs_read
+                                ELSE json_insert(refs_read, '$[#]', 'SKILL.md') END,
+               content_digest = excluded.content_digest,
+               state = excluded.state,
+               context_epoch = excluded.context_epoch,
+               turn_id = excluded.turn_id,
+               updated_at = unixepoch()",
+            params![runtime, session_id, pack_digest, skill_id, skill.sha256, epoch, turn_id],
+        )?;
+        for reference in &skill.references {
+            tx.execute(
+                "INSERT OR REPLACE INTO skill_required_refs
+                 (runtime, session_id, skill_id, ref_path, ref_sha256) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![runtime, session_id, skill_id, reference.rel_path, reference.sha256],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn mark_ref_read(
         &mut self,
         runtime: &str,
