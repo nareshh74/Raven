@@ -28,7 +28,7 @@ from raven.agent.loop import AgentLoop
 from raven.agent.loop.bundles import ToolWiring, TurnPolicy
 from raven.agent.subagent import activity
 from raven.agent.subagent import dag_tool as raven_agent_subagent
-from raven.agent.subagent.dag_adjudication import ABANDON, CONTINUE, REASSIGN, ReassignPlan, ReplanOutcome
+from raven.agent.subagent.dag_adjudication import ABANDON, CONTINUE, ReassignPlan, ReplanOutcome
 from raven.agent.subagent.dag_control_tools import CancelDagTool, CancelSubagentTool, DagStatusTool, ResolveDagNodeTool
 from raven.agent.subagent.dag_graph import parse_dag_spec
 from raven.agent.subagent.dag_live import awaiting_decision
@@ -2232,7 +2232,7 @@ async def test_a_change_while_the_user_is_asked_refuses_without_seeding(
 ) -> None:
     from raven.agent.subagent import instances as instances_mod
     from raven.agent.subagent.dag_adjudication import CONTINUE
-    from tests.test_subagent_dag_runner import draining_dag_runs
+    from tests.test_subagent_dag_runner import _wait_until, draining_dag_runs
 
     registry = instances_mod.InstanceRegistry(path=tmp_path / "instances.json")
     monkeypatch.setattr(instances_mod, "_registry", registry)
@@ -2272,17 +2272,17 @@ async def test_a_change_while_the_user_is_asked_refuses_without_seeding(
         assert not isinstance(out, ReassignPlan), f"{mutation}: must refuse, got {out!r}"
         if isinstance(out, str):
             assert "no decision was recorded" in out.lower(), f"{mutation}: {out!r}"
-        peeked = desk.peek("a")
-        if mutation != "answer_the_node":
-            assert peeked is None, f"{mutation}: the move must not land an answer"
+        follow_up = Path(tool._nodes_root(_REASSIGN_SESSION)) / "a.follow_ups.json"
+        if mutation == "answer_the_node":
+            await _wait_until(lambda: len(fakes["alpha"].calls) == 2)
+            assert json.loads(follow_up.read_text(encoding="utf-8")) == ["try again here"]
         else:
-            assert peeked is not None and peeked.decision != REASSIGN, f"{mutation}: the continue stands"
+            assert desk.peek("a") is None, f"{mutation}: the move must not land an answer"
+            assert not follow_up.exists(), f"{mutation}: a proposal that never landed records no follow-up"
         assert state.pending_moves == {}, f"{mutation}: nothing may be staged"
         assert state.pending_handovers == {}, f"{mutation}: nothing may be seeded"
         assert state.reassigned == set(), f"{mutation}: nothing may install"
-        assert not (Path(tool._nodes_root(_REASSIGN_SESSION)) / "a.follow_ups.json").exists(), (
-            f"{mutation}: a proposal that never landed records no follow-up"
-        )
+        assert fakes["beta"].calls == [], f"{mutation}: nothing may dispatch the target"
         tool.request_cancel(run_id)
 
 

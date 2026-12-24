@@ -300,7 +300,7 @@ async def test_a_running_subagent_keeps_the_provider_it_started_with(tmp_path) -
 
 
 @pytest.mark.asyncio
-async def test_spawn_snapshots_before_the_task_queues(tmp_path) -> None:
+async def test_spawn_snapshots_before_the_task_queues(tmp_path, monkeypatch) -> None:
     """The snapshot must be taken in ``spawn``, not where the task starts
     running: a spawn waits on the concurrency gate and a sandbox boot first,
     and a switch landing in that window would hand the task an endpoint the
@@ -328,17 +328,11 @@ async def test_spawn_snapshots_before_the_task_queues(tmp_path) -> None:
     # Hold every spawn in exactly the window the snapshot exists for.
     manager._gate = asyncio.Semaphore(0)
 
-    original_build = manager_mod.build_executor
-    manager_mod.build_executor = lambda *a, **k: _StubExecutor()
-    try:
-        await manager.spawn("do the thing", task_summary="thing", session_key="s")
-        manager.set_provider(_RecordingProvider("switched-to"), NEW_MODEL)
-        manager._gate.release()
-        for _ in range(50):
-            await asyncio.sleep(0)
-            if served:
-                break
-    finally:
-        manager_mod.build_executor = original_build
+    monkeypatch.setattr(manager_mod, "build_executor", lambda *a, **k: _StubExecutor())
+    await manager.spawn("do the thing", task_summary="thing", session_key="s")
+    (spawned,) = manager._running_tasks.values()
+    manager.set_provider(_RecordingProvider("switched-to"), NEW_MODEL)
+    manager._gate.release()
+    await asyncio.wait_for(spawned, timeout=10)
 
     assert served == ["started-with"], "the spawn ran on the provider it was asked for"

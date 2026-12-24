@@ -1018,9 +1018,10 @@ class RavenLoopBackend:
                                 task_id,
                                 (response.content or "")[:160],
                             )
+                            tool_defs = await asyncio.to_thread(tools.get_definitions)
                             response = await provider.chat_with_retry(
                                 messages=messages,
-                                tools=await asyncio.to_thread(tools.get_definitions),
+                                tools=tool_defs,
                                 model=model,
                             )
                             reply_streamed = False
@@ -1063,7 +1064,7 @@ class RavenLoopBackend:
                 messages.append({"role": "user", "content": LOOP_REDIRECT_NOTE})
                 iteration -= 1
                 continue
-            if (recovered := recover_text_tool_calls(response, tools.get_definitions())) is not None:
+            if (recovered := recover_text_tool_calls(response, tool_defs)) is not None:
                 logger.warning(
                     "Subagent [{}] read {} <use_mcp_tool> block(s) in the reply as calls",
                     task_id,
