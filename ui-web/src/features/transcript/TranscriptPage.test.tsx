@@ -7323,10 +7323,10 @@ describe('transcript island, the lane window', () => {
   })
 
   it('replay plus Jump to latest with injected asks keeps .turn.me within the tail budget', () => {
-    const msgs: any[] = []
+    const msgs: Parameters<typeof mount.history>[0] = []
     for (let i = 0; i < 120; i += 1) msgs.push({ role: 'user', text: `q${i}` }, { role: 'user', text: `i${i}`, mid_turn: true }, { role: 'assistant', text: `a${i}` })
     setCurrent('s1')
-    act(() => { tail.setStuck(true); mount.history(msgs as never) })
+    act(() => { tail.setStuck(true); mount.history(msgs) })
     expect(document.querySelectorAll('#stage .turn.me').length).toBeLessThanOrEqual(20)
   })
 

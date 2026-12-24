@@ -2500,8 +2500,11 @@ export const UI_TEXT: Record<Locale, Record<string, string>> = {
     'gui.settings.general.resume_tail_sub':
       'Last messages loaded when a conversation opens; older ones load on request. 0 loads everything.',
     'gui.transcript.loading_earlier': 'Loading earlier messages…',
-    'gui.transcript.earlier_failed': 'Earlier messages could not be loaded. Use Load earlier messages to retry.',
-    'gui.transcript.earlier_paused': 'Background loading paused. Use Load earlier messages to continue.',
+    'gui.transcript.earlier_failed': "Couldn't load earlier messages.",
+    'gui.transcript.earlier_mismatch': "Couldn't continue scrollback.",
+    'gui.transcript.retry': 'Retry',
+    'gui.transcript.reload_history': 'Reload history',
+    'gui.transcript.jump_latest': 'Jump to latest',
     'gui.transcript.load_earlier': 'Load earlier messages',
     'gui.settings.general.prevent_sleep_sub':
       'Prevent system and display sleep while Raven has at least one active task.',
@@ -6197,6 +6200,7 @@ export const UI_TEXT: Record<Locale, Record<string, string>> = {
     'gui.settings.general.resume_tail': '打开时加载的消息数',
     'gui.settings.general.resume_tail_sub': '打开会话时加载的最近消息数，更早的消息按需加载。0 表示全部加载。',
     'gui.transcript.loading_earlier': '正在加载更早的消息…',
+    'gui.transcript.jump_latest': '跳转到最新消息',
     'gui.transcript.load_earlier': '加载更早的消息',
     'gui.settings.general.prevent_sleep_sub': '当 Raven 有至少一个运行中的任务时，防止系统和屏幕进入休眠。',
     'gui.autopilot.title': '自主程度',

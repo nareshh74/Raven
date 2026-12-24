@@ -41,9 +41,13 @@ def test_write_rendered_inherits_host_full_body_budget(tmp_path, monkeypatch, ow
 
 @pytest.mark.parametrize("budget", [0, 8192, 32000])
 def test_write_rendered_preserves_product_full_body_budget(tmp_path, monkeypatch, budget):
-    monkeypatch.setattr(render, "host_config", lambda: {
-        "skillForge": {"bootstrapFullBodyMaxTokens": 60000},
-    })
+    monkeypatch.setattr(
+        render,
+        "host_config",
+        lambda: {
+            "skillForge": {"bootstrapFullBodyMaxTokens": 60000},
+        },
+    )
     config = {"skillForge": {"bootstrapFullBodyMaxTokens": budget}}
 
     data = json.loads(render.write_rendered(config, tmp_path).read_text())
@@ -72,12 +76,14 @@ def test_write_rendered_ignores_non_object_host_skill_forge(tmp_path, monkeypatc
 
 
 @pytest.mark.parametrize("own_forge", [None, [], "invalid", 42])
-def test_write_rendered_inherits_budget_with_non_object_product_skill_forge(
-    tmp_path, monkeypatch, own_forge
-):
-    monkeypatch.setattr(render, "host_config", lambda: {
-        "skillForge": {"bootstrapFullBodyMaxTokens": 60000},
-    })
+def test_write_rendered_inherits_budget_with_non_object_product_skill_forge(tmp_path, monkeypatch, own_forge):
+    monkeypatch.setattr(
+        render,
+        "host_config",
+        lambda: {
+            "skillForge": {"bootstrapFullBodyMaxTokens": 60000},
+        },
+    )
 
     data = json.loads(render.write_rendered({"skillForge": own_forge}, tmp_path).read_text())
 
@@ -87,16 +93,25 @@ def test_write_rendered_inherits_budget_with_non_object_product_skill_forge(
 @pytest.mark.parametrize("host_key", ["mcpServers", "mcp_servers"])
 @pytest.mark.parametrize("own_key", ["mcpServers", "mcp_servers"])
 def test_write_rendered_inherits_host_mcp_without_overriding_product(tmp_path, monkeypatch, host_key, own_key):
-    host = {"tools": {host_key: {
-        "trail": {"command": "node", "args": ["trail.mjs", "mcp"], "enabled": True},
-        "disabled": {"command": "host", "enabled": True},
-    }}}
+    host = {
+        "tools": {
+            host_key: {
+                "trail": {"command": "node", "args": ["trail.mjs", "mcp"], "enabled": True},
+                "disabled": {"command": "host", "enabled": True},
+            }
+        }
+    }
     original = copy.deepcopy(host)
     monkeypatch.setattr(render, "host_config", lambda: host)
-    config = {"tools": {"restrictToWorkspace": True, own_key: {
-        "disabled": {"enabled": False},
-        "private": {"command": "product"},
-    }}}
+    config = {
+        "tools": {
+            "restrictToWorkspace": True,
+            own_key: {
+                "disabled": {"enabled": False},
+                "private": {"command": "product"},
+            },
+        }
+    }
     data = json.loads(render.write_rendered(config, tmp_path).read_text())
     assert data["tools"] == {
         "restrictToWorkspace": True,

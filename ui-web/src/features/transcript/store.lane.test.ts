@@ -5,8 +5,8 @@
 import { beforeEach, describe, expect, it } from 'vitest'
 
 import { setTranslator } from '../../i18n/t'
-import { resetSources, setSources } from '../../state/sources'
 import { rowSignature } from '../../state/session/earlier'
+import { resetSources, setSources } from '../../state/sources'
 import {
   SESSION as deliveryScope,
   list as deliveriesList,

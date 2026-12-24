@@ -8,9 +8,9 @@ const { call, render, prepend, state, idle } = vi.hoisted(() => ({
 vi.mock('../../rpc/gateway', () => ({ gateway: () => ({ call }) }))
 vi.mock('../../lib/session', () => ({ current: () => state.id }))
 
-import type { SessionResumeResult, TranscriptMessage } from '../../rpc/generated'
-
 import { _resetForTests, cached, canCompact, cancel, compactHistory, connectHistoryView, currentGeneration, evict, loadEarlier, note, onEvict, reconcile, registerEvictionGuard, registerParkedIds, registerWeight, requestEarlier, resumeEarlierDemand, retryEarlier, rowSignature, snapshot, TAIL, touch } from './earlier'
+
+import type { SessionResumeResult, TranscriptMessage } from '../../rpc/generated'
 
 connectHistoryView({ busy: () => state.busy, version: () => state.version, render,
   prepend: (rows, commit) => { prepend(rows); commit() }, preserveAnchor: (update) => update() })
